@@ -824,7 +824,10 @@ class TechPadMainWindow(QMainWindow):
         if not self.is_mini_hud:
             self._clamp_geometry_to_screen()
             self._check_responsive_layout(self.width())
-        self._activate_and_focus(self._get_active_editor())
+        active_ed = self._get_active_editor()
+        if active_ed is not None and hasattr(active_ed, "sync_document_width"):
+            active_ed.sync_document_width()
+        self._activate_and_focus(active_ed)
 
     def _setup_tray_and_hotkey(self) -> None:
         """Configures the system tray icon and system-wide F8 global hotkey."""
@@ -3256,6 +3259,8 @@ class TechPadMainWindow(QMainWindow):
         editor = self._get_underlying_tab_editor()
         self.toolbar.set_active_editor(editor)
         if editor:
+            if hasattr(editor, "sync_document_width"):
+                editor.sync_document_width()
             self.toolbar.update_format_states(editor.currentCharFormat())
             self._update_telemetry(editor)
             self._update_related_history_pill(editor)

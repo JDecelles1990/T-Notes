@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 import re
 from typing import Dict, Optional, Tuple
-from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QPoint, QRect, Qt, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QPoint, QRect, QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -70,6 +70,7 @@ class TechPadEditor(QTextEdit):
 
         # Zoom level tracking (-8 to +25 steps relative to base font styling)
         self._zoom_level: int = 0
+        self._is_formatting: bool = False
 
         # Image selection & interactive resize tracking
         self._selected_image_pos: Optional[int] = None
@@ -81,6 +82,7 @@ class TechPadEditor(QTextEdit):
         self._resize_current_height: int = 0
         self._resize_aspect_ratio: float = 1.0
 
+        self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.viewport().installEventFilter(self)
@@ -177,10 +179,25 @@ class TechPadEditor(QTextEdit):
         super().wheelEvent(event)
 
     def _on_cursor_or_focus(self) -> None:
-        self.setFocus()
+        if not self.hasFocus():
+            self.setFocus()
+
+    def sync_document_width(self) -> None:
+        """Ensures WidgetWidth wrapping and clears any narrow textWidth left by a shared sidebar."""
+        if self.lineWrapMode() != QTextEdit.LineWrapMode.WidgetWidth:
+            self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        vw = self.viewport().width()
+        doc = self.document()
+        if doc is not None and vw > 0 and doc.textWidth() != float(vw):
+            doc.setTextWidth(float(vw))
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.sync_document_width()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self.sync_document_width()
         if hasattr(self, "find_replace_bar") and self.find_replace_bar and self.find_replace_bar.isVisible():
             self.find_replace_bar.reposition()
 
@@ -191,8 +208,93 @@ class TechPadEditor(QTextEdit):
         self.editor_focused.emit(self.scratchpad_id)
 
     def _on_text_changed(self) -> None:
+        if self._is_formatting:
+            return
         self.content_modified.emit(self.scratchpad_id)
         self._emit_checklist_stats()
+
+    _CONSTRAINED_STYLE_PROP_RE = re.compile(
+        r"(?:^|;)\s*(?:width|max-width|min-width|margin-right|padding-right|margin-left|padding-left|float|position|table-layout)\s*:[^;]*",
+        re.IGNORECASE,
+    )
+    _NOWRAP_STYLE_RE = re.compile(
+        r"(?:^|;)\s*white-space\s*:\s*nowrap\b[^;]*",
+        re.IGNORECASE,
+    )
+    _LAYOUT_TAG_RE = re.compile(
+        r"<(?P<tag>body|div|p|span|section|article|main|table|tbody|thead|tfoot|tr|td|th|col|colgroup|ul|ol|li|blockquote|pre|h[1-6])\b(?P<attrs>[^>]*)>",
+        re.IGNORECASE,
+    )
+    _ATTR_WIDTH_RE = re.compile(r'\s+width\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', re.IGNORECASE)
+    _STYLE_ATTR_RE = re.compile(r'(\bstyle\s*=\s*)(["\'])(.*?)\2', re.IGNORECASE | re.DOTALL)
+
+    _TABLE_BLOCK_RE = re.compile(r"<table\b[^>]*>(.*?)</table>", re.IGNORECASE | re.DOTALL)
+    _TR_BLOCK_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
+    _CELL_BLOCK_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
+
+    @classmethod
+    def _unwrap_single_column_tables(cls, html_content: str) -> str:
+        """Unwraps single-column wrapper tables (Outlook/web pastes) into divs for full-width flow."""
+        if "<table" not in html_content.lower():
+            return html_content
+
+        def _replace(match: re.Match) -> str:
+            inner = match.group(1)
+            if "<table" in inner.lower():
+                return match.group(0)
+            rows = cls._TR_BLOCK_RE.findall(inner)
+            if not rows:
+                return match.group(0)
+            chunks: list[str] = []
+            for row_html in rows:
+                cells = cls._CELL_BLOCK_RE.findall(row_html)
+                if len(cells) > 1:
+                    return match.group(0)
+                for cell_html in cells:
+                    stripped = cell_html.strip()
+                    if stripped:
+                        chunks.append(f"<div>{stripped}</div>")
+            return "\n".join(chunks) if chunks else ""
+
+        cur = html_content
+        for _ in range(4):
+            nxt = cls._TABLE_BLOCK_RE.sub(_replace, cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        return cur
+
+    @classmethod
+    def sanitize_layout_html(cls, html_content: str) -> str:
+        """Strips fixed narrow column widths/margins from container tags while keeping images, links, and code blocks."""
+        if not html_content:
+            return ""
+
+        unwrapped = cls._unwrap_single_column_tables(html_content)
+
+        def _clean_tag(match: re.Match) -> str:
+            tag = match.group("tag")
+            attrs = match.group("attrs")
+            if not attrs:
+                return match.group(0)
+
+            cleaned_attrs = cls._ATTR_WIDTH_RE.sub("", attrs)
+
+            def _clean_style(style_match: re.Match) -> str:
+                prefix = style_match.group(1)
+                quote = style_match.group(2)
+                style_val = style_match.group(3)
+                style_val = cls._CONSTRAINED_STYLE_PROP_RE.sub("", style_val)
+                style_val = cls._NOWRAP_STYLE_RE.sub("", style_val)
+                style_val = re.sub(r"\s*;\s*;+", "; ", style_val).strip(" ;")
+                if not style_val:
+                    return ""
+                return f"{prefix}{quote}{style_val}{quote}"
+
+            cleaned_attrs = cls._STYLE_ATTR_RE.sub(_clean_style, cleaned_attrs)
+            return f"<{tag}{cleaned_attrs}>"
+
+        return cls._LAYOUT_TAG_RE.sub(_clean_tag, unwrapped)
 
     @classmethod
     def linkify_text(cls, text: str) -> str:
@@ -241,9 +343,20 @@ class TechPadEditor(QTextEdit):
     def insert_checklist_item(self) -> None:
         """Inserts a new interactive checklist item at current cursor position."""
         cursor = self.textCursor()
-        cursor.insertHtml(self.CHECKBOX_UNCHECKED_HTML)
-        self.setTextCursor(cursor)
-        self._emit_checklist_stats()
+        self._is_formatting = True
+        try:
+            cursor.beginEditBlock()
+            cursor.insertHtml(self.CHECKBOX_UNCHECKED_HTML)
+            cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            reset_fmt = QTextCharFormat()
+            reset_fmt.setAnchor(False)
+            reset_fmt.setAnchorHref("")
+            reset_fmt.setFontUnderline(False)
+            self.setCurrentCharFormat(reset_fmt)
+        finally:
+            self._is_formatting = False
+        self._on_text_changed()
 
     def _toggle_checkbox_at(self, pos: QPoint) -> None:
         """Toggles checklist checkbox [ ] <-> [✔] and updates strikethrough styling."""
@@ -261,55 +374,60 @@ class TechPadEditor(QTextEdit):
         line_end = len(block_text) if line_end == -1 else line_end
         line_text = block_text[line_start:line_end]
 
-        if "[ ]" in line_text:
-            idx = line_text.find("[ ]")
-            start = block.position() + line_start + idx
-            end = start + 3
-            cursor.setPosition(start)
-            cursor.setPosition(end, QTextCursor.KeepAnchor)
-            btn_fmt = QTextCharFormat()
-            btn_fmt.setForeground(QColor("#4ade80"))
-            btn_fmt.setFontWeight(QFont.Bold)
-            btn_fmt.setFontFamilies(["Consolas"])
-            btn_fmt.setAnchor(True)
-            btn_fmt.setAnchorHref("task://toggle")
-            cursor.insertText("[✔]", btn_fmt)
-            # Apply strikethrough to text following the checkbox on this line
-            text_start = end
-            text_end = block.position() + line_end
-            if text_end > text_start:
-                cursor.setPosition(text_start)
-                cursor.setPosition(text_end, QTextCursor.KeepAnchor)
-                fmt = QTextCharFormat()
-                fmt.setFontStrikeOut(True)
-                fmt.setForeground(QColor("#888888"))
-                cursor.mergeCharFormat(fmt)
-        elif any(sym in line_text for sym in ("[✔]", "[x]", "[X]")):
-            match_sym = "[✔]" if "[✔]" in line_text else ("[x]" if "[x]" in line_text else "[X]")
-            idx = line_text.find(match_sym)
-            start = block.position() + line_start + idx
-            end = start + len(match_sym)
-            cursor.setPosition(start)
-            cursor.setPosition(end, QTextCursor.KeepAnchor)
-            btn_fmt = QTextCharFormat()
-            btn_fmt.setForeground(QColor("#38bdf8"))
-            btn_fmt.setFontWeight(QFont.Bold)
-            btn_fmt.setFontFamilies(["Consolas"])
-            btn_fmt.setAnchor(True)
-            btn_fmt.setAnchorHref("task://toggle")
-            cursor.insertText("[ ]", btn_fmt)
-            # Remove strikethrough from text following the checkbox on this line
-            text_start = end
-            text_end = block.position() + line_end
-            if text_end > text_start:
-                cursor.setPosition(text_start)
-                cursor.setPosition(text_end, QTextCursor.KeepAnchor)
-                fmt = QTextCharFormat()
-                fmt.setFontStrikeOut(False)
-                fmt.setForeground(QColor("#cccccc"))
-                cursor.mergeCharFormat(fmt)
+        self._is_formatting = True
+        cursor.beginEditBlock()
+        try:
+            if "[ ]" in line_text:
+                idx = line_text.find("[ ]")
+                start = block.position() + line_start + idx
+                end = start + 3
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.KeepAnchor)
+                btn_fmt = QTextCharFormat()
+                btn_fmt.setForeground(QColor("#4ade80"))
+                btn_fmt.setFontWeight(QFont.Bold)
+                btn_fmt.setFontFamilies(["Consolas"])
+                btn_fmt.setAnchor(True)
+                btn_fmt.setAnchorHref("task://toggle")
+                cursor.insertText("[✔]", btn_fmt)
+                # Apply strikethrough to text following the checkbox on this line
+                text_start = end
+                text_end = block.position() + line_end
+                if text_end > text_start:
+                    cursor.setPosition(text_start)
+                    cursor.setPosition(text_end, QTextCursor.KeepAnchor)
+                    fmt = QTextCharFormat()
+                    fmt.setFontStrikeOut(True)
+                    fmt.setForeground(QColor("#888888"))
+                    cursor.mergeCharFormat(fmt)
+            elif any(sym in line_text for sym in ("[✔]", "[x]", "[X]")):
+                match_sym = "[✔]" if "[✔]" in line_text else ("[x]" if "[x]" in line_text else "[X]")
+                idx = line_text.find(match_sym)
+                start = block.position() + line_start + idx
+                end = start + len(match_sym)
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.KeepAnchor)
+                btn_fmt = QTextCharFormat()
+                btn_fmt.setForeground(QColor("#38bdf8"))
+                btn_fmt.setFontWeight(QFont.Bold)
+                btn_fmt.setFontFamilies(["Consolas"])
+                btn_fmt.setAnchor(True)
+                btn_fmt.setAnchorHref("task://toggle")
+                cursor.insertText("[ ]", btn_fmt)
+                # Remove strikethrough from text following the checkbox on this line
+                text_start = end
+                text_end = block.position() + line_end
+                if text_end > text_start:
+                    cursor.setPosition(text_start)
+                    cursor.setPosition(text_end, QTextCursor.KeepAnchor)
+                    fmt = QTextCharFormat()
+                    fmt.setFontStrikeOut(False)
+                    fmt.setForeground(QColor("#cccccc"))
+                    cursor.mergeCharFormat(fmt)
+        finally:
+            cursor.endEditBlock()
+            self._is_formatting = False
 
-        self._emit_checklist_stats()
         self._on_text_changed()
 
     def canInsertFromMimeData(self, source: QMimeData) -> bool:
@@ -341,8 +459,19 @@ class TechPadEditor(QTextEdit):
                         except Exception as e:
                             QMessageBox.warning(self, "Image Load Error", f"Could not load image: {e}")
 
+        # Sanitize rich HTML paste so narrow fixed-width containers cannot squeeze text
+        if source.hasHtml():
+            cleaned_html = self.sanitize_layout_html(source.html())
+            sanitized_mime = QMimeData()
+            sanitized_mime.setHtml(cleaned_html)
+            if source.hasText():
+                sanitized_mime.setText(source.text())
+            super().insertFromMimeData(sanitized_mime)
+            self.sync_document_width()
+            return
+
         # Auto-detect URLs in plain-text paste
-        if source.hasText() and not source.hasHtml():
+        if source.hasText():
             text = source.text()
             if self.URL_PATTERN.search(text):
                 html = self.linkify_text(text).replace("\n", "<br>")
@@ -573,13 +702,17 @@ class TechPadEditor(QTextEdit):
             block = cursor.block()
             text = block.text().strip()
             if text in ("[ ]", "[✔]", "[x]", "[X]", "- [ ]", "- [x]"):
-                # Empty checkbox line: user pressed enter to finish list
-                cursor.select(QTextCursor.BlockUnderCursor)
-                cursor.insertText("")
+                # Empty checkbox line: clear only current block text without deleting preceding newline
+                cursor.beginEditBlock()
+                cursor.movePosition(QTextCursor.StartOfBlock)
+                cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                cursor.removeSelectedText()
+                cursor.endEditBlock()
+                self.setTextCursor(cursor)
                 event.accept()
                 self._emit_checklist_stats()
                 return
-            elif text.startswith(("[ ]", "[✔]", "[x]", "[X]", "- [ ]", "- [x]")):
+            elif text.startswith(("[ ]", "[✔]", "[x]", "[X]", "- [ ]", "- [x]")) and cursor.positionInBlock() > 0:
                 # Checklist line with text: continue checklist on next line
                 super().keyPressEvent(event)
                 self.insert_checklist_item()
@@ -595,26 +728,89 @@ class TechPadEditor(QTextEdit):
             text = block.text()
             trimmed = text.strip()
             if trimmed in ("[]", "[ ]", "- []", "- [ ]"):
-                cursor.setPosition(block.position())
-                cursor.setPosition(block.position() + len(text), QTextCursor.KeepAnchor)
-                cursor.insertHtml(self.CHECKBOX_UNCHECKED_HTML)
-                self.setTextCursor(cursor)
-                self._emit_checklist_stats()
+                self._is_formatting = True
+                try:
+                    cursor.beginEditBlock()
+                    cursor.setPosition(block.position())
+                    cursor.setPosition(block.position() + len(text), QTextCursor.KeepAnchor)
+                    cursor.insertHtml(self.CHECKBOX_UNCHECKED_HTML)
+                    cursor.endEditBlock()
+                    self.setTextCursor(cursor)
+                finally:
+                    self._is_formatting = False
+                self._on_text_changed()
                 return
-            self._auto_link_preceding_word()
+            self._auto_link_preceding_word(on_enter=False)
 
         elif event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self._auto_link_preceding_word()
+            self._auto_link_preceding_word(on_enter=True)
 
-    def _auto_link_preceding_word(self) -> None:
-        """Checks the word before the cursor and converts it to an anchor if it's a URL."""
-        cursor = self.textCursor()
-        cursor.movePosition(QTextCursor.Left, QTextCursor.KeepAnchor, 1)
-        cursor.movePosition(QTextCursor.PreviousWord, QTextCursor.KeepAnchor)
-        selected = cursor.selectedText().strip()
-        if self.URL_PATTERN.fullmatch(selected):
-            href = selected if selected.lower().startswith(('http://', 'https://')) else f'http://{selected}'
-            cursor.insertHtml(f'<a href="{href}" style="color: #4fc1ff; text-decoration: underline;">{selected}</a>&nbsp;')
+    def _auto_link_preceding_word(self, *, on_enter: bool = False) -> None:
+        """Links a bare URL immediately preceding Space or Enter in-place without moving the active caret."""
+        active_cursor = self.textCursor()
+        active_block = active_cursor.block()
+
+        if on_enter:
+            if active_cursor.positionInBlock() != 0:
+                return
+            target_block = active_block.previous()
+            if not target_block.isValid():
+                return
+            prefix_text = target_block.text()
+        else:
+            target_block = active_block
+            pos_in_block = active_cursor.position() - target_block.position()
+            if pos_in_block <= 1:
+                return
+            prefix_text = target_block.text()[: pos_in_block - 1]
+
+        stripped = prefix_text.rstrip()
+        if not stripped:
+            return
+        last_ws = max(stripped.rfind(" "), stripped.rfind("\t"), stripped.rfind("\u00a0"), stripped.rfind("\u2028"))
+        token_start = last_ws + 1
+        token_end = len(stripped)
+        token = stripped[token_start:token_end]
+        if not token or not self.URL_PATTERN.fullmatch(token):
+            return
+
+        doc_start = target_block.position() + token_start
+        doc_end = target_block.position() + token_end
+        link_cursor = QTextCursor(self.document())
+        link_cursor.setPosition(doc_start)
+        link_cursor.setPosition(doc_end, QTextCursor.KeepAnchor)
+        if link_cursor.charFormat().isAnchor():
+            return
+
+        href = token if token.lower().startswith(("http://", "https://")) else f"http://{token}"
+        link_fmt = QTextCharFormat()
+        link_fmt.setAnchor(True)
+        link_fmt.setAnchorHref(href)
+        link_fmt.setForeground(QColor("#4fc1ff"))
+        link_fmt.setFontUnderline(True)
+
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                link_cursor.beginEditBlock()
+                link_cursor.mergeCharFormat(link_fmt)
+                if not on_enter and doc_end < active_cursor.position():
+                    plain_fmt = QTextCharFormat()
+                    plain_fmt.setAnchor(False)
+                    plain_fmt.setAnchorHref("")
+                    plain_fmt.setFontUnderline(False)
+                    link_cursor.setPosition(doc_end)
+                    link_cursor.setPosition(active_cursor.position(), QTextCursor.KeepAnchor)
+                    link_cursor.mergeCharFormat(plain_fmt)
+                link_cursor.endEditBlock()
+                if self.currentCharFormat().isAnchor():
+                    reset_fmt = QTextCharFormat()
+                    reset_fmt.setAnchor(False)
+                    reset_fmt.setAnchorHref("")
+                    reset_fmt.setFontUnderline(False)
+                    self.setCurrentCharFormat(reset_fmt)
+        finally:
+            self._is_formatting = False
 
     def insert_embedded_image(self, source) -> None:
         """
@@ -671,10 +867,12 @@ class TechPadEditor(QTextEdit):
         self._on_text_changed()
 
     def load_content(self, html_content: str) -> None:
-        """Populates document and loads all stored images from SQLite into document resources."""
+        """Populates document, normalizes legacy layout constraints, and loads SQLite images."""
+        cleaned_html = self.sanitize_layout_html(html_content or "")
         self.blockSignals(True)
         self.image_service.load_scratchpad_images_into_document(self.scratchpad_id, self.document())
-        self.setHtml(html_content)
+        self.setHtml(cleaned_html)
+        self.sync_document_width()
         self.blockSignals(False)
         self._emit_checklist_stats()
 
