@@ -181,3 +181,83 @@ def test_rapid_enter_caret_stability_never_splits_words(qapp, tmp_path):
         editor.close()
         editor.deleteLater()
         db_mgr.close()
+
+
+def test_wide_main_editor_never_shrinks_alongside_narrow_m365_and_history_panes(qapp, tmp_path):
+    """Wide main editor textWidth must track its own viewport even alongside narrow/hidden M365 and History panes."""
+    from PySide6.QtTest import QTest
+    from src.services.scratchpad_service import ScratchpadService
+    from src.ui.components.history_search_page import HistorySearchPage
+    from src.ui.m365.launcher_widget import M365LauncherWidget
+
+    db_mgr = DatabaseManager(tmp_path / "layout_isolation.db")
+    init_database(db_mgr)
+    conn = db_mgr.get_connection()
+    repo = ScratchpadRepository(db_mgr)
+    img_service = ImageService(ImageRepository(db_mgr))
+    service = ScratchpadService(repo, img_service)
+
+    sid = repo.create("INC-9001", "Contoso", "Wrap Isolation Test", "")
+    ticket = service.get_ticket(sid)
+
+    main_editor = TechPadEditor(scratchpad_id=sid, image_service=img_service)
+    m365 = M365LauncherWidget(scratchpad_service=service, image_service=img_service)
+    history = HistorySearchPage(get_conn=lambda: conn)
+    history.scratchpad_service = service
+
+    try:
+        main_editor.resize(980, 620)
+        main_editor.show()
+        main_editor.load_content("<p>" + ("Long diagnostic note sentence for full-width wrapping. " * 8) + "</p>")
+
+        # Bind narrow visible M365 pane (260px) and narrow/hidden History pane (220px)
+        m365.resize(860, 560)
+        m365.show()
+        m365.ticket_sidebar.setFixedWidth(260)
+        m365.set_active_ticket(main_editor, ticket_data=ticket, scratchpad_service=service, image_service=img_service)
+
+        history.resize(860, 560)
+        history.set_active_ticket(main_editor, ticket_data=ticket, scratchpad_service=service, image_service=img_service)
+        # Keep History's ticket sidebar hidden initially, then show narrow
+        assert history.ticket_sidebar.isHidden()
+
+        qapp.processEvents()
+        QTest.qWait(50)
+        qapp.processEvents()
+
+        main_vw = float(main_editor.viewport().width())
+        assert main_vw > 700.0
+        assert main_editor.lineWrapMode() == TechPadEditor.LineWrapMode.WidgetWidth
+        assert main_editor.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert abs(main_editor.document().textWidth() - main_vw) <= 2.0
+
+        # Show History Active Ticket sidebar at narrow width and process events/timers
+        history.show()
+        history.ticket_panel_toggle.setChecked(True)
+        history.ticket_sidebar.setFixedWidth(220)
+        qapp.processEvents()
+        QTest.qWait(100)
+        qapp.processEvents()
+
+        # Documents remain independent and main editor never shrinks to M365 or History width
+        assert m365.ticket_editor.document() is not main_editor.document()
+        assert history.ticket_editor.document() is not main_editor.document()
+        assert abs(main_editor.document().textWidth() - main_vw) <= 2.0
+        assert main_editor.document().textWidth() > 700.0
+
+        # Resizing main editor updates its own document width cleanly
+        main_editor.resize(1120, 640)
+        qapp.processEvents()
+        new_vw = float(main_editor.viewport().width())
+        assert new_vw > main_vw
+        assert abs(main_editor.document().textWidth() - new_vw) <= 2.0
+    finally:
+        m365.unbind_active_ticket()
+        history.unbind_active_ticket()
+        main_editor.close()
+        m365.close()
+        history.close()
+        main_editor.deleteLater()
+        m365.deleteLater()
+        history.deleteLater()
+        db_mgr.close()

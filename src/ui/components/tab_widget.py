@@ -861,13 +861,6 @@ class TechPadTabWidget(QTabWidget):
         """Aligns the editor pane top aura accent border with the active tab color."""
         idx = self.currentIndex()
         accent = self.get_tab_color(idx).name() if idx >= 0 else "#38bdf8"
-        if self.property("detachedTheme") == "light_slate":
-            self.setStyleSheet(
-                "QTabWidget::pane { "
-                f"border: 1px solid #94a3b8; border-top: 2px solid {accent}; background-color: #e4eaf1; "
-                "}"
-            )
-            return
         self.setStyleSheet(
             "QTabWidget::pane { "
             f"border: 1px solid #24324d; border-top: 2px solid {accent}; background-color: #0e1422; "

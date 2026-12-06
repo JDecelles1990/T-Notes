@@ -223,6 +223,14 @@ class ScratchpadService:
         """Returns active 3-axis troubleshooting taxonomy nodes."""
         return self.repo.list_taxonomy_nodes(axis=axis)
 
+    def create_custom_taxonomy_node(self, *, axis: str, label: str) -> Dict[str, Any]:
+        """Creates and persists a custom taxonomy tag under Domain, Symptom, or Resolution."""
+        return self.repo.create_custom_taxonomy_node(axis=axis, label=label)
+
+    def delete_custom_taxonomy_node(self, *, slug: str) -> bool:
+        """Deletes a user-created custom taxonomy tag by slug."""
+        return self.repo.delete_custom_taxonomy_node(slug=slug)
+
     def assign_ticket_taxonomy(
         self,
         scratchpad_id: int,

@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 from typing import Sequence
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from src.database.history_fts import (
+    create_custom_taxonomy_node,
+    delete_custom_taxonomy_node,
     get_ticket_taxonomy,
     list_taxonomy_nodes,
     suggest_taxonomy_for_text,
@@ -162,7 +167,7 @@ class ArchiveTaxonomyDialog(QDialog):
 
 
 class EditTicketTaxonomyDialog(QDialog):
-    """Modal dialog for retroactively viewing, suggesting, and editing tags on an archived ticket."""
+    """Modal dialog for retroactively viewing, adding/deleting custom tags, and editing tags on an archived ticket."""
 
     def __init__(
         self,
@@ -173,6 +178,7 @@ class EditTicketTaxonomyDialog(QDialog):
         title: str = "",
         body_text: str = "",
         conn: sqlite3.Connection | None = None,
+        scratchpad_service=None,
         nodes: Sequence[dict[str, object]] | None = None,
         saved_tags: Sequence[dict[str, object] | str] | None = None,
         parent: QWidget | None = None,
@@ -180,8 +186,10 @@ class EditTicketTaxonomyDialog(QDialog):
         super().__init__(parent)
         self._ticket_id = int(ticket_id)
         self._conn = conn
+        self._scratchpad_service = scratchpad_service
         self._title_text = title or ""
         self._body_text = body_text or ""
+        self.custom_tags_changed: bool = False
 
         self.setWindowTitle("Edit Ticket Taxonomy Tags")
         self.setModal(True)
@@ -203,22 +211,84 @@ class EditTicketTaxonomyDialog(QDialog):
         )
         header_bar.addWidget(self.summary_label, stretch=1)
 
-        self.suggest_btn = QPushButton("✦ Suggest Tags", self)
-        self.suggest_btn.setAutoDefault(False)
-        self.suggest_btn.setToolTip("Auto-suggest matching EN/FR Domain, Symptom & Resolution tags from note text")
-        self.suggest_btn.clicked.connect(self._on_suggest_clicked)
-        header_bar.addWidget(self.suggest_btn)
+        self.add_tag_btn = QPushButton("+ Add Tag", self)
+        self.add_tag_btn.setAutoDefault(False)
+        self.add_tag_btn.setToolTip("Add a custom tag under Domain, Symptom, or Resolution")
+        self.add_tag_btn.clicked.connect(self._toggle_add_tag_bar)
+        header_bar.addWidget(self.add_tag_btn)
         root.addLayout(header_bar)
 
+        # Compact inline input bar for adding custom taxonomy tags
+        self.add_tag_bar = QFrame(self)
+        self.add_tag_bar.setObjectName("addTagInlineBar")
+        self.add_tag_bar.setStyleSheet(
+            "QFrame#addTagInlineBar { "
+            "background-color: rgba(15, 23, 42, 0.85); "
+            "border: 1px solid rgba(56, 189, 248, 0.32); "
+            "border-radius: 6px; }"
+        )
+        bar_outer = QVBoxLayout(self.add_tag_bar)
+        bar_outer.setContentsMargins(10, 8, 10, 8)
+        bar_outer.setSpacing(4)
+
+        bar_row = QHBoxLayout()
+        bar_row.setSpacing(6)
+
+        self.add_tag_category = QComboBox(self.add_tag_bar)
+        self.add_tag_category.addItem("Domain", "domain")
+        self.add_tag_category.addItem("Symptom", "symptom")
+        self.add_tag_category.addItem("Resolution", "resolution")
+        self.add_tag_category.setMinimumWidth(115)
+        bar_row.addWidget(self.add_tag_category)
+
+        self.add_tag_input = QLineEdit(self.add_tag_bar)
+        self.add_tag_input.setPlaceholderText("New custom tag name...")
+        self.add_tag_input.returnPressed.connect(self._submit_custom_tag)
+        self.add_tag_input.textChanged.connect(lambda _t: self._clear_add_tag_error())
+        self.add_tag_category.currentIndexChanged.connect(lambda _i: self._clear_add_tag_error())
+        bar_row.addWidget(self.add_tag_input, stretch=1)
+
+        self.add_tag_confirm_btn = QPushButton("Add", self.add_tag_bar)
+        self.add_tag_confirm_btn.setAutoDefault(False)
+        self.add_tag_confirm_btn.clicked.connect(self._submit_custom_tag)
+        bar_row.addWidget(self.add_tag_confirm_btn)
+
+        self.add_tag_cancel_btn = QPushButton("Cancel", self.add_tag_bar)
+        self.add_tag_cancel_btn.setAutoDefault(False)
+        self.add_tag_cancel_btn.clicked.connect(self._hide_add_tag_bar)
+        bar_row.addWidget(self.add_tag_cancel_btn)
+
+        bar_outer.addLayout(bar_row)
+
+        self.add_tag_error_label = QLabel("", self.add_tag_bar)
+        self.add_tag_error_label.setStyleSheet("color: #f87171; font-size: 11px;")
+        self.add_tag_error_label.setVisible(False)
+        bar_outer.addWidget(self.add_tag_error_label)
+
+        self.add_tag_bar.setVisible(False)
+        self.add_tag_input.installEventFilter(self)
+        self.add_tag_category.installEventFilter(self)
+        root.addWidget(self.add_tag_bar)
+
         resolved_nodes = list(nodes) if nodes is not None else None
+        if resolved_nodes is None and scratchpad_service is not None:
+            resolved_nodes = scratchpad_service.list_taxonomy_nodes() or None
         if resolved_nodes is None and conn is not None:
             resolved_nodes = list_taxonomy_nodes(conn, active_only=True) or None
 
         self.pill_selector = TaxonomyPillSelector(nodes=resolved_nodes, conn=conn, parent=self)
+        self.pill_selector.set_legend_text(
+            "Click any pill to toggle tags · Use + Add Tag to create or × to delete custom tags"
+        )
+        self.pill_selector.custom_tag_delete_requested.connect(self._on_delete_custom_tag)
         initial_tags = (
             list(saved_tags)
             if saved_tags is not None
-            else (get_ticket_taxonomy(conn, self._ticket_id) if conn is not None else [])
+            else (
+                scratchpad_service.get_ticket_taxonomy(self._ticket_id)
+                if scratchpad_service is not None
+                else (get_ticket_taxonomy(conn, self._ticket_id) if conn is not None else [])
+            )
         )
         self.pill_selector.set_saved_tags(initial_tags)
         root.addWidget(self.pill_selector)
@@ -248,6 +318,92 @@ class EditTicketTaxonomyDialog(QDialog):
         root.addLayout(btn_row)
 
         self.save_btn.setFocus()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if (
+            obj in (self.add_tag_input, self.add_tag_category)
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() == Qt.Key.Key_Escape
+            and self.add_tag_bar.isVisible()
+        ):
+            self._hide_add_tag_bar()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _toggle_add_tag_bar(self) -> None:
+        if self.add_tag_bar.isVisible():
+            self._hide_add_tag_bar()
+        else:
+            self._clear_add_tag_error()
+            self.add_tag_bar.setVisible(True)
+            self.add_tag_input.setFocus()
+
+    def _hide_add_tag_bar(self) -> None:
+        self.add_tag_input.clear()
+        self._clear_add_tag_error()
+        self.add_tag_bar.setVisible(False)
+        self.add_tag_btn.setFocus()
+
+    def _clear_add_tag_error(self) -> None:
+        self.add_tag_error_label.clear()
+        self.add_tag_error_label.setVisible(False)
+
+    def _show_add_tag_error(self, message: str) -> None:
+        self.add_tag_error_label.setText(message)
+        self.add_tag_error_label.setVisible(True)
+
+    def _submit_custom_tag(self) -> bool:
+        axis = str(self.add_tag_category.currentData() or "").strip().lower()
+        if axis not in ("domain", "symptom", "resolution"):
+            self._show_add_tag_error("Please select Domain, Symptom, or Resolution.")
+            return False
+
+        cleaned_label = re.sub(r"\s+", " ", self.add_tag_input.text().strip())
+        if not cleaned_label:
+            self._show_add_tag_error("Tag name cannot be empty.")
+            return False
+
+        if self.pill_selector.has_label_in_axis(axis, cleaned_label):
+            self._show_add_tag_error(f"Tag '{cleaned_label}' already exists in {axis.title()}.")
+            return False
+
+        try:
+            if self._scratchpad_service is not None:
+                created = self._scratchpad_service.create_custom_taxonomy_node(axis=axis, label=cleaned_label)
+            elif self._conn is not None:
+                created = create_custom_taxonomy_node(self._conn, axis=axis, label=cleaned_label)
+            else:
+                slug_base = re.sub(r"[^a-z0-9]+", "_", cleaned_label.lower()).strip("_") or "tag"
+                created = {
+                    "id": 0,
+                    "slug": f"{axis}.custom.{slug_base}",
+                    "axis": axis,
+                    "label": cleaned_label,
+                    "parent_slug": None,
+                    "aliases": [],
+                    "sort_order": 999,
+                    "is_active": True,
+                    "is_custom": True,
+                }
+        except ValueError as exc:
+            self._show_add_tag_error(str(exc))
+            return False
+
+        self.pill_selector.add_custom_node(created, checked=True)
+        self.custom_tags_changed = True
+        self._hide_add_tag_bar()
+        return True
+
+    def _on_delete_custom_tag(self, slug: str) -> bool:
+        deleted = True
+        if self._scratchpad_service is not None:
+            deleted = self._scratchpad_service.delete_custom_taxonomy_node(slug=slug)
+        elif self._conn is not None:
+            deleted = delete_custom_taxonomy_node(self._conn, slug=slug)
+        if deleted:
+            self.pill_selector.remove_custom_node(slug)
+            self.custom_tags_changed = True
+        return deleted
 
     def _on_suggest_clicked(self) -> None:
         suggestions = suggest_taxonomy_for_text(

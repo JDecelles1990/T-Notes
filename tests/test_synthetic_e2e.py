@@ -360,7 +360,8 @@ def test_scenario_3_headless_ui_workflow_archive_edit_restore_clone(qapp, tmp_pa
         def _edit_tags_suggest_and_save():
             modal = QApplication.activeModalWidget()
             assert isinstance(modal, EditTicketTaxonomyDialog)
-            modal.suggest_btn.click()
+            assert modal.add_tag_btn.text() == "+ Add Tag"
+            modal._on_suggest_clicked()
             modal.pill_selector.pill_buttons["symptom.permissions_access"].click()
             modal.save_btn.click()
 

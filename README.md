@@ -166,8 +166,8 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Alt+F8` | Application-Wide (Main / Detached) | Toggle between active window's ticket scratchpad and its **M365 Launcher** workspace |
 | `Alt+T` | Application-Wide | Toggle Always-on-Top **Mini-HUD** docked right-sidebar mode |
 | `Alt+Z` | T-Notes Workspace | Toggle side-by-side **Split View** (or compact single-pane switch below 750 px) |
-| `Ctrl+Alt+D` | T-Notes Workspace & Tab Menu | Detach active ticket into single-process top-level **Detached Ticket Window** |
-| `Ctrl+\` | Detached Ticket Window | Open vertical **4-Pane Ticket Picker** (`◫ Split`) to mount a ticket into Detached Split |
+| `Ctrl+Shift+N` | T-Notes Workspace & Tab Menu | Detach active ticket into single-process top-level **Detached Ticket Window** |
+| `Ctrl+\` / `Alt+Z` | Detached Ticket Window | Toggle inline left-pane ticket picker (`◫ Split`) to mount a ticket into Detached Split |
 | `Alt+Shift+Z` | T-Notes (Compact Split) | Switch active editor pane (`Pane 1/2` ↔ `Pane 2/2`) when Split View is narrow |
 | `Alt+H` | T-Notes Workspace | Toggle History & FTS5 Archive Side Drawer |
 | `Ctrl+Shift+F` | Application-Wide | Open full-page **History Search** workspace and focus search bar |

@@ -250,6 +250,8 @@ class HistorySearchPage(QWidget):
         self.image_service = None
         self._stopwatch = None
         self._active_editor: TechPadEditor | None = None
+        self._synced_source_editor: TechPadEditor | None = None
+        self._syncing_active_editor: bool = False
         self._current_ticket_number = ""
         self.ticket_editor: TechPadEditor | None = None
         self._taxonomy_labels: dict[str, str] = {}
@@ -414,6 +416,8 @@ class HistorySearchPage(QWidget):
 
         self.preview_edit = QPlainTextEdit()
         self.preview_edit.setReadOnly(True)
+        self.preview_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.preview_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.preview_edit.setPlaceholderText("Ticket notes preview...")
 
         right_layout.addWidget(self.meta_label)
@@ -1160,10 +1164,14 @@ class HistorySearchPage(QWidget):
             title=str(self._current_ticket["title"]),
             body_text=str(self._current_ticket["body"]),
             conn=self._get_conn(),
+            scratchpad_service=self.scratchpad_service,
             parent=self,
         )
         self._last_edit_tags_dialog = dlg
-        if dlg.exec() == QDialog.DialogCode.Accepted:
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        if getattr(dlg, "custom_tags_changed", False):
+            self._reload_taxonomy_filters()
+        if accepted:
             self.apply_ticket_taxonomy_edits(ticket_id, dlg.selected_assignments())
             return True
         return False
@@ -1230,6 +1238,9 @@ class HistorySearchPage(QWidget):
                 image_service=self.image_service,
                 parent=self.ticket_sidebar,
             )
+            self.ticket_editor.setProperty("_is_secondary_sidebar_editor", True)
+            self.ticket_editor.setLineWrapMode(TechPadEditor.LineWrapMode.WidgetWidth)
+            self.ticket_editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.ticket_editor.setPlaceholderText("Ticket notes...")
             self.ticket_editor.currentCharFormatChanged.connect(self._update_format_states)
             self.ticket_editor.content_modified.connect(self._on_editor_content_modified)
@@ -1285,6 +1296,7 @@ class HistorySearchPage(QWidget):
             self._stopwatch.time_updated.connect(self._on_stopwatch_tick)
             self._update_stopwatch_ui()
 
+        self._disconnect_active_editor_sync()
         self._active_editor = editor
         if editor is None:
             self.lbl_ticket_id.setText("No Ticket")
@@ -1293,6 +1305,7 @@ class HistorySearchPage(QWidget):
             self.btn_template.setEnabled(False)
             self.btn_copy_note.setEnabled(False)
             self.btn_more.setEnabled(False)
+            ticket_editor.setDocument(QTextDocument(ticket_editor))
             ticket_editor.setEnabled(False)
             ticket_editor.setPlainText("")
             return
@@ -1301,9 +1314,15 @@ class HistorySearchPage(QWidget):
         self.btn_copy_note.setEnabled(True)
         self.btn_more.setEnabled(True)
         ticket_editor.setEnabled(True)
-        ticket_editor.scratchpad_id = editor.scratchpad_id
-        ticket_editor.in_memory_images = editor.in_memory_images
-        ticket_editor.setDocument(editor.document())
+        if ticket_editor.document() is editor.document():
+            ticket_editor.setDocument(QTextDocument(ticket_editor))
+        ticket_editor.apply_synced_html(
+            editor.toHtml(),
+            scratchpad_id=editor.scratchpad_id,
+            in_memory_images=editor.in_memory_images,
+        )
+        editor.content_modified.connect(self._sync_from_active_editor)
+        self._synced_source_editor = editor
 
         ticket = ticket_data or (self.scratchpad_service.get_ticket(editor.scratchpad_id) if self.scratchpad_service else None) or {}
         t_num = ticket.get("ticket_number", "")
@@ -1314,6 +1333,41 @@ class HistorySearchPage(QWidget):
         self.lbl_ticket_id.setText(f"#{t_num}" if t_num else "Ticket")
         self.lbl_ticket_client.setText(f"Client: {client}")
         self.lbl_ticket_subject.setText(f"Subject: {title}")
+
+    def _disconnect_active_editor_sync(self) -> None:
+        if self._synced_source_editor is not None:
+            try:
+                self._synced_source_editor.content_modified.disconnect(self._sync_from_active_editor)
+            except (RuntimeError, TypeError):
+                pass
+            self._synced_source_editor = None
+
+    def _sync_from_active_editor(self, scratchpad_id: int) -> None:
+        if self._syncing_active_editor or self._active_editor is None or self.ticket_editor is None:
+            return
+        if self._active_editor.scratchpad_id != scratchpad_id:
+            return
+        self._syncing_active_editor = True
+        try:
+            self.ticket_editor.apply_synced_html(
+                self._active_editor.toHtml(),
+                scratchpad_id=scratchpad_id,
+                in_memory_images=self._active_editor.in_memory_images,
+            )
+        finally:
+            self._syncing_active_editor = False
+
+    def unbind_active_ticket(self) -> None:
+        """Detaches ticket_editor from any active editor sync while History Search is inactive."""
+        self._disconnect_active_editor_sync()
+        self._active_editor = None
+        if self.ticket_editor is not None:
+            self.ticket_editor.blockSignals(True)
+            try:
+                self.ticket_editor.setDocument(QTextDocument(self.ticket_editor))
+                self.ticket_editor.setEnabled(False)
+            finally:
+                self.ticket_editor.blockSignals(False)
 
     def _on_stopwatch_tick(self, _sid: int, _elapsed_seconds: int) -> None:
         self._update_stopwatch_ui()
@@ -1334,6 +1388,21 @@ class HistorySearchPage(QWidget):
             self._update_stopwatch_ui()
 
     def _on_editor_content_modified(self, scratchpad_id: int) -> None:
+        if (
+            not self._syncing_active_editor
+            and self._active_editor is not None
+            and self.ticket_editor is not None
+            and self._active_editor.scratchpad_id == scratchpad_id
+        ):
+            self._syncing_active_editor = True
+            try:
+                self._active_editor.apply_synced_html(
+                    self.ticket_editor.toHtml(),
+                    scratchpad_id=scratchpad_id,
+                    in_memory_images=self.ticket_editor.in_memory_images,
+                )
+            finally:
+                self._syncing_active_editor = False
         self.note_modified.emit(scratchpad_id)
 
     def _update_format_states(self, fmt: QTextCharFormat) -> None:

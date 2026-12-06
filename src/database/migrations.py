@@ -135,6 +135,10 @@ def init_database(db_manager: DatabaseManager) -> None:
 
     # 9. Apply versioned history FTS5 migration, sync triggers, and initial backfill
     migrate_history_fts(conn)
+    with conn:
+        tax_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(taxonomy_nodes);").fetchall()}
+        if tax_cols and "is_custom" not in tax_cols:
+            conn.execute("ALTER TABLE taxonomy_nodes ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0;")
     # 10. Apply versioned semantic embeddings migration (PRAGMA user_version = 4)
     migrate_semantic_embeddings(conn)
     # 11. Ensure scratchpad_embeddings table exists idempotently for Local AI Related Notes

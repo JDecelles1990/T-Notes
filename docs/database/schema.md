@@ -160,7 +160,7 @@ Managed atomically via `M365CompanyRepository` (`src/repositories/m365_company_r
 ### 2.9 `taxonomy_nodes` & `ticket_taxonomy`
 Stores the editable 3-axis troubleshooting taxonomy (`domain`, `symptom`, `resolution`) seeded from `src/database/taxonomy_seed.json` and links archived/active tickets to taxonomy nodes (`ON DELETE CASCADE`).
 
-- `taxonomy_nodes`: `id`, `slug` (`UNIQUE`), `axis` (`domain` | `symptom` | `resolution`), `label`, `parent_slug` (`FOREIGN KEY -> taxonomy_nodes(slug) ON DELETE SET NULL`), `aliases_json`, `sort_order`, `is_active`, `created_at`, `updated_at`. Indexed via `idx_taxonomy_nodes_axis`.
+- `taxonomy_nodes`: `id`, `slug` (`UNIQUE`), `axis` (`domain` | `symptom` | `resolution`), `label`, `parent_slug` (`FOREIGN KEY -> taxonomy_nodes(slug) ON DELETE SET NULL`), `aliases_json`, `sort_order`, `is_active`, `is_custom` (`0` = seeded, `1` = user-created custom tag, idempotently migrated in `init_database()`), `created_at`, `updated_at`. Indexed via `idx_taxonomy_nodes_axis`.
 - `ticket_taxonomy`: `(ticket_id, node_id)` composite `PRIMARY KEY` referencing `scratchpads(id) ON DELETE CASCADE` and `taxonomy_nodes(id) ON DELETE CASCADE`, with `source`, `confidence`, and `assigned_at`. Indexed via `idx_ticket_taxonomy_node`.
 
 ---

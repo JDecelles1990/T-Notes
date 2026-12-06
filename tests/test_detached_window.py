@@ -7,6 +7,8 @@ import re
 
 import pytest
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QStatusBar
 
 from src.core.ticket_placement import (
     DETACHED_LEFT,
@@ -24,7 +26,9 @@ from src.repositories.session_repository import SessionRepository
 from src.services.image_service import ImageService
 from src.services.scratchpad_service import ScratchpadService
 from src.services.session_service import SessionService
-from src.ui.detached_window import DetachedTicketWindow
+from src.ui.components.custom_title_bar import CustomTitleBar
+from src.ui.components.toolbar import TechPadToolBar
+from src.ui.detached_window import DetachedTicketWindow, InlineTicketPickerPanel
 from src.ui.main_window import TechPadMainWindow
 
 
@@ -116,7 +120,7 @@ def isolated_main_window(qapp, tmp_path):
         win.deleteLater()
 
 
-def test_detached_window_flags_theme_isolation_and_dock_on_tab_and_window_close(isolated_main_window, qapp):
+def test_detached_window_flags_theme_parity_and_dock_on_tab_and_window_close(isolated_main_window, qapp):
     win, scratch_service, _session_service = isolated_main_window
     win.show()
     qapp.processEvents()
@@ -140,13 +144,34 @@ def test_detached_window_flags_theme_isolation_and_dock_on_tab_and_window_close(
 
     assert isinstance(detached, DetachedTicketWindow)
     assert detached.parent() is None
-    win_type = detached.windowFlags() & Qt.WindowType.WindowType_Mask
+    flags = detached.windowFlags()
+    win_type = flags & Qt.WindowType.WindowType_Mask
     assert win_type == Qt.WindowType.Window
     assert win_type != Qt.WindowType.Tool
     assert win_type != Qt.WindowType.Popup
+    assert bool(flags & Qt.WindowType.WindowSystemMenuHint)
+    assert bool(flags & Qt.WindowType.WindowMinimizeButtonHint)
+    assert bool(flags & Qt.WindowType.WindowMaximizeButtonHint)
     assert detached.objectName() == "DetachedTicketWindow"
-    assert "#DCE3EC" in detached.styleSheet() or "#dce3ec" in detached.styleSheet().lower()
-    assert "#EEF2F7" in detached.styleSheet() or "#eef2f7" in detached.styleSheet().lower()
+
+    # Full dark Cyber Neon Aurora parity (no light slate overrides)
+    det_qss = detached.styleSheet().lower()
+    assert "#dce3ec" not in det_qss
+    assert "#eef2f7" not in det_qss
+    assert "#0b101b" in det_qss or "qmainwindow" in det_qss
+
+    # CustomTitleBar, Row 1 + Row 2 TechPadToolBar, and bottom QStatusBar with ↩ Dock Back
+    assert isinstance(detached.title_bar, CustomTitleBar)
+    assert "Detached" in detached.title_bar.title_label.text()
+    assert isinstance(detached.toolbar, TechPadToolBar)
+    assert detached.toolbar.secondary_toolbar is not None
+    assert isinstance(detached.statusBar(), QStatusBar)
+    assert detached.btn_dock_back.text() == "↩"
+    assert detached.btn_status_hud.text() == "📌"
+    assert detached.btn_m365.text() == "🪟"
+    assert detached.btn_toggle_split.text() == "◫"
+    assert detached.btn_toggle_drawer.text() == "🕰️"
+
     # Main T-Notes stylesheet remains untouched
     assert win.styleSheet() == orig_main_style
     assert detached.tab_widget.count() == 1
@@ -271,11 +296,76 @@ def test_build_four_pane_directory_excludes_archived_and_groups_four_slots():
     assert 99 not in all_ids
 
 
-def test_detached_split_picker_four_concurrent_panes_and_origin_dock_back(isolated_main_window, qapp):
+def test_ctrl_shift_n_detaches_ticket_syncs_main_active_bar_and_stopwatch(isolated_main_window, qapp):
+    win, scratch_service, _session_service = isolated_main_window
+    win.show()
+    qapp.processEvents()
+
+    t0_id = win.tab_widget.get_scratchpad_id_at(0)
+    scratch_service.update_metadata(t0_id, "INC-100", "Alpha Corp", "Remaining Main Ticket")
+    win.tab_widget.update_tab_title(0, "INC-100", "Alpha Corp", "Remaining Main Ticket", 0)
+
+    win.create_new_tab()
+    qapp.processEvents()
+    win.tab_widget.setCurrentIndex(0)
+    qapp.processEvents()
+    t1_id = win.tab_widget.get_scratchpad_id_at(1)
+    scratch_service.update_metadata(t1_id, "INC-245", "Contoso", "Detached Stopwatch Ticket")
+    scratch_service.update_elapsed_time(t1_id, 14700)  # 245 minutes
+    win.tab_widget.update_tab_title(1, "INC-245", "Contoso", "Detached Stopwatch Ticket", 14700)
+    win.tab_widget.setCurrentIndex(1)
+    qapp.processEvents()
+    assert "INC-245" in win.lbl_active_info.text()
+
+    # Trigger Ctrl+Shift+N from the active editor
+    active_ed = win.tab_widget.get_current_editor()
+    assert active_ed is not None
+    active_ed.setFocus()
+    QTest.keyClick(
+        active_ed,
+        Qt.Key.Key_N,
+        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+    )
+    qapp.processEvents()
+
+    detached = win._detached_window
+    assert detached is not None and detached.isVisible()
+    assert detached.get_detached_left_ids() == [t1_id]
+
+    # Main T-Notes immediately updates its bottom Active Ticket bar and stopwatch to t0_id
+    assert "INC-100" in win.lbl_active_info.text()
+    assert "INC-245" not in win.lbl_active_info.text()
+    assert win.toolbar.stopwatch.current_scratchpad_id == t0_id
+
+    # Detached window displays INC-245 and syncs stopwatch + tab title (245m)
+    assert "INC-245" in detached.lbl_active_info.text()
+    assert detached.toolbar.stopwatch.current_scratchpad_id == t1_id
+    assert detached.toolbar.stopwatch.elapsed_seconds == 14700
+    assert "04:05:00" in detached.toolbar.stopwatch.lbl_time.text()
+    assert "(245m)" in detached.tab_widget.tabText(0)
+
+    # Advance detached stopwatch by 60s -> tab title updates to (246m) and persists on dock-back
+    for _ in range(60):
+        detached.toolbar.stopwatch._seconds += 1
+    detached.toolbar.stopwatch._update_display()
+    detached._on_stopwatch_time_updated(t1_id, 14760)
+    qapp.processEvents()
+    assert "(246m)" in detached.tab_widget.tabText(0)
+
+    detached.btn_dock_back.click()
+    qapp.processEvents()
+    assert scratch_service.get_ticket(t1_id)["elapsed_seconds"] == 14760
+
+
+def test_detached_inline_split_picker_four_concurrent_panes_and_origin_dock_back(isolated_main_window, qapp):
     win, scratch_service, _session_service = isolated_main_window
     win.resize(1100, 750)
     win.show()
     qapp.processEvents()
+
+    # Create an archived ticket to confirm InlineTicketPickerPanel strictly excludes History
+    arch = scratch_service.create_ticket(ticket_number="INC-9999", client_name="OldCo", title="Archived")
+    scratch_service.archive_ticket(arch["id"])
 
     # Build 4+ active tickets across main_left and main_split
     win.create_new_tab()
@@ -297,15 +387,24 @@ def test_detached_split_picker_four_concurrent_panes_and_origin_dock_back(isolat
     qapp.processEvents()
     assert detached is not None
     assert detached.tab_widget.count() == 1
-    assert "Detached Left" in detached.lbl_location_badge.text()
+    t0_meta = scratch_service.get_ticket(t_ids[0])
+    assert t0_meta["ticket_number"] in detached.lbl_active_info.text()
 
-    # Open 4-Pane Picker dialog cleanly (without modal blocking), verify Main Split & Main Left active pills
-    picker = detached.create_split_picker_dialog()
+    # Clicking bottom-left ◫ opens InlineTicketPickerPanel inside left_pane_stack (NO modal/popup dialog)
+    detached.btn_toggle_split.click()
+    qapp.processEvents()
+    assert QApplication.activeModalWidget() is None
+    assert detached.is_picker_open is True
+    assert not detached.left_pane_stack.isHidden()
+    picker = detached.left_pane_stack.currentWidget()
+    assert isinstance(picker, InlineTicketPickerPanel)
+
     row_texts = [picker.list_widget.item(i).text() for i in range(picker.list_widget.count())]
     assert any("Main Window — Left Pane" in txt for txt in row_texts)
     assert any("Main Window — Split Pane" in txt for txt in row_texts)
     assert any("★ Active • Main Split" in txt for txt in row_texts)
     assert any("★ Active • Main Left" in txt for txt in row_texts)
+    assert not any("INC-9999" in txt for txt in row_texts)
 
     # Filter picker for t_ids[3]'s ticket and pick it into Detached Split
     t3_meta = scratch_service.get_ticket(t_ids[3])
@@ -320,16 +419,18 @@ def test_detached_split_picker_four_concurrent_panes_and_origin_dock_back(isolat
     picker._on_item_activated(selectable_items[0])
     qapp.processEvents()
 
-    # Now all 4 panes hold distinct single-owner active tickets simultaneously:
+    # Now left_pane_stack swapped to secondary_tab_widget and all 4 panes hold distinct active tickets:
     # main_left=[t1], main_split=[t2], detached_left=[t0], detached_split=[t3]
+    assert detached.is_picker_open is False
     assert detached.is_split_open is True
+    assert detached.left_pane_stack.currentWidget() is detached.secondary_tab_widget
     assert detached.get_detached_left_ids() == [t_ids[0]]
     assert detached.get_detached_split_ids() == [t_ids[3]]
     assert win.tab_widget.get_scratchpad_id_at(0) == t_ids[1]
     assert win.secondary_tab_widget.get_scratchpad_id_at(0) == t_ids[2]
-    assert "Detached Split • from Main Split" in detached.lbl_location_badge.text()
+    assert t3_meta["ticket_number"] in detached.lbl_active_info.text()
 
-    # Edit in Detached Split and close its tab (X) -> docks ONLY t3 back to main_split and collapses detached_split
+    # Edit in Detached Split and close its tab (X) -> docks ONLY t3 back to main_split and collapses left_pane_stack
     det_split_ed = detached.secondary_tab_widget.get_current_editor()
     assert det_split_ed is not None and det_split_ed.scratchpad_id == t_ids[3]
     det_split_ed.textCursor().insertText("Split pane edit ")
@@ -338,12 +439,22 @@ def test_detached_split_picker_four_concurrent_panes_and_origin_dock_back(isolat
     detached.secondary_tab_widget.tab_close_prompted.emit(0)
     qapp.processEvents()
     assert detached.is_split_open is False
+    assert detached.left_pane_stack.isHidden() is True
     assert detached.get_detached_left_ids() == [t_ids[0]]
     assert [
         win.secondary_tab_widget.get_scratchpad_id_at(i)
         for i in range(win.secondary_tab_widget.count())
     ] == [t_ids[2], t_ids[3]]
     assert "Split pane edit" in scratch_service.get_ticket(t_ids[3])["content_html"]
+
+    # Re-open inline picker and cancel with ✕ -> collapses cleanly without moving any ticket
+    detached.btn_toggle_split.click()
+    qapp.processEvents()
+    assert detached.is_picker_open is True
+    detached.ticket_picker_panel.btn_cancel.click()
+    qapp.processEvents()
+    assert detached.is_picker_open is False
+    assert detached.left_pane_stack.isHidden() is True
 
     # Put t3 back into Detached Split and close DetachedTicketWindow via X -> both return to respective original panes
     assert win.move_ticket_to_detached_split(t_ids[3]) is True
@@ -368,14 +479,22 @@ def test_detached_modules_contain_no_sqlite3_or_raw_sql():
         r"\bSELECT\b.+\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\s+\w+\s+SET\b|\bDELETE\s+FROM\b|\bPRAGMA\s+\w+",
         re.IGNORECASE | re.DOTALL,
     )
-    for rel_path in ("src/core/ticket_placement.py", "src/ui/detached_window.py"):
+    for rel_path in (
+        "src/core/ticket_placement.py",
+        "src/core/m365_execution_guard.py",
+        "src/core/global_shortcuts.py",
+        "src/ui/detached_window.py",
+        "src/ui/components/window_chrome.py",
+        "src/ui/components/custom_title_bar.py",
+        "src/ui/main_window.py",
+    ):
         source = (root / rel_path).read_text(encoding="utf-8")
         tree = ast.parse(source, filename=rel_path)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert alias.name != "sqlite3"
+                    assert alias.name != "sqlite3", f"sqlite3 imported in {rel_path}"
             elif isinstance(node, ast.ImportFrom):
-                assert node.module != "sqlite3"
+                assert node.module != "sqlite3", f"sqlite3 imported in {rel_path}"
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                assert not raw_sql_re.search(node.value)
+                assert not raw_sql_re.search(node.value), f"Raw SQL string in {rel_path}: {node.value[:80]!r}"

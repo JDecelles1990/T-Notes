@@ -114,11 +114,13 @@ def test_detached_m365_binds_detached_editor_blocks_concurrent_live_and_restores
     qapp.processEvents()
     assert detached.is_m365_workspace is True
     assert detached.m365_workspace is not None
-    assert detached.m365_workspace.ticket_editor.document() is det_orig_ed.document()
+    assert detached.m365_workspace.ticket_editor.document() is not det_orig_ed.document()
     assert detached.m365_workspace.ticket_editor.document() is not main_ed.document()
 
-    # Simulate narrow textWidth while on M365 sidebar, then return -> sync_document_width restores full width
+    # Narrow textWidth on M365 sidebar must never shrink detached editor's document textWidth
     detached.m365_workspace.ticket_editor.document().setTextWidth(240.0)
+    expected_vw = float(det_orig_ed.viewport().width())
+    assert abs(det_orig_ed.document().textWidth() - expected_vw) <= 1.0
     detached.show_notes_workspace()
     qapp.processEvents()
     assert detached.is_m365_workspace is False

@@ -14,9 +14,11 @@ def match_global_shortcut(
     has_shift: bool,
     has_alt: bool,
 ) -> Optional[str]:
-    """Maps global Ctrl+P / Ctrl+Shift+P print shortcuts to semantic action names."""
+    """Maps global Ctrl+P / Ctrl+Shift+P / Ctrl+Shift+N shortcuts to semantic action names."""
     if not has_ctrl or has_alt:
         return None
     if key == Qt.Key_P:
         return "print_split" if has_shift else "print_active"
+    if key == Qt.Key_N and has_shift:
+        return "detach_active_ticket"
     return None

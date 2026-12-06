@@ -85,6 +85,14 @@ from src.ui.components.system_tray import TechPadSystemTray, get_or_create_app_i
 from src.ui.components.tab_widget import TechPadTabWidget
 from src.ui.components.toolbar import TechPadToolBar
 from src.ui.components.translation_worker import TranslationWorker
+from src.ui.components.window_chrome import (
+    CompactLabel,
+    FramelessResizeFilter,
+    apply_save_status_pill_style,
+    build_status_bar_pills,
+    format_active_ticket_text,
+    format_telemetry_text,
+)
 from src.ui.detached_window import DetachedTicketWindow
 from src.database.history_fts import suggest_taxonomy_for_text
 from src.ui.components.taxonomy_pill_selector import (
@@ -98,13 +106,6 @@ from src.ui.dialogs.settings_dialog import SettingsDialog
 from src.ui.dialogs.summary_formatter_dialog import SummaryFormatterDialog
 from src.services.summary_formatter_service import SummaryFormatterService
 from src.ui.m365.launcher_widget import M365LauncherWidget
-
-
-class CompactLabel(QLabel):
-    """QLabel whose minimumSizeHint width does not constrain narrow parent layouts."""
-
-    def minimumSizeHint(self) -> QSize:
-        return QSize(0, super().minimumSizeHint().height())
 
 
 class TechPadMainWindow(QMainWindow):
@@ -133,6 +134,7 @@ class TechPadMainWindow(QMainWindow):
         self.setMouseTracking(True)
         self._resize_border_width: int = 6
         self._resize_cursor_active: bool = False
+        self._frameless_resize_filter = FramelessResizeFilter(self, border_width=self._resize_border_width)
         self._clamping_geometry: bool = False
         self.resize(1100, 750)
         self.setMinimumSize(660, 400)
@@ -244,6 +246,14 @@ class TechPadMainWindow(QMainWindow):
                 self.toggle_window_visibility()
                 return True
 
+            # Let DetachedTicketWindow own its own window-scoped shortcuts
+            if (
+                isinstance(watched, QWidget)
+                and self._detached_window is not None
+                and watched.window() is self._detached_window
+            ):
+                return super().eventFilter(watched, event)
+
             # Alt+T remains global; it returns to Notes before entering HUD.
             if key == Qt.Key_T and has_alt and not has_ctrl and not has_shift:
                 self.toggle_mini_hud_mode()
@@ -277,6 +287,9 @@ class TechPadMainWindow(QMainWindow):
                     return True
                 if print_action == "print_active":
                     self._on_print_active_ticket()
+                    return True
+                if print_action == "detach_active_ticket":
+                    self.detach_active_ticket()
                     return True
                 # 1. Tab Reordering (Slide Left / Right): Ctrl + Shift + PageDown / PageUp
                 if has_shift:
@@ -321,80 +334,16 @@ class TechPadMainWindow(QMainWindow):
 
     def _hit_test_resize_edges(self, local_pos: QPoint) -> Qt.Edges:
         """Returns window resize edges hit by *local_pos*, or empty flags if interior/maximized."""
-        if self.isMaximized():
-            return Qt.Edges(0)
-        m = self._resize_border_width
-        w = self.width()
-        h = self.height()
-        x = local_pos.x()
-        y = local_pos.y()
-        if x < 0 or y < 0 or x > w or y > h:
-            return Qt.Edges(0)
-        edges = Qt.Edges(0)
-        if x <= m:
-            edges |= Qt.LeftEdge
-        elif x >= w - m:
-            edges |= Qt.RightEdge
-        if y <= m:
-            edges |= Qt.TopEdge
-        elif y >= h - m:
-            edges |= Qt.BottomEdge
-        return edges
+        return self._frameless_resize_filter.hit_test_edges(local_pos)
 
     @staticmethod
     def _cursor_for_resize_edges(edges: Qt.Edges) -> Optional[Qt.CursorShape]:
         """Maps a combination of window edges to the appropriate resize cursor shape."""
-        if edges in (Qt.LeftEdge | Qt.TopEdge, Qt.RightEdge | Qt.BottomEdge):
-            return Qt.SizeFDiagCursor
-        if edges in (Qt.RightEdge | Qt.TopEdge, Qt.LeftEdge | Qt.BottomEdge):
-            return Qt.SizeBDiagCursor
-        if edges in (Qt.LeftEdge, Qt.RightEdge):
-            return Qt.SizeHorCursor
-        if edges in (Qt.TopEdge, Qt.BottomEdge):
-            return Qt.SizeVerCursor
-        return None
+        return FramelessResizeFilter.cursor_for_edges(edges)
 
     def _handle_frameless_resize_event(self, watched: object, event: QEvent) -> bool:
         """Updates resize cursors on border hover and starts native system resize on press."""
-        if not isinstance(watched, QWidget) or watched.window() is not self:
-            return False
-        if (
-            not self.isVisible()
-            or self.isMaximized()
-            or QApplication.activeModalWidget() is not None
-            or QApplication.activePopupWidget() is not None
-        ):
-            if self._resize_cursor_active:
-                self.unsetCursor()
-                self._resize_cursor_active = False
-            return False
-
-        etype = event.type()
-        if etype in (QEvent.MouseMove, QEvent.HoverMove):
-            if hasattr(event, "buttons") and event.buttons() != Qt.NoButton:
-                return False
-            if hasattr(event, "globalPosition"):
-                local_pos = self.mapFromGlobal(event.globalPosition().toPoint())
-            else:
-                return False
-            edges = self._hit_test_resize_edges(local_pos)
-            cursor_shape = self._cursor_for_resize_edges(edges)
-            if cursor_shape is not None:
-                self.setCursor(cursor_shape)
-                self._resize_cursor_active = True
-            elif self._resize_cursor_active:
-                self.unsetCursor()
-                self._resize_cursor_active = False
-            return False
-
-        if etype == QEvent.MouseButtonPress and hasattr(event, "button") and event.button() == Qt.LeftButton:
-            local_pos = self.mapFromGlobal(event.globalPosition().toPoint())
-            edges = self._hit_test_resize_edges(local_pos)
-            if edges != Qt.Edges(0):
-                wh = self.windowHandle()
-                if wh is not None and wh.startSystemResize(edges):
-                    return True
-        return False
+        return self._frameless_resize_filter.handle_event(watched, event)
 
     def _setup_ui(self) -> None:
         # Custom Neon Aurora Glass Title Bar (replaces native OS title bar & QMenuBar)
@@ -615,11 +564,12 @@ class TechPadMainWindow(QMainWindow):
         self.btn_toggle_drawer.clicked.connect(self.toggle_history_search_page)
         self.status_bar.addWidget(self.btn_toggle_drawer)
 
-        # 4b. Compact Detach Active Ticket to Separate Window button (↗ / Ctrl+Alt+D)
+        # 4b. Compact Detach Active Ticket to Separate Window button (↗ / Ctrl+Shift+N)
         self.btn_detach_ticket = QPushButton("↗")
         self.btn_detach_ticket.setObjectName("btnSecondary")
         self.btn_detach_ticket.setFlat(True)
-        self.btn_detach_ticket.setToolTip("Detach Active Ticket to Separate Window (Ctrl+Alt+D — Desktop 2 Ready)")
+        self.btn_detach_ticket.setStyleSheet("padding: 2px 6px;")
+        self.btn_detach_ticket.setToolTip("Detach Active Ticket to Separate Window (Ctrl+Shift+N — Desktop 2 Ready)")
         self.btn_detach_ticket.setAccessibleName("Detach active ticket to separate window")
         self.btn_detach_ticket.clicked.connect(lambda: self.detach_active_ticket())
         self.status_bar.addWidget(self.btn_detach_ticket)
@@ -659,42 +609,14 @@ class TechPadMainWindow(QMainWindow):
         self.status_bar.messageChanged.connect(self._keep_status_buttons_visible)
 
         # 6. Save status indicator, glowing telemetry pill, and active ticket details
-        self.lbl_save_status = QLabel("● Saved")
-        self.lbl_save_status.setStyleSheet(
-            "color: #4ade80; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
-            "background-color: rgba(16, 185, 129, 0.12); "
-            "border: 1px solid rgba(74, 222, 128, 0.45); border-radius: 9px;"
-        )
-        self.status_bar.addWidget(self.lbl_save_status)
-
-        self.lbl_telemetry = QLabel("📝 0w • 1L")
-        self.lbl_telemetry.setToolTip("Live active note word, line, checklist, and embedded image metrics")
-        self.lbl_telemetry.setStyleSheet(
-            "color: #7dd3fc; font-weight: 600; padding: 2px 9px; margin-left: 6px; "
-            "background-color: rgba(56, 189, 248, 0.12); "
-            "border: 1px solid rgba(56, 189, 248, 0.40); border-radius: 9px;"
-        )
-        self.status_bar.addWidget(self.lbl_telemetry)
-
-        self.btn_related_history = QPushButton("💡 0 Related")
-        self.btn_related_history.setObjectName("btnSecondary")
-        self.btn_related_history.setFlat(True)
-        self.btn_related_history.setVisible(False)
-        self.btn_related_history.setFocusPolicy(Qt.StrongFocus)
-        self.btn_related_history.setAccessibleName("Open related past tickets")
-        self.btn_related_history.setToolTip("Open related archived tickets in History Search")
-        self.btn_related_history.setStyleSheet(
-            "color: #fde047; font-weight: 600; padding: 2px 9px; margin-left: 6px; "
-            "background-color: rgba(234, 179, 8, 0.14); "
-            "border: 1px solid rgba(250, 204, 21, 0.45); border-radius: 9px;"
-        )
+        (
+            self.lbl_save_status,
+            self.lbl_telemetry,
+            self.btn_related_history,
+            self.lbl_active_info,
+        ) = build_status_bar_pills(self.status_bar)
         self.btn_related_history.clicked.connect(self._on_related_history_pill_clicked)
-        self.status_bar.addWidget(self.btn_related_history)
         self._related_history_state: tuple[str, str, int] = ("", "", 0)
-
-        self.lbl_active_info = CompactLabel("")
-        self.lbl_active_info.setStyleSheet("color: #9cdcfe; padding-left: 14px;")
-        self.status_bar.addWidget(self.lbl_active_info)
 
         # 6b. Neon Aurora gradient shimmer accent strips (layout-non-intrusive overlays)
         self._toolbar_aurora_bar = AuroraAccentBar(height=2).attach_to(
@@ -822,7 +744,6 @@ class TechPadMainWindow(QMainWindow):
             QShortcut(QKeySequence("Ctrl+,"), self, self._open_settings_dialog, context=Qt.ApplicationShortcut),
             QShortcut(QKeySequence("Alt+Z"), self, self._toggle_split_view, context=Qt.ApplicationShortcut),
             QShortcut(QKeySequence("Alt+Shift+Z"), self, self.switch_compact_split_pane, context=Qt.ApplicationShortcut),
-            QShortcut(QKeySequence("Ctrl+Alt+D"), self, lambda: self.detach_active_ticket(), context=Qt.ApplicationShortcut),
         ]
         QShortcut(QKeySequence("Alt+T"), self, self.toggle_mini_hud_mode, context=Qt.ApplicationShortcut)
         QShortcut(QKeySequence("F8"), self, self.toggle_window_visibility, context=Qt.ApplicationShortcut)
@@ -986,6 +907,7 @@ class TechPadMainWindow(QMainWindow):
             return
 
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
 
         # Transform T-Notes button back into M365 Launcher button on bottom bar
         self.btn_m365.setText("🪟")
@@ -1055,8 +977,12 @@ class TechPadMainWindow(QMainWindow):
             self._clamp_geometry_to_screen()
             self._check_responsive_layout(self.width())
         active_ed = self._get_active_editor()
-        if active_ed is not None and hasattr(active_ed, "sync_document_width"):
-            active_ed.sync_document_width()
+        for pane_ed in (
+            self.tab_widget.get_current_editor() if hasattr(self, "tab_widget") else None,
+            self.secondary_tab_widget.get_current_editor() if hasattr(self, "secondary_tab_widget") else None,
+        ):
+            if pane_ed is not None and hasattr(pane_ed, "sync_document_width"):
+                pane_ed.sync_document_width()
         self._activate_and_focus(active_ed)
 
     def _setup_tray_and_hotkey(self) -> None:
@@ -1495,18 +1421,18 @@ class TechPadMainWindow(QMainWindow):
             self._logical_active_scratchpad_id = prim_ed.scratchpad_id
             return prim_ed
 
-        # 3. Check tracked logical active scratchpad ID
+        # 3. Check tracked logical active scratchpad ID (strictly inside Main panes)
         if getattr(self, "_logical_active_scratchpad_id", None):
             ed, tw, idx = self._find_editor_by_id(self._logical_active_scratchpad_id)
-            if ed and (ed.isVisible() or (tw and not tw.isHidden())):
+            if ed and tw in (self.tab_widget, self.secondary_tab_widget) and (ed.isVisible() or (tw and not tw.isHidden())):
                 return ed
 
-        # 4. Check toolbar's current editor reference
+        # 4. Check toolbar's current editor reference (strictly inside Main panes)
         if hasattr(self, "toolbar") and self.toolbar._current_editor:
             tb_ed = self.toolbar._current_editor
             if tb_ed not in (m365_ed, hist_ed):
                 _, tw, _ = self._find_editor_by_id(tb_ed.scratchpad_id)
-                if tb_ed.isVisible() or (tw and not tw.isHidden()):
+                if tw in (self.tab_widget, self.secondary_tab_widget) and (tb_ed.isVisible() or (tw and not tw.isHidden())):
                     return tb_ed
 
         # 5. Default fallback
@@ -1582,7 +1508,35 @@ class TechPadMainWindow(QMainWindow):
             dirty_ids=set(self._dirty_scratchpad_ids),
         )
 
+    def _build_detached_action_handlers(self) -> dict[str, Callable[..., Any]]:
+        """Builds callbacks delegating DetachedTicketWindow toolbar actions to Main services."""
+        return {
+            "insert_image": lambda ed: self._on_insert_image_file(target_editor=ed),
+            "skeleton_selected": lambda ed, name: self._on_skeleton_selected(name, target_editor=ed),
+            "add_template": lambda: self._on_add_new_template(),
+            "copy_formatted": lambda ed: self._on_copy_formatted_note(target_editor=ed),
+            "export_note": lambda ed: self._on_export_note(target_editor=ed),
+            "export_file": lambda ed: self._on_export_active_ticket_file(target_editor=ed),
+            "export_two_panes": lambda: self._on_export_active_two_panes(),
+            "export_all_active": lambda: self._on_export_all_active_tickets(),
+            "export_active_html": lambda ed: self._on_export_active_html(target_editor=ed),
+            "print_active": lambda ed: self._on_print_active_ticket(target_editor=ed),
+            "export_split_html": lambda: self._on_export_split_view_html(editor_pair=self._get_detached_split_pair()),
+            "print_split": lambda: self._on_print_split_view(editor_pair=self._get_detached_split_pair()),
+            "copy_client_email": lambda ed, lang: self._on_copy_client_email(lang, target_editor=ed),
+            "copy_psa_note": lambda ed, lang: self._on_copy_psa_note(lang, target_editor=ed),
+            "send_default_email": lambda ed: self._on_send_active_ticket_to_default_email(target_editor=ed),
+            "summary_dialog": lambda ed: self._open_summary_formatter_dialog(target_editor=ed),
+            "settings": lambda: self._open_settings_dialog(),
+            "command_palette": lambda: self._open_command_palette(),
+            "quick_tools": lambda ed: self._open_quick_tools(target_editor=ed),
+            "translate": lambda ed, append_below: self._on_translate_selection(append_below, target_editor=ed),
+            "ocr": lambda ed: self._on_screenshot_ocr_requested(target_editor=ed),
+            "kaomoji": lambda ed, single: self._on_insert_kaomoji(single, target_editor=ed),
+        }
+
     def _get_or_create_detached_window(self) -> DetachedTicketWindow:
+        handlers = self._build_detached_action_handlers()
         if self._detached_window is None:
             win = DetachedTicketWindow(
                 directory_provider=self.get_four_pane_directory,
@@ -1592,6 +1546,7 @@ class TechPadMainWindow(QMainWindow):
                 company_directory=getattr(self, "m365_company_directory", None),
                 execution_coordinator=self.m365_execution_coordinator,
                 get_history_conn=self._get_history_db_conn,
+                action_handlers=handlers,
             )
             win.dock_ticket_requested.connect(self.dock_ticket_back)
             win.dock_all_requested.connect(self.dock_all_detached_tickets)
@@ -1600,6 +1555,8 @@ class TechPadMainWindow(QMainWindow):
             win.close_detached_split_requested.connect(self.close_detached_split_pane)
             win.restore_ticket_requested.connect(self.restore_ticket_into_detached)
             win.note_modified.connect(self._on_editor_modified)
+            if self.scratchpad_service:
+                win.toolbar.update_templates_menu(self.scratchpad_service.get_custom_templates())
             self._detached_window = win
         else:
             self._detached_window.set_providers(
@@ -1610,6 +1567,7 @@ class TechPadMainWindow(QMainWindow):
                 company_directory=getattr(self, "m365_company_directory", None),
                 execution_coordinator=self.m365_execution_coordinator,
                 get_history_conn=self._get_history_db_conn,
+                action_handlers=handlers,
             )
         return self._detached_window
 
@@ -1720,14 +1678,18 @@ class TechPadMainWindow(QMainWindow):
             )
             ticket = self.scratchpad_service.get_ticket(scratchpad_id) or {"id": scratchpad_id}
             if self.toolbar.stopwatch.current_scratchpad_id == scratchpad_id:
+                elapsed = self.toolbar.stopwatch.elapsed_seconds
                 self.toolbar.stopwatch.save_current_state()
-                ticket["elapsed_seconds"] = self.toolbar.stopwatch.elapsed_seconds
+                self.toolbar.stopwatch.pause_timer()
+                self.scratchpad_service.update_elapsed_time(scratchpad_id, elapsed)
+                ticket["elapsed_seconds"] = elapsed
 
             tw.removeTab(idx)
             if origin_pane == MAIN_LEFT and self.tab_widget.count() == 0:
                 self.create_new_tab()
             elif origin_pane == MAIN_SPLIT and self.secondary_tab_widget.count() == 0:
                 self.close_split_view()
+            self._refresh_main_active_ticket_ui(transferred_id=scratchpad_id)
 
             detached_win.add_detached_split_editor(ticket, editor)
             detached_win.show()
@@ -1800,8 +1762,11 @@ class TechPadMainWindow(QMainWindow):
 
         ticket = self.scratchpad_service.get_ticket(sid) or {"id": sid}
         if self.toolbar.stopwatch.current_scratchpad_id == sid:
+            elapsed = self.toolbar.stopwatch.elapsed_seconds
             self.toolbar.stopwatch.save_current_state()
-            ticket["elapsed_seconds"] = self.toolbar.stopwatch.elapsed_seconds
+            self.toolbar.stopwatch.pause_timer()
+            self.scratchpad_service.update_elapsed_time(sid, elapsed)
+            ticket["elapsed_seconds"] = elapsed
 
         tw.removeTab(idx)
 
@@ -1810,6 +1775,7 @@ class TechPadMainWindow(QMainWindow):
             self.create_new_tab()
         elif origin_pane == MAIN_SPLIT and self.secondary_tab_widget.count() == 0:
             self.close_split_view()
+        self._refresh_main_active_ticket_ui(transferred_id=sid)
 
         detached_win = self._get_or_create_detached_window()
         detached_win.add_detached_editor(ticket, editor)
@@ -1819,6 +1785,26 @@ class TechPadMainWindow(QMainWindow):
         self._on_tabs_reordered()
         return detached_win
 
+    def _refresh_main_active_ticket_ui(self, *, transferred_id: Optional[int] = None) -> None:
+        """Immediately re-binds Main T-Notes' bottom Active Ticket bar, telemetry, and stopwatch."""
+        if transferred_id is not None and self._logical_active_scratchpad_id == transferred_id:
+            self._logical_active_scratchpad_id = None
+        if transferred_id is not None and getattr(self.toolbar, "_current_editor", None) is not None:
+            if self.toolbar._current_editor.scratchpad_id == transferred_id:
+                self.toolbar.set_active_editor(None)
+        remaining = self.tab_widget.get_current_editor()
+        if remaining is None and self.is_split_view_active:
+            remaining = self.secondary_tab_widget.get_current_editor()
+        if remaining is not None:
+            self._logical_active_scratchpad_id = remaining.scratchpad_id
+            self._on_editor_focused(remaining.scratchpad_id)
+            self._update_telemetry(remaining)
+        else:
+            self.toolbar.set_active_editor(None)
+            self.lbl_active_info.setText("")
+            self._update_telemetry(None)
+            self.toolbar.stopwatch.pause_timer()
+
     _detach_active_tab = detach_active_ticket
 
     def dock_ticket_back(self, scratchpad_id: int) -> bool:
@@ -1827,6 +1813,7 @@ class TechPadMainWindow(QMainWindow):
             return False
 
         self._execute_save(scratchpad_id)
+        self._detached_window.flush_stopwatch_for(scratchpad_id)
         editor = self._detached_window.take_editor(scratchpad_id)
         if editor is None:
             return False
@@ -1871,8 +1858,7 @@ class TechPadMainWindow(QMainWindow):
                 self._detached_window.add_detached_editor(rem_ticket, rem)
                 if self.placement_manager.get_slot(rem.scratchpad_id) == DETACHED_SPLIT:
                     self.placement_manager.set_slot(rem.scratchpad_id, DETACHED_LEFT)
-            self._detached_window.secondary_tab_widget.hide()
-            self._detached_window.btn_split_picker.setChecked(False)
+            self._detached_window.left_pane_stack.hide()
             self._detached_window.update_header_for_current()
         return True
 
@@ -1924,6 +1910,10 @@ class TechPadMainWindow(QMainWindow):
         if active and active.scratchpad_id == scratchpad_id:
             self._schedule_telemetry_update(active)
             self._sync_decorative_animations(False)
+        if getattr(self, "_detached_window", None) is not None:
+            det_active = self._detached_window.get_active_editor()
+            if det_active is not None and det_active.scratchpad_id == scratchpad_id:
+                self._detached_window._schedule_telemetry_update(det_active)
         debouncer = self._debounce_timers.get(scratchpad_id)
         if debouncer:
             char_count = (
@@ -2006,32 +1996,7 @@ class TechPadMainWindow(QMainWindow):
         if is_saved and self._dirty_scratchpad_ids:
             is_saved = False
             text = "Saving..." if any(t.is_active() for t in self._debounce_timers.values()) else "Save Failed"
-        prev_text = self.lbl_save_status.text()
-        if is_saved:
-            self.lbl_save_status.setText("● Saved")
-            self.lbl_save_status.setStyleSheet(
-                "color: #4ade80; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
-                "background-color: rgba(16, 185, 129, 0.12); "
-                "border: 1px solid rgba(74, 222, 128, 0.45); border-radius: 9px;"
-            )
-            if prev_text != "● Saved":
-                pulse_widget_glow(self.lbl_save_status, "#22c55e", 650)
-        else:
-            if "fail" in text.lower():
-                self.lbl_save_status.setText(f"● {text}")
-                self.lbl_save_status.setStyleSheet(
-                    "color: #fca5a5; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
-                    "background-color: rgba(239, 68, 68, 0.16); "
-                    "border: 1px solid rgba(239, 68, 68, 0.65); border-radius: 9px;"
-                )
-                pulse_widget_glow(self.lbl_save_status, "#ef4444", 750)
-            else:
-                self.lbl_save_status.setText("↻ Saving...")
-                self.lbl_save_status.setStyleSheet(
-                    "color: #fde047; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
-                    "background-color: rgba(234, 179, 8, 0.14); "
-                    "border: 1px solid rgba(250, 204, 21, 0.55); border-radius: 9px;"
-                )
+        apply_save_status_pill_style(self.lbl_save_status, text, is_saved=is_saved, pulse=True)
         if getattr(self, "_detached_window", None) is not None:
             self._detached_window.set_save_status(text, is_saved=is_saved)
 
@@ -2061,6 +2026,11 @@ class TechPadMainWindow(QMainWindow):
                 elapsed = ticket.get("elapsed_seconds", 0) or 0
                 if self.toolbar.stopwatch.current_scratchpad_id == scratchpad_id:
                     elapsed = self.toolbar.stopwatch.elapsed_seconds
+                elif (
+                    getattr(self, "_detached_window", None) is not None
+                    and self._detached_window.toolbar.stopwatch.current_scratchpad_id == scratchpad_id
+                ):
+                    elapsed = self._detached_window.toolbar.stopwatch.elapsed_seconds
                 tw.update_tab_title(
                     index=idx,
                     ticket_number=ticket.get("ticket_number", ""),
@@ -2072,11 +2042,15 @@ class TechPadMainWindow(QMainWindow):
         active = self._get_active_editor()
         if active and active.scratchpad_id == scratchpad_id:
             self._update_telemetry(active)
+        if getattr(self, "_detached_window", None) is not None:
+            det_active = self._detached_window.get_active_editor()
+            if det_active is not None and det_active.scratchpad_id == scratchpad_id:
+                self._detached_window.update_telemetry(det_active)
 
     def _on_editor_focused(self, scratchpad_id: int) -> None:
         """Updates active editor in toolbar, synchronizes stopwatch, and updates status info when focus enters editor."""
         editor, tw, idx = self._find_editor_by_id(scratchpad_id)
-        if not editor:
+        if not editor or tw not in (self.tab_widget, self.secondary_tab_widget):
             return
 
         if self.is_m365_workspace or self._workspace_switching:
@@ -2118,10 +2092,7 @@ class TechPadMainWindow(QMainWindow):
             return
         ticket = self.scratchpad_service.get_ticket(scratchpad_id)
         if ticket:
-            t_num = ticket.get("ticket_number", "")
-            client = ticket.get("client_name", "")
-            title = ticket.get("title", "")
-            self.lbl_active_info.setText(f"Active Ticket: #{t_num} | Client: {client or 'N/A'} | Subject: {title or 'N/A'}")
+            self.lbl_active_info.setText(format_active_ticket_text(ticket))
             elapsed = ticket.get("elapsed_seconds", 0) or 0
             self.toolbar.stopwatch.load_scratchpad(
                 scratchpad_id=scratchpad_id,
@@ -2133,6 +2104,7 @@ class TechPadMainWindow(QMainWindow):
     def _on_current_tab_changed(self, index: int) -> None:
         """Updates active editor in toolbar and synchronizes stopwatch on primary tab change."""
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
         if not getattr(self, "_restoring_workspace", False):
             self._save_session_state()
         editor = self.tab_widget.get_editor_at(index)
@@ -2462,9 +2434,9 @@ class TechPadMainWindow(QMainWindow):
         self.scratchpad_service.delete_ticket_permanently(scratchpad_id)
         self.history_drawer.refresh_list()
 
-    def _on_insert_image_file(self) -> None:
+    def _on_insert_image_file(self, *, target_editor: Optional[TechPadEditor] = None) -> None:
         """Prompts for an image file and inserts it into current focused editor."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             return
 
@@ -2490,6 +2462,8 @@ class TechPadMainWindow(QMainWindow):
             self.m365_workspace.update_templates_menu(custom_templates)
         if hasattr(self, "history_search_page") and hasattr(self.history_search_page, "update_templates_menu"):
             self.history_search_page.update_templates_menu(custom_templates)
+        if getattr(self, "_detached_window", None) is not None:
+            self._detached_window.toolbar.update_templates_menu(custom_templates)
 
     def _on_add_new_template(self) -> None:
         """Opens dialog to manage (create, modify, delete) custom templates with rich formatting."""
@@ -2522,9 +2496,9 @@ class TechPadMainWindow(QMainWindow):
             self._refresh_template_menus()
             self.status_bar.showMessage("✓ Templates updated", 3500)
 
-    def _on_skeleton_selected(self, skeleton_name: str) -> None:
+    def _on_skeleton_selected(self, skeleton_name: str, *, target_editor: Optional[TechPadEditor] = None) -> None:
         """Inserts selected ticket template into active focused editor."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             return
         html = self.scratchpad_service.get_skeleton_html(skeleton_name)
@@ -2540,9 +2514,9 @@ class TechPadMainWindow(QMainWindow):
         if editor:
             editor.insert_checklist_item()
 
-    def _on_copy_formatted_note(self) -> None:
+    def _on_copy_formatted_note(self, *, target_editor: Optional[TechPadEditor] = None) -> None:
         """Copies the entire active note with rich formatting, colors, and embedded images to clipboard."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             return
 
@@ -2555,9 +2529,9 @@ class TechPadMainWindow(QMainWindow):
         pulse_widget_glow(self.lbl_telemetry, "#38bdf8", 700)
         self.status_bar.showMessage(msg, 3500)
 
-    def _on_export_note(self) -> None:
+    def _on_export_note(self, *, target_editor: Optional[TechPadEditor] = None) -> None:
         """Copies clean plain text / Markdown note from active editor to clipboard for ticketing tool."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             return
 
@@ -2573,9 +2547,9 @@ class TechPadMainWindow(QMainWindow):
         pulse_widget_glow(self.lbl_telemetry, "#38bdf8", 700)
         self.status_bar.showMessage(msg, 3500)
 
-    def _on_export_active_ticket_file(self) -> None:
+    def _on_export_active_ticket_file(self, *, target_editor: Optional[TechPadEditor] = None) -> None:
         r"""Exports the Active Ticket unformatted plain-text note to C:\Dev\T-Notes\T-Notes folder."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             return
 
@@ -2627,6 +2601,7 @@ class TechPadMainWindow(QMainWindow):
         if not dest:
             return
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
         primary_ids, split_ids = self._collect_pane_scratchpad_ids()
         try:
             summary = self.active_export_service.export_two_pane_folders(
@@ -2651,6 +2626,7 @@ class TechPadMainWindow(QMainWindow):
         if not dest:
             return
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
         primary_ids, split_ids = self._collect_pane_scratchpad_ids()
         try:
             summary = self.active_export_service.export_all_active_flat(
@@ -2721,9 +2697,14 @@ class TechPadMainWindow(QMainWindow):
         preview.exec()
         return preview
 
-    def _on_export_active_html(self, target_path: Optional[Path] = None) -> Optional[Path]:
+    def _on_export_active_html(
+        self,
+        target_path: Optional[Path] = None,
+        *,
+        target_editor: Optional[TechPadEditor] = None,
+    ) -> Optional[Path]:
         """Exports the active ticket to a standalone light-mode HTML5 file."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             self.status_bar.showMessage("No active ticket to export", 3000)
             return None
@@ -2758,9 +2739,9 @@ class TechPadMainWindow(QMainWindow):
             QMessageBox.warning(self, "HTML Export Failed", f"Could not export active ticket HTML: {exc}")
             return None
 
-    def _on_print_active_ticket(self) -> Optional[QPrintPreviewDialog]:
+    def _on_print_active_ticket(self, *, target_editor: Optional[TechPadEditor] = None) -> Optional[QPrintPreviewDialog]:
         """Launches Portrait native Print Preview for the active ticket."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             self.status_bar.showMessage("No active ticket to print", 3000)
             return None
@@ -2773,9 +2754,25 @@ class TechPadMainWindow(QMainWindow):
             f"Print Preview — {pane.title}",
         )
 
-    def _on_export_split_view_html(self, target_path: Optional[Path] = None) -> Optional[Path]:
+    def _get_detached_split_pair(self) -> Optional[tuple[TechPadEditor, TechPadEditor]]:
+        """Returns (detached_left_editor, detached_split_editor) when Detached Split is open."""
+        det = getattr(self, "_detached_window", None)
+        if det is None or not det.is_split_open:
+            return None
+        left_ed = det.tab_widget.get_current_editor()
+        split_ed = det.secondary_tab_widget.get_current_editor()
+        if left_ed is None or split_ed is None:
+            return None
+        return left_ed, split_ed
+
+    def _on_export_split_view_html(
+        self,
+        target_path: Optional[Path] = None,
+        *,
+        editor_pair: Optional[tuple[TechPadEditor, TechPadEditor]] = None,
+    ) -> Optional[Path]:
         """Exports active Primary and Split View panes side by side to a landscape HTML5 file."""
-        pair = self._resolve_split_view_editors()
+        pair = editor_pair if editor_pair is not None else self._resolve_split_view_editors()
         if pair is None:
             self.status_bar.showMessage("Split View is not active", 3000)
             return None
@@ -2814,9 +2811,13 @@ class TechPadMainWindow(QMainWindow):
             QMessageBox.warning(self, "Split View Export Failed", f"Could not export Split View HTML: {exc}")
             return None
 
-    def _on_print_split_view(self) -> Optional[QPrintPreviewDialog]:
+    def _on_print_split_view(
+        self,
+        *,
+        editor_pair: Optional[tuple[TechPadEditor, TechPadEditor]] = None,
+    ) -> Optional[QPrintPreviewDialog]:
         """Launches Landscape native Print Preview comparing Primary and Split View panes."""
-        pair = self._resolve_split_view_editors()
+        pair = editor_pair if editor_pair is not None else self._resolve_split_view_editors()
         if pair is None:
             self.status_bar.showMessage("Split View is not active", 3000)
             return None
@@ -2830,9 +2831,9 @@ class TechPadMainWindow(QMainWindow):
             f"Print Preview (Split View) — {primary_pane.title} | {split_pane.title}",
         )
 
-    def _on_copy_client_email(self, lang: str = "en") -> None:
+    def _on_copy_client_email(self, lang: str = "en", *, target_editor: Optional[TechPadEditor] = None) -> None:
         """Copies formatted client resolution email to clipboard in requested language."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             return
         self.ensure_editor_loaded(editor)
@@ -2860,9 +2861,9 @@ class TechPadMainWindow(QMainWindow):
         pulse_widget_glow(self.lbl_telemetry, "#a78bfa", 700)
         self.status_bar.showMessage(msg, 3500)
 
-    def _on_copy_psa_note(self, lang: str = "en") -> None:
+    def _on_copy_psa_note(self, lang: str = "en", *, target_editor: Optional[TechPadEditor] = None) -> None:
         """Copies structured internal PSA ticket work note to clipboard in requested language."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             return
         self.ensure_editor_loaded(editor)
@@ -2891,14 +2892,18 @@ class TechPadMainWindow(QMainWindow):
         self.status_bar.showMessage(msg, 3500)
 
     def _on_send_active_ticket_to_default_email(
-        self, open_url_fn: Optional[Callable[[QUrl], Any]] = None
+        self,
+        open_url_fn: Optional[Callable[[QUrl], Any]] = None,
+        *,
+        target_editor: Optional[TechPadEditor] = None,
     ) -> bool:
         """Copies active ticket rich note and launches the default email client addressed to Default Email."""
-        editor = None
-        if self.is_m365_workspace and getattr(self.m365_workspace, "_active_editor", None):
-            editor = self.m365_workspace._active_editor
-        elif self.is_history_search_page and getattr(self.history_search_page, "_active_editor", None):
-            editor = self.history_search_page._active_editor
+        editor = target_editor
+        if editor is None:
+            if self.is_m365_workspace and getattr(self.m365_workspace, "_active_editor", None):
+                editor = self.m365_workspace._active_editor
+            elif self.is_history_search_page and getattr(self.history_search_page, "_active_editor", None):
+                editor = self.history_search_page._active_editor
         if not editor:
             editor = self._get_active_editor()
         if not editor:
@@ -2956,9 +2961,14 @@ class TechPadMainWindow(QMainWindow):
         )
         return True
 
-    def _open_summary_formatter_dialog(self, auto_trigger_handoff: bool = False) -> None:
+    def _open_summary_formatter_dialog(
+        self,
+        auto_trigger_handoff: bool = False,
+        *,
+        target_editor: Optional[TechPadEditor] = None,
+    ) -> None:
         """Opens interactive bilingual ticket summary formatter dialog with AI Handoff support."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if not editor:
             return
         self.ensure_editor_loaded(editor)
@@ -2993,16 +3003,7 @@ class TechPadMainWindow(QMainWindow):
     def _update_telemetry(self, editor: Optional[TechPadEditor] = None) -> None:
         """Refreshes the glowing status-bar word, line, checklist, and image pill."""
         target = editor or self._get_active_editor()
-        if target is None:
-            self.lbl_telemetry.setText("📝 0w • 1L")
-            return
-        stats = target.get_document_telemetry()
-        parts = [f"📝 {stats['words']}w • {stats['lines']}L"]
-        if stats["checklist_total"] > 0:
-            parts.append(f"☑ {stats['checklist_done']}/{stats['checklist_total']}")
-        if stats["images"] > 0:
-            parts.append(f"🖼️ {stats['images']}")
-        self.lbl_telemetry.setText(" • ".join(parts))
+        self.lbl_telemetry.setText(format_telemetry_text(target))
 
     def _refresh_related_past_notes(self, editor: Optional[TechPadEditor] = None) -> None:
         """Updates the History drawer's Related Past Notes list via stored vector cosine similarity."""
@@ -3074,9 +3075,9 @@ class TechPadMainWindow(QMainWindow):
             open_active_ticket_pane=True,
         )
 
-    def _on_insert_kaomoji(self, single: bool = False) -> None:
+    def _on_insert_kaomoji(self, single: bool = False, *, target_editor: Optional[TechPadEditor] = None) -> None:
         """Inserts a random kaomoji line (or single kaomoji) into the active editor."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         if editor is not None:
             editor.insert_random_kaomoji_line(single=single)
             editor.setFocus()
@@ -3108,11 +3109,16 @@ class TechPadMainWindow(QMainWindow):
         """Context-menu entry point delegating to FR-to-EN selection translation."""
         self._on_translate_selection(False)
 
-    def _on_translate_selection(self, append_below: bool = False) -> None:
+    def _on_translate_selection(
+        self,
+        append_below: bool = False,
+        *,
+        target_editor: Optional[TechPadEditor] = None,
+    ) -> None:
         """Dispatches async FR->EN translation for highlighted text in the focused editor."""
         if self._translation_in_flight:
             return
-        editor = self._resolve_translation_target_editor()
+        editor = target_editor or self._resolve_translation_target_editor()
         if editor is None:
             return
         self.ensure_editor_loaded(editor)
@@ -3237,9 +3243,9 @@ class TechPadMainWindow(QMainWindow):
             return list(stored.values())[-1]
         return None
 
-    def _on_screenshot_ocr_requested(self) -> None:
+    def _on_screenshot_ocr_requested(self, *, target_editor: Optional[TechPadEditor] = None) -> None:
         """Extracts text and error codes from clipboard/tab screenshot via local Ollama vision."""
-        editor = self._resolve_translation_target_editor()
+        editor = target_editor or self._resolve_translation_target_editor()
         if editor is None:
             return
         self.ensure_editor_loaded(editor)
@@ -3302,14 +3308,14 @@ class TechPadMainWindow(QMainWindow):
         self.toolbar.set_ocr_busy_state(False)
         self.status_bar.showMessage(f"Local AI OCR unavailable: {error_msg}", 5000)
 
-    def _open_quick_tools(self) -> QuickToolsDialog:
+    def _open_quick_tools(self, *, target_editor: Optional[TechPadEditor] = None) -> QuickToolsDialog:
         """Opens Smart Entity Extractor & Tech Quick-Tools modal (Ctrl+Alt+Q)."""
-        editor = self._get_active_editor()
+        editor = target_editor or self._get_active_editor()
         self.ensure_editor_loaded(editor)
         text = editor.toPlainText() if editor else ""
 
         def _insert_into_note(value: str) -> None:
-            active = self._get_active_editor()
+            active = target_editor or self._get_active_editor()
             if active is None:
                 return
             active.textCursor().insertText(value)
@@ -3569,7 +3575,7 @@ class TechPadMainWindow(QMainWindow):
                 act_split = menu.addAction("◫ Open in Split Sidebar (Alt+Z)")
                 act_split.triggered.connect(lambda: self._open_tab_in_split_view(index))
 
-            act_detach = menu.addAction("↗ Detach Ticket to Window (Ctrl+Alt+D)")
+            act_detach = menu.addAction("↗ Detach Ticket to Window (Ctrl+Shift+N)")
             act_detach.triggered.connect(lambda checked=False, e=editor: e and self.detach_active_ticket(e.scratchpad_id))
 
             menu.addSeparator()
@@ -3616,7 +3622,7 @@ class TechPadMainWindow(QMainWindow):
             act_move = menu.addAction("◫ Move to Main Window (Right Pane)")
             act_move.triggered.connect(lambda: self._move_tab_between_panes(self.secondary_tab_widget, self.tab_widget, index))
 
-            act_detach = menu.addAction("↗ Detach Ticket to Window (Ctrl+Alt+D)")
+            act_detach = menu.addAction("↗ Detach Ticket to Window (Ctrl+Shift+N)")
             act_detach.triggered.connect(lambda checked=False, e=editor: e and self.detach_active_ticket(e.scratchpad_id))
 
             # Copy Formatted Note (Rich Text & Images)
@@ -3684,11 +3690,14 @@ class TechPadMainWindow(QMainWindow):
     def _on_secondary_tab_changed(self, index: int) -> None:
         """Updates active editor in toolbar and synchronizes stopwatch on secondary tab change."""
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
         if not getattr(self, "_restoring_workspace", False):
             self._save_session_state()
         editor = self.secondary_tab_widget.get_editor_at(index)
         if editor:
             self.ensure_editor_loaded(editor)
+            if hasattr(editor, "sync_document_width"):
+                editor.sync_document_width()
             editor.setFocus()
             self._on_editor_focused(editor.scratchpad_id)
             self._sync_decorative_animations(False)
@@ -3913,6 +3922,7 @@ class TechPadMainWindow(QMainWindow):
     def open_split_view(self, target_scratchpad_id: Optional[int] = None) -> None:
         """Enables split view mode and restores the Split sidebar."""
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
         self._user_split_view_active = True
 
         if self.secondary_tab_widget.count() > 0:
@@ -4007,6 +4017,7 @@ class TechPadMainWindow(QMainWindow):
     def close_split_view(self) -> None:
         """Hides secondary (split) pane without moving or evicting its tabs."""
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
         was_single_pane = self._split_auto_single_pane
         self._user_split_view_active = False
         self._split_auto_single_pane = False
@@ -4066,6 +4077,7 @@ class TechPadMainWindow(QMainWindow):
     def _enable_mini_hud(self) -> None:
         """Enables Always-on-Top Mini-HUD mode: compact floating HUD pinned to top."""
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
 
         # 1. Preserve normal workspace state
         self._saved_normal_geometry = self.saveGeometry()
@@ -4181,6 +4193,7 @@ class TechPadMainWindow(QMainWindow):
     def _disable_mini_hud(self) -> None:
         """Disables Mini-HUD mode and restores standard full workspace geometry."""
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
 
         self._is_mini_hud = False
 
@@ -4518,6 +4531,7 @@ class TechPadMainWindow(QMainWindow):
         if self.is_m365_workspace:
             self.show_notes_workspace()
         self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
 
         editor = self._get_underlying_tab_editor()
         self.ensure_editor_loaded(editor)
@@ -4570,12 +4584,17 @@ class TechPadMainWindow(QMainWindow):
             self._update_module_status_bar_buttons(is_m365=self.is_m365_workspace)
             return
         self.main_stack.setCurrentWidget(self.active_workspace_widget)
+        self.history_search_page.unbind_active_ticket()
         self.bottom_history_btn.setChecked(False)
         editor = self._get_underlying_tab_editor()
         self.toolbar.set_active_editor(editor)
+        for pane_ed in (
+            self.tab_widget.get_current_editor() if hasattr(self, "tab_widget") else None,
+            self.secondary_tab_widget.get_current_editor() if hasattr(self, "secondary_tab_widget") else None,
+        ):
+            if pane_ed is not None and hasattr(pane_ed, "sync_document_width"):
+                pane_ed.sync_document_width()
         if editor:
-            if hasattr(editor, "sync_document_width"):
-                editor.sync_document_width()
             self.toolbar.update_format_states(editor.currentCharFormat())
             self._update_telemetry(editor)
             self._update_related_history_pill(editor)
@@ -4722,6 +4741,9 @@ class TechPadMainWindow(QMainWindow):
                 self.history_search_page.stop_background_indexing()
             if getattr(self, "m365_workspace", None) is not None:
                 self.m365_workspace.shutdown()
+            if getattr(self, "_detached_window", None) is not None:
+                self._detached_window.cleanup_event_filters()
+                self._detached_window.deleteLater()
             if hasattr(self, "global_hotkey") and self.global_hotkey:
                 self.global_hotkey.unregister()
             if getattr(self, "tray_icon", None):

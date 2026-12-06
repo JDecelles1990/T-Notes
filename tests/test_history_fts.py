@@ -333,7 +333,7 @@ def test_main_window_bottom_history_button_and_restore_clone(qapp, tmp_path):
         assert win.btn_history_active_ticket.isChecked() is True
         assert win.history_search_page.ticket_sidebar.isVisible() is True
         assert win.history_search_page.ticket_editor is not None
-        assert win.history_search_page.ticket_editor.document() is active_ed.document()
+        assert win.history_search_page.ticket_editor.document() is not active_ed.document()
         win.history_search_page.ticket_editor.textCursor().insertText("Live sidebar edit from History")
         assert "Live sidebar edit from History" in active_ed.toPlainText()
 
@@ -1254,7 +1254,8 @@ def test_step3_retroactive_edit_tags_in_history_search_page(qapp, tmp_path):
         def _suggest_toggle_and_save():
             modal = QApplication.activeModalWidget()
             assert isinstance(modal, EditTicketTaxonomyDialog)
-            modal.suggest_btn.click()
+            assert modal.add_tag_btn.text() == "+ Add Tag"
+            modal._on_suggest_clicked()
             # Manual pill toggled in addition to ✦ auto-suggestions
             modal.pill_selector.pill_buttons["symptom.connectivity"].click()
             modal.save_btn.click()

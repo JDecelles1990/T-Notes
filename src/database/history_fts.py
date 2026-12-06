@@ -142,6 +142,7 @@ def _create_taxonomy_tables(conn: sqlite3.Connection, schema_kind: str) -> None:
             aliases_json TEXT NOT NULL DEFAULT '[]',
             sort_order INTEGER NOT NULL DEFAULT 0,
             is_active INTEGER NOT NULL DEFAULT 1,
+            is_custom INTEGER NOT NULL DEFAULT 0,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(parent_slug) REFERENCES taxonomy_nodes(slug) ON DELETE SET NULL
@@ -168,6 +169,15 @@ def _create_taxonomy_tables(conn: sqlite3.Connection, schema_kind: str) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_ticket_taxonomy_node ON ticket_taxonomy(node_id, ticket_id)"
     )
+
+
+def _ensure_taxonomy_custom_column(conn: sqlite3.Connection) -> None:
+    """Idempotently adds is_custom column to taxonomy_nodes on pre-existing databases."""
+    if not _table_exists(conn, "taxonomy_nodes"):
+        return
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(taxonomy_nodes)").fetchall()}
+    if "is_custom" not in cols:
+        conn.execute("ALTER TABLE taxonomy_nodes ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0")
 
 
 def seed_taxonomy_nodes(conn: sqlite3.Connection, seed_path: Path | None = None) -> int:
@@ -429,6 +439,7 @@ def migrate_history_fts(
 
         conn.execute("INSERT INTO history_tickets_fts(history_tickets_fts) VALUES('rebuild')")
         _create_taxonomy_tables(conn, schema_kind)
+        _ensure_taxonomy_custom_column(conn)
         seed_taxonomy_nodes(conn, seed_path=seed_path)
         if _test_hook is not None:
             _test_hook(conn)
@@ -960,6 +971,7 @@ def list_taxonomy_nodes(
     """Return taxonomy nodes ordered by axis and sort_order."""
     if not _table_exists(conn, "taxonomy_nodes"):
         return []
+    _ensure_taxonomy_custom_column(conn)
     clauses: list[str] = []
     params: list[object] = []
     if axis:
@@ -970,7 +982,7 @@ def list_taxonomy_nodes(
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = conn.execute(
         f"""
-        SELECT id, slug, axis, label, parent_slug, aliases_json, sort_order, is_active
+        SELECT id, slug, axis, label, parent_slug, aliases_json, sort_order, is_active, is_custom
         FROM taxonomy_nodes
         {where_sql}
         ORDER BY axis ASC, sort_order ASC, id ASC
@@ -993,9 +1005,105 @@ def list_taxonomy_nodes(
                 "aliases": aliases,
                 "sort_order": int(row[6]),
                 "is_active": bool(row[7]),
+                "is_custom": bool(row[8]),
             }
         )
     return nodes
+
+
+def create_custom_taxonomy_node(
+    conn: sqlite3.Connection,
+    *,
+    axis: str,
+    label: str,
+) -> dict[str, object]:
+    """Create and persist a custom taxonomy tag under Domain, Symptom, or Resolution."""
+    norm_axis = (axis or "").strip().lower()
+    if norm_axis not in ("domain", "symptom", "resolution"):
+        raise ValueError("Category must be Domain, Symptom, or Resolution.")
+    cleaned_label = re.sub(r"\s+", " ", (label or "").strip())
+    if not cleaned_label:
+        raise ValueError("Tag name cannot be empty.")
+
+    _ensure_taxonomy_custom_column(conn)
+    dup = conn.execute(
+        """
+        SELECT id FROM taxonomy_nodes
+        WHERE axis = ? AND LOWER(TRIM(label)) = LOWER(?) AND is_active = 1
+        LIMIT 1
+        """,
+        (norm_axis, cleaned_label),
+    ).fetchone()
+    if dup is not None:
+        raise ValueError(f"Tag '{cleaned_label}' already exists in {norm_axis.title()}.")
+
+    slug_base = re.sub(r"[^a-z0-9]+", "_", _fold_ascii_lower(cleaned_label)).strip("_") or "tag"
+    candidate_slug = f"{norm_axis}.custom.{slug_base}"
+    suffix = 2
+    while conn.execute("SELECT 1 FROM taxonomy_nodes WHERE slug = ?", (candidate_slug,)).fetchone() is not None:
+        candidate_slug = f"{norm_axis}.custom.{slug_base}_{suffix}"
+        suffix += 1
+
+    max_order_row = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) FROM taxonomy_nodes WHERE axis = ?",
+        (norm_axis,),
+    ).fetchone()
+    sort_order = int(max_order_row[0] if max_order_row else 0) + 1
+
+    in_tx = bool(conn.in_transaction)
+    if not in_tx:
+        conn.execute("BEGIN")
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO taxonomy_nodes (slug, axis, label, parent_slug, aliases_json, sort_order, is_active, is_custom)
+            VALUES (?, ?, ?, NULL, '[]', ?, 1, 1)
+            """,
+            (candidate_slug, norm_axis, cleaned_label, sort_order),
+        )
+        node_id = int(cur.lastrowid)
+        if not in_tx:
+            conn.commit()
+    except Exception:
+        if not in_tx and conn.in_transaction:
+            conn.rollback()
+        raise
+
+    return {
+        "id": node_id,
+        "slug": candidate_slug,
+        "axis": norm_axis,
+        "label": cleaned_label,
+        "parent_slug": None,
+        "aliases": [],
+        "sort_order": sort_order,
+        "is_active": True,
+        "is_custom": True,
+    }
+
+
+def delete_custom_taxonomy_node(conn: sqlite3.Connection, *, slug: str) -> bool:
+    """Delete a user-created custom taxonomy node (built-in seeded nodes are protected)."""
+    norm_slug = (slug or "").strip()
+    if not norm_slug or not _table_exists(conn, "taxonomy_nodes"):
+        return False
+    _ensure_taxonomy_custom_column(conn)
+    in_tx = bool(conn.in_transaction)
+    if not in_tx:
+        conn.execute("BEGIN")
+    try:
+        cur = conn.execute(
+            "DELETE FROM taxonomy_nodes WHERE slug = ? AND is_custom = 1",
+            (norm_slug,),
+        )
+        deleted = cur.rowcount > 0
+        if not in_tx:
+            conn.commit()
+        return deleted
+    except Exception:
+        if not in_tx and conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 def assign_ticket_taxonomy(

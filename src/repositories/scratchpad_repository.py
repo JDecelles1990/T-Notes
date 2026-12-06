@@ -6,6 +6,8 @@ from src.database.connection import DatabaseManager
 from src.database.history_fts import (
     HistorySearchResult,
     assign_ticket_taxonomy,
+    create_custom_taxonomy_node,
+    delete_custom_taxonomy_node,
     get_ticket_taxonomy,
     list_history_clients,
     list_taxonomy_nodes,
@@ -315,6 +317,14 @@ class ScratchpadRepository:
     def list_taxonomy_nodes(self, *, axis: Optional[str] = None) -> List[Dict[str, Any]]:
         """Returns active 3-axis troubleshooting taxonomy nodes."""
         return list_taxonomy_nodes(self.db.get_connection(), axis=axis)
+
+    def create_custom_taxonomy_node(self, *, axis: str, label: str) -> Dict[str, Any]:
+        """Persists a new user-created custom taxonomy tag."""
+        return create_custom_taxonomy_node(self.db.get_connection(), axis=axis, label=label)
+
+    def delete_custom_taxonomy_node(self, *, slug: str) -> bool:
+        """Deletes a user-created custom taxonomy tag by slug."""
+        return delete_custom_taxonomy_node(self.db.get_connection(), slug=slug)
 
     def assign_ticket_taxonomy(
         self,

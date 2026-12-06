@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QLayoutItem,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -223,6 +224,7 @@ class TaxonomyPillSelector(QWidget):
     """Compact dark-mode pill selector grouped by Domain, Symptom, and Resolution with provenance tracking."""
 
     selection_changed = Signal()
+    custom_tag_delete_requested = Signal(str)
 
     def __init__(
         self,
@@ -239,6 +241,8 @@ class TaxonomyPillSelector(QWidget):
         self._provenance: dict[str, str] = {}
         self._confidence: dict[str, float] = {}
         self.pill_buttons: dict[str, QPushButton] = {}
+        self.delete_custom_buttons: dict[str, QPushButton] = {}
+        self._pill_containers: dict[str, QWidget] = {}
         self._axis_layouts: dict[str, FlowLayout] = {}
 
         self._build_ui()
@@ -270,9 +274,9 @@ class TaxonomyPillSelector(QWidget):
         header_row.setContentsMargins(0, 0, 0, 0)
         header_row.setSpacing(8)
 
-        legend = QLabel("✦ Auto-suggested · Click any pill to toggle manual tags")
-        legend.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        header_row.addWidget(legend)
+        self.legend_label = QLabel("✦ Auto-suggested · Click any pill to toggle manual tags")
+        self.legend_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        header_row.addWidget(self.legend_label)
         header_row.addStretch(1)
 
         self.clear_all_btn = QPushButton("Clear All")
@@ -316,6 +320,84 @@ class TaxonomyPillSelector(QWidget):
 
             root.addWidget(container)
 
+    def set_legend_text(self, text: str) -> None:
+        """Updates the helper subtitle shown above the taxonomy pill sections."""
+        self.legend_label.setText(text)
+
+    def has_label_in_axis(self, axis: str, label: str) -> bool:
+        """Returns True if an active node in `axis` matches `label` case-insensitively."""
+        norm_axis = (axis or "").strip().lower()
+        norm_label = " ".join((label or "").strip().split()).lower()
+        if not norm_axis or not norm_label:
+            return False
+        for node in self._nodes:
+            if str(node.get("axis", "")).strip().lower() != norm_axis:
+                continue
+            existing = " ".join(str(node.get("label", "")).strip().split()).lower()
+            if existing == norm_label:
+                return True
+        return False
+
+    def add_custom_node(self, node: dict[str, object], *, checked: bool = True) -> QPushButton | None:
+        """Appends a newly created custom tag pill into its matching category section."""
+        slug = str(node.get("slug", "")).strip()
+        if not slug:
+            return None
+        node_copy = dict(node)
+        node_copy["is_custom"] = True
+        self._nodes.append(node_copy)
+        self._nodes_by_slug[slug] = node_copy
+        btn = self._ensure_pill_button(slug)
+        if btn is not None and checked:
+            self.set_pill_state(slug, True, source="manual", confidence=1.0)
+        axis = str(node_copy.get("axis", ""))
+        flow = self._axis_layouts.get(axis)
+        if flow is not None and flow.parentWidget() is not None:
+            flow.parentWidget().updateGeometry()
+        self.updateGeometry()
+        return btn
+
+    def remove_custom_node(self, slug: str) -> bool:
+        """Removes a custom tag pill widget and its selection state from the selector."""
+        norm_slug = (slug or "").strip()
+        node = self._nodes_by_slug.get(norm_slug)
+        if node is None:
+            return False
+        axis = str(node.get("axis", ""))
+        flow = self._axis_layouts.get(axis)
+        container = self._pill_containers.pop(norm_slug, None)
+        if flow is not None and container is not None:
+            for idx in range(flow.count()):
+                item = flow.itemAt(idx)
+                if item is not None and item.widget() is container:
+                    flow.takeAt(idx)
+                    break
+        if container is not None:
+            container.setParent(None)
+            container.deleteLater()
+        self.pill_buttons.pop(norm_slug, None)
+        self.delete_custom_buttons.pop(norm_slug, None)
+        self._nodes_by_slug.pop(norm_slug, None)
+        self._nodes = [n for n in self._nodes if str(n.get("slug", "")) != norm_slug]
+        self._provenance.pop(norm_slug, None)
+        self._confidence.pop(norm_slug, None)
+        if flow is not None and flow.parentWidget() is not None:
+            flow.parentWidget().updateGeometry()
+        self.updateGeometry()
+        self.selection_changed.emit()
+        return True
+
+    def _show_custom_pill_context_menu(self, slug: str, pos: QPoint) -> None:
+        btn = self.pill_buttons.get(slug)
+        node = self._nodes_by_slug.get(slug)
+        if btn is None or node is None or not node.get("is_custom"):
+            return
+        menu = QMenu(btn)
+        act_delete = menu.addAction(f"Delete Custom Tag '{node.get('label', slug)}'")
+        chosen = menu.exec(btn.mapToGlobal(pos))
+        if chosen is act_delete:
+            self.custom_tag_delete_requested.emit(slug)
+
     def _create_pill_button(
         self,
         slug: str,
@@ -325,6 +407,7 @@ class TaxonomyPillSelector(QWidget):
     ) -> QPushButton:
         if slug in self.pill_buttons:
             return self.pill_buttons[slug]
+        is_custom = bool(self._nodes_by_slug.get(slug, {}).get("is_custom", False))
         btn = QPushButton(label, parent_widget)
         btn.setCheckable(True)
         btn.setAutoDefault(False)
@@ -332,7 +415,51 @@ class TaxonomyPillSelector(QWidget):
         btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         btn.clicked.connect(lambda checked=False, s=slug: self._on_pill_clicked(s, checked))
         self.pill_buttons[slug] = btn
-        flow.addWidget(btn)
+
+        if is_custom:
+            wrapper = QWidget(parent_widget)
+            wrapper.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            row = QHBoxLayout(wrapper)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(2)
+            btn.setParent(wrapper)
+            row.addWidget(btn)
+
+            del_btn = QPushButton("×", wrapper)
+            del_btn.setObjectName(f"deleteCustomTag_{slug}")
+            del_btn.setAutoDefault(False)
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setToolTip(f"Delete custom tag '{label}'")
+            del_btn.setFixedSize(20, 22)
+            del_btn.setStyleSheet(
+                "QPushButton {"
+                "  border-radius: 10px;"
+                "  border: 1px solid rgba(248, 113, 113, 0.35);"
+                "  background-color: rgba(127, 29, 29, 0.35);"
+                "  color: #fca5a5;"
+                "  font-weight: 700;"
+                "  font-size: 11px;"
+                "  padding: 0px;"
+                "}"
+                "QPushButton:hover {"
+                "  background-color: rgba(220, 38, 38, 0.72);"
+                "  border-color: #f87171;"
+                "  color: #ffffff;"
+                "}"
+            )
+            del_btn.clicked.connect(lambda _checked=False, s=slug: self.custom_tag_delete_requested.emit(s))
+            row.addWidget(del_btn)
+            self.delete_custom_buttons[slug] = del_btn
+            self._pill_containers[slug] = wrapper
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(
+                lambda pos, s=slug: self._show_custom_pill_context_menu(s, pos)
+            )
+            flow.addWidget(wrapper)
+        else:
+            self._pill_containers[slug] = btn
+            flow.addWidget(btn)
+
         self._sync_button_appearance(slug)
         return btn
 

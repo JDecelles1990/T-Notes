@@ -20,7 +20,7 @@ from src.services.scratchpad_service import ScratchpadService
 from src.services.session_service import SessionService
 from src.ui.components.editor import TechPadEditor
 from src.ui.components.neon_scrollbar import NeonAnimatedScrollBar
-from src.ui.detached_window import DetachedSplitPickerDialog
+from src.ui.detached_window import InlineTicketPickerPanel
 from src.core.ticket_placement import TicketLocationEntry, DETACHED_SPLIT
 from src.ui.main_window import TechPadMainWindow
 
@@ -203,7 +203,7 @@ def test_neon_animated_scrollbars_on_split_panels_and_lists(qapp, tmp_path: Path
                 )
             ]
         }
-        picker = DetachedSplitPickerDialog(directory, split_open=True)
+        picker = InlineTicketPickerPanel(directory)
         picker.resize(220, 240)
         picker.show()
         qapp.processEvents()

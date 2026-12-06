@@ -133,6 +133,7 @@ class TechPadEditor(QTextEdit):
         self._resize_aspect_ratio: float = 1.0
 
         self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.viewport().installEventFilter(self)
@@ -241,11 +242,15 @@ class TechPadEditor(QTextEdit):
             self.setFocus()
 
     def sync_document_width(self) -> None:
-        """Ensures WidgetWidth wrapping and syncs textWidth only when viewport width changes (> 1 px)."""
+        """Ensures WidgetWidth wrapping and syncs textWidth only when visible and viewport width changes (> 1 px)."""
         if not getattr(self, "_content_loaded", True):
             return
         if self.lineWrapMode() != QTextEdit.LineWrapMode.WidgetWidth:
             self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        if self.horizontalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
+            self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if not self.isVisible():
+            return
         vw = self.viewport().width()
         doc = self.document()
         if doc is None or vw <= 0:
@@ -1308,7 +1313,40 @@ class TechPadEditor(QTextEdit):
         self._content_loaded = True
         self.blockSignals(True)
         try:
-            self.image_service.load_scratchpad_images_into_document(self.scratchpad_id, self.document())
+            if self.image_service is not None:
+                self.image_service.load_scratchpad_images_into_document(self.scratchpad_id, self.document())
+            self.setHtml(cleaned_html)
+            self.sync_document_width()
+        finally:
+            self.blockSignals(False)
+            self._loading_content = False
+        self._emit_checklist_stats()
+
+    def apply_synced_html(
+        self,
+        html_content: str,
+        *,
+        scratchpad_id: Optional[int] = None,
+        in_memory_images: Optional[dict] = None,
+    ) -> None:
+        """Updates this editor's own QTextDocument from a peer pane without emitting content_modified or sharing documents."""
+        if scratchpad_id is not None:
+            self.scratchpad_id = scratchpad_id
+        if in_memory_images is not None:
+            self.in_memory_images = in_memory_images
+        cleaned_html = self.sanitize_layout_html(html_content or "")
+        self._checklist_scan_timer.stop()
+        self._loading_content = True
+        self._content_loaded = True
+        self.blockSignals(True)
+        try:
+            doc = self.document()
+            if doc is not None:
+                if self.image_service is not None and self.scratchpad_id:
+                    self.image_service.load_scratchpad_images_into_document(self.scratchpad_id, doc)
+                for uri, qimg in (self.in_memory_images or {}).items():
+                    if isinstance(qimg, QImage) and not qimg.isNull():
+                        doc.addResource(QTextDocument.ImageResource, QUrl(uri), qimg)
             self.setHtml(cleaned_html)
             self.sync_document_width()
         finally:

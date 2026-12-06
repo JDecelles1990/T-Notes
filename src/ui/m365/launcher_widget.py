@@ -7,7 +7,7 @@ import threading
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal, QEvent, QPoint
-from PySide6.QtGui import QAction, QColor, QFont, QTextCharFormat
+from PySide6.QtGui import QAction, QColor, QFont, QTextCharFormat, QTextDocument
 from src.ui.components.panel_transition import PanelWidthTransition
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout,
@@ -201,6 +201,8 @@ class M365LauncherWidget(QWidget):
         self._execution_coordinator = execution_coordinator
         self._execution_owner = execution_owner or "main"
         self._active_editor = None
+        self._synced_source_editor = None
+        self._syncing_active_editor = False
         self._current_ticket_number = ""
         self._stopwatch = None
         self._parameter_widgets: dict[str, tuple[str, QWidget]] = {}
@@ -913,6 +915,9 @@ class M365LauncherWidget(QWidget):
 
         # 2. Note Editor (Reclaimed vertical space from toolbar rows)
         self.ticket_editor = TechPadEditor(scratchpad_id=0, image_service=self.image_service, parent=self.ticket_sidebar)
+        self.ticket_editor.setProperty("_is_secondary_sidebar_editor", True)
+        self.ticket_editor.setLineWrapMode(TechPadEditor.LineWrapMode.WidgetWidth)
+        self.ticket_editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.ticket_editor.setPlaceholderText("Ticket notes...")
         self.ticket_editor.currentCharFormatChanged.connect(self._update_format_states)
         self.ticket_editor.content_modified.connect(self._on_editor_content_modified)
@@ -1825,6 +1830,7 @@ class M365LauncherWidget(QWidget):
             self._stopwatch.time_updated.connect(self._on_stopwatch_tick)
             self._update_stopwatch_ui()
 
+        self._disconnect_active_editor_sync()
         self._active_editor = editor
         if editor is None:
             self.lbl_ticket_id.setText("No Ticket")
@@ -1833,6 +1839,7 @@ class M365LauncherWidget(QWidget):
             self.btn_template.setEnabled(False)
             self.btn_copy_note.setEnabled(False)
             self.btn_more.setEnabled(False)
+            self.ticket_editor.setDocument(QTextDocument(self.ticket_editor))
             self.ticket_editor.setEnabled(False)
             self.ticket_editor.setPlainText("")
             if self._current_outcome is not None:
@@ -1843,9 +1850,15 @@ class M365LauncherWidget(QWidget):
         self.btn_copy_note.setEnabled(True)
         self.btn_more.setEnabled(True)
         self.ticket_editor.setEnabled(True)
-        self.ticket_editor.scratchpad_id = editor.scratchpad_id
-        self.ticket_editor.in_memory_images = editor.in_memory_images
-        self.ticket_editor.setDocument(editor.document())
+        if self.ticket_editor.document() is editor.document():
+            self.ticket_editor.setDocument(QTextDocument(self.ticket_editor))
+        self.ticket_editor.apply_synced_html(
+            editor.toHtml(),
+            scratchpad_id=editor.scratchpad_id,
+            in_memory_images=editor.in_memory_images,
+        )
+        editor.content_modified.connect(self._sync_from_active_editor)
+        self._synced_source_editor = editor
 
         ticket = ticket_data or (self.scratchpad_service.get_ticket(editor.scratchpad_id) if self.scratchpad_service else None) or {}
         t_num = ticket.get("ticket_number", "")
@@ -1858,6 +1871,41 @@ class M365LauncherWidget(QWidget):
         self.lbl_ticket_subject.setText(f"Subject: {title}")
         if self._current_outcome is not None:
             self._display_outcome(self._current_outcome)
+
+    def _disconnect_active_editor_sync(self) -> None:
+        if self._synced_source_editor is not None:
+            try:
+                self._synced_source_editor.content_modified.disconnect(self._sync_from_active_editor)
+            except (RuntimeError, TypeError):
+                pass
+            self._synced_source_editor = None
+
+    def _sync_from_active_editor(self, scratchpad_id: int) -> None:
+        if self._syncing_active_editor or self._active_editor is None:
+            return
+        if self._active_editor.scratchpad_id != scratchpad_id:
+            return
+        self._syncing_active_editor = True
+        try:
+            self.ticket_editor.apply_synced_html(
+                self._active_editor.toHtml(),
+                scratchpad_id=scratchpad_id,
+                in_memory_images=self._active_editor.in_memory_images,
+            )
+        finally:
+            self._syncing_active_editor = False
+
+    def unbind_active_ticket(self) -> None:
+        """Detaches ticket_editor from any active editor sync while M365 workspace is inactive."""
+        self._disconnect_active_editor_sync()
+        self._active_editor = None
+        if hasattr(self, "ticket_editor") and self.ticket_editor is not None:
+            self.ticket_editor.blockSignals(True)
+            try:
+                self.ticket_editor.setDocument(QTextDocument(self.ticket_editor))
+                self.ticket_editor.setEnabled(False)
+            finally:
+                self.ticket_editor.blockSignals(False)
 
     def _on_stopwatch_tick(self, sid: int, elapsed_seconds: int) -> None:
         self._update_stopwatch_ui()
@@ -1878,6 +1926,20 @@ class M365LauncherWidget(QWidget):
             self._update_stopwatch_ui()
 
     def _on_editor_content_modified(self, scratchpad_id: int) -> None:
+        if (
+            not self._syncing_active_editor
+            and self._active_editor is not None
+            and self._active_editor.scratchpad_id == scratchpad_id
+        ):
+            self._syncing_active_editor = True
+            try:
+                self._active_editor.apply_synced_html(
+                    self.ticket_editor.toHtml(),
+                    scratchpad_id=scratchpad_id,
+                    in_memory_images=self.ticket_editor.in_memory_images,
+                )
+            finally:
+                self._syncing_active_editor = False
         self.note_modified.emit(scratchpad_id)
 
     def _update_format_states(self, format: QTextCharFormat) -> None:
