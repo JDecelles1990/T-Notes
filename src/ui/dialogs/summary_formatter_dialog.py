@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from src.core.constants import APP_NAME
+from src.repositories.embedding_repository import html_to_plain_text
+from src.services.ai.schemas import TicketHandoff
 from src.services.summary_formatter_service import (
     SummaryFormatterService,
     ParsedTicketSections,
@@ -42,10 +44,19 @@ class SummaryFormatterDialog(QDialog):
         session_service: Optional[Any] = None,
         default_lang: Optional[str] = None,
         parent: Optional[QWidget] = None,
+        ai_bridge: Optional[Any] = None,
+        append_to_note_callback: Optional[Callable[[str], None]] = None,
     ):
         super().__init__(parent)
         self.ticket = ticket
         self.session_service = session_service
+        self.ai_bridge = ai_bridge
+        self._append_to_note_callback = append_to_note_callback
+        self._ai_task_seq = 0
+        self._active_ai_task_id: Optional[str] = None
+        if self.ai_bridge is not None:
+            self.ai_bridge.result_ready.connect(self._on_ai_result_ready)
+            self.ai_bridge.error_occurred.connect(self._on_ai_error)
 
         # Read saved settings
         saved_settings = self.session_service.get_settings() if self.session_service else {}
@@ -265,6 +276,20 @@ class SummaryFormatterDialog(QDialog):
         self.btn_send_email.clicked.connect(lambda: self._send_to_default_email())
         btn_bar.addWidget(self.btn_send_email)
 
+        self.btn_ai_handoff = QPushButton("🩺 AI Handoff")
+        self.btn_ai_handoff.setObjectName("btnSecondary")
+        self.btn_ai_handoff.setToolTip("Generate structured L2/L3 handoff fields using local Ollama AI")
+        self.btn_ai_handoff.setEnabled(self.ai_bridge is not None)
+        self.btn_ai_handoff.clicked.connect(self.trigger_ai_handoff)
+        btn_bar.addWidget(self.btn_ai_handoff)
+
+        self.btn_append_note = QPushButton("➕ Append to Note")
+        self.btn_append_note.setObjectName("btnSecondary")
+        self.btn_append_note.setToolTip("Append the formatted handoff block to the active scratchpad")
+        self.btn_append_note.setEnabled(self._append_to_note_callback is not None)
+        self.btn_append_note.clicked.connect(self._append_to_note)
+        btn_bar.addWidget(self.btn_append_note)
+
         btn_bar.addStretch()
 
         self.btn_close = QPushButton("Close")
@@ -457,3 +482,94 @@ class SummaryFormatterDialog(QDialog):
             f"✓ Courriel ouvert ({recipient}) !" if is_fr else f"✓ Opened Email ({recipient})!"
         )
         return True
+
+    def trigger_ai_handoff(self) -> None:
+        """Dispatches async TicketHandoff JSON extraction via the local OllamaQtBridge."""
+        if self.ai_bridge is None:
+            self.lbl_status.setText("Local AI unavailable")
+            return
+
+        plain_body = html_to_plain_text(self.ticket.get("content_html", "") or "")
+        if not plain_body.strip():
+            self.lbl_status.setText("Note has no text to analyze.")
+            return
+
+        t_num = str(self.ticket.get("ticket_number", "") or "").strip()
+        client = str(self.ticket.get("client_name", "") or "").strip()
+        title = str(self.ticket.get("title", "") or "").strip()
+        header = " — ".join(p for p in (t_num, client, title) if p)
+        prompt = f"Ticket: {header}\n\nNotes:\n{plain_body[:12000]}"
+
+        self._ai_task_seq += 1
+        self._active_ai_task_id = f"handoff_{id(self)}_{self._ai_task_seq}"
+        self.btn_ai_handoff.setEnabled(False)
+        self.lbl_status.setText("🩺 Generating AI Handoff...")
+        self.ai_bridge.extract(
+            self._active_ai_task_id,
+            prompt=prompt,
+            schema=TicketHandoff,
+            system_prompt=(
+                "You are an L2/L3 MSP escalation engineer. Summarize the ticket into concise "
+                "symptom, checks_done, root_cause, and next_steps matching the JSON schema."
+            ),
+        )
+
+    def _on_ai_result_ready(self, task_id: str, result: object) -> None:
+        if task_id != self._active_ai_task_id:
+            return
+        self._active_ai_task_id = None
+        self.btn_ai_handoff.setEnabled(self.ai_bridge is not None)
+        if not isinstance(result, TicketHandoff):
+            return
+
+        self._is_populating = True
+        if result.symptom:
+            self.txt_issue.setPlainText(result.symptom.strip())
+        if result.checks_done:
+            self.txt_work.setPlainText("\n".join(f"- {item.strip()}" for item in result.checks_done if item.strip()))
+        if result.root_cause:
+            self.txt_root_cause.setPlainText(result.root_cause.strip())
+        if result.next_steps:
+            self.txt_next_steps.setPlainText("\n".join(f"- {item.strip()}" for item in result.next_steps if item.strip()))
+        self._is_populating = False
+        self._on_field_edited()
+        self.lbl_status.setText("✓ AI Handoff ready")
+
+    def _on_ai_error(self, task_id: str, message: str) -> None:
+        if task_id != self._active_ai_task_id:
+            return
+        self._active_ai_task_id = None
+        self.btn_ai_handoff.setEnabled(self.ai_bridge is not None)
+        self.lbl_status.setText(f"AI offline/unavailable ({message[:40]})")
+
+    def _append_to_note(self) -> None:
+        """Appends the live handoff/summary block to the active ticket note."""
+        if self._append_to_note_callback is None:
+            return
+        text = (self._current_plain or self.preview_edit.toPlainText()).strip()
+        if not text:
+            return
+        self._append_to_note_callback(text)
+        self.lbl_status.setText("✓ Appended to note")
+
+    def done(self, result: int) -> None:
+        self._cleanup_ai_bridge()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._cleanup_ai_bridge()
+        super().closeEvent(event)
+
+    def _cleanup_ai_bridge(self) -> None:
+        if self.ai_bridge is not None:
+            if self._active_ai_task_id:
+                self.ai_bridge.cancel(self._active_ai_task_id)
+                self._active_ai_task_id = None
+            try:
+                self.ai_bridge.result_ready.disconnect(self._on_ai_result_ready)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                self.ai_bridge.error_occurred.disconnect(self._on_ai_error)
+            except (RuntimeError, TypeError):
+                pass

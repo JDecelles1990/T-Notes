@@ -70,6 +70,7 @@ from src.database.semantic_search import (
     search_history_hybrid,
 )
 from src.ui.components.editor import TechPadEditor
+from src.ui.components.neon_scrollbar import install_neon_scrollbars
 from src.ui.components.panel_transition import PanelWidthTransition
 from src.ui.dialogs.archive_taxonomy_dialog import (
     EditTicketTaxonomyDialog,
@@ -364,7 +365,12 @@ class HistorySearchPage(QWidget):
             )
         )
         self.results_list.setUniformItemSizes(False)
-        self.results_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.results_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        install_neon_scrollbars(
+            self.results_list,
+            horizontal_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+        )
         self.results_list.setSpacing(0)
 
         self.load_more_btn = QPushButton("Load More")

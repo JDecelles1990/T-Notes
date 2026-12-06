@@ -4,6 +4,7 @@ from typing import List, Optional, Tuple
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QTextCharFormat, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -174,11 +175,13 @@ class FindReplaceBar(QFrame):
         apply_glow_to_buttons([self])
         apply_glow_to_inputs([self])
 
+        self.txt_find.installEventFilter(self)
+        self.txt_replace.installEventFilter(self)
+
     def show_bar(self, replace_mode: bool = False, initial_query: str = "") -> None:
-        """Opens the find/replace bar, prefilling query if provided."""
-        if initial_query:
+        """Opens the find/replace bar, prefilling query if provided without losing input focus."""
+        if initial_query and initial_query != self.txt_find.text():
             self.txt_find.setText(initial_query)
-            self.txt_find.selectAll()
 
         self.set_replace_mode(replace_mode)
         self.show()
@@ -186,8 +189,15 @@ class FindReplaceBar(QFrame):
         self.reposition()
         from src.ui.components.panel_transition import animate_bar_show
         animate_bar_show(self, self.pos())
-        self.txt_find.setFocus()
+
+        target_input = self.txt_replace if (replace_mode and self.txt_find.text()) else self.txt_find
+        target_input.setFocus(Qt.ShortcutFocusReason)
+        if target_input is self.txt_find and self.txt_find.text():
+            self.txt_find.selectAll()
+
         self._on_find_text_changed(self.txt_find.text())
+        if QApplication.focusWidget() is not target_input:
+            target_input.setFocus(Qt.ShortcutFocusReason)
 
     def hide_bar(self) -> None:
         """Hides the bar, clears extra selections, and restores focus to editor."""
@@ -224,7 +234,7 @@ class FindReplaceBar(QFrame):
         self._on_find_text_changed(self.txt_find.text())
 
     def _on_find_text_changed(self, text: str) -> None:
-        """Re-scans document for matches and applies visual highlighting."""
+        """Re-scans document for matches using QTextDocument.find and highlights matches."""
         query = text
         if not query:
             self._matches = []
@@ -235,28 +245,23 @@ class FindReplaceBar(QFrame):
             return
 
         doc = self.editor.document()
-        plain_text = doc.toPlainText()
+        flags = QTextDocument.FindFlag(0)
+        if self._case_sensitive:
+            flags |= QTextDocument.FindFlag.FindCaseSensitively
 
         self._matches = []
-        start_idx = 0
-        q_len = len(query)
-
-        if not self._case_sensitive:
-            plain_lower = plain_text.lower()
-            query_lower = query.lower()
-            while True:
-                pos = plain_lower.find(query_lower, start_idx)
-                if pos == -1:
-                    break
-                self._matches.append((pos, pos + q_len))
-                start_idx = pos + q_len
-        else:
-            while True:
-                pos = plain_text.find(query, start_idx)
-                if pos == -1:
-                    break
-                self._matches.append((pos, pos + q_len))
-                start_idx = pos + q_len
+        search_cursor = QTextCursor(doc)
+        search_cursor.movePosition(QTextCursor.MoveOperation.Start)
+        while True:
+            found = doc.find(query, search_cursor, flags)
+            if found.isNull():
+                break
+            start_pos = found.selectionStart()
+            end_pos = found.selectionEnd()
+            if end_pos <= start_pos:
+                break
+            self._matches.append((start_pos, end_pos))
+            search_cursor = found
 
         total = len(self._matches)
         if total == 0:
@@ -265,8 +270,8 @@ class FindReplaceBar(QFrame):
             self.lbl_matches.setStyleSheet("color: #f87171;")
             self._clear_highlights()
         else:
-            # Pick closest match forward from current editor cursor position
-            cursor_pos = self.editor.textCursor().position()
+            # Pick closest match forward from current editor anchor/start so incremental typing stays put
+            cursor_pos = self.editor.textCursor().selectionStart()
             found_idx = 0
             for i, (start, _) in enumerate(self._matches):
                 if start >= cursor_pos:
@@ -290,7 +295,7 @@ class FindReplaceBar(QFrame):
         self._update_selection_and_counter()
 
     def _update_selection_and_counter(self) -> None:
-        """Applies highlight formatting to matches and moves cursor to current match."""
+        """Applies high-contrast match highlighting and scrolls without stealing input focus."""
         total = len(self._matches)
         if total == 0 or self._current_match_index < 0:
             self.lbl_matches.setText("0 of 0")
@@ -298,17 +303,19 @@ class FindReplaceBar(QFrame):
             self._clear_highlights()
             return
 
+        prev_focus = QApplication.focusWidget()
         self.lbl_matches.setText(f"{self._current_match_index + 1} of {total}")
         self.lbl_matches.setStyleSheet("color: #4ade80;")
 
-        # Prepare extra selections
+        # Prepare high-contrast extra selections
         extra_selections = []
 
         other_fmt = QTextCharFormat()
-        other_fmt.setBackground(QColor(100, 75, 0, 160))
+        other_fmt.setBackground(QColor(180, 120, 0, 175))
+        other_fmt.setForeground(QColor(255, 255, 255))
 
         curr_fmt = QTextCharFormat()
-        curr_fmt.setBackground(QColor(0, 122, 204, 220))
+        curr_fmt.setBackground(QColor(14, 165, 233, 235))
         curr_fmt.setForeground(QColor(255, 255, 255))
 
         for i, (start, end) in enumerate(self._matches):
@@ -321,51 +328,99 @@ class FindReplaceBar(QFrame):
             extra_selections.append(sel)
 
         self.editor.setExtraSelections(extra_selections)
+        self.editor.viewport().update()
 
-        # Move editor cursor and scroll into view
+        # Move editor cursor and scroll into view without stealing focus from Find/Replace inputs
         active_start, active_end = self._matches[self._current_match_index]
         active_cursor = self.editor.textCursor()
         active_cursor.setPosition(active_start)
         active_cursor.setPosition(active_end, QTextCursor.KeepAnchor)
-        self.editor.setTextCursor(active_cursor)
-        self.editor.ensureCursorVisible()
+        setattr(self.editor, "_find_in_progress", True)
+        try:
+            self.editor.setTextCursor(active_cursor)
+            self.editor.ensureCursorVisible()
+        finally:
+            setattr(self.editor, "_find_in_progress", False)
+
+        if prev_focus is not None and (prev_focus is self or self.isAncestorOf(prev_focus)):
+            if QApplication.focusWidget() is not prev_focus:
+                prev_focus.setFocus(Qt.OtherFocusReason)
 
     def _clear_highlights(self) -> None:
         self.editor.setExtraSelections([])
+        self.editor.viewport().update()
 
     def replace_current(self) -> None:
         """Replaces the active match with replacement text and moves to next match."""
         if not self._matches or self._current_match_index < 0:
             return
 
+        prev_focus = QApplication.focusWidget()
         replacement = self.txt_replace.text()
         start, end = self._matches[self._current_match_index]
 
         cursor = self.editor.textCursor()
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.KeepAnchor)
-        cursor.insertText(replacement)
+        setattr(self.editor, "_find_in_progress", True)
+        try:
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.KeepAnchor)
+            cursor.insertText(replacement)
+            self.editor.setTextCursor(cursor)
+        finally:
+            setattr(self.editor, "_find_in_progress", False)
 
         # Re-run search to update match indices
         self._on_find_text_changed(self.txt_find.text())
+        if prev_focus is not None and (prev_focus is self or self.isAncestorOf(prev_focus)):
+            prev_focus.setFocus(Qt.OtherFocusReason)
 
     def replace_all(self) -> None:
         """Replaces all matches across document atomically."""
         if not self._matches:
             return
 
+        prev_focus = QApplication.focusWidget()
         replacement = self.txt_replace.text()
         cursor = self.editor.textCursor()
-        cursor.beginEditBlock()
+        setattr(self.editor, "_find_in_progress", True)
+        try:
+            cursor.beginEditBlock()
+            # Iterate in reverse order so positions don't shift
+            for start, end in reversed(self._matches):
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.KeepAnchor)
+                cursor.insertText(replacement)
+            cursor.endEditBlock()
+        finally:
+            setattr(self.editor, "_find_in_progress", False)
 
-        # Iterate in reverse order so positions don't shift
-        for start, end in reversed(self._matches):
-            cursor.setPosition(start)
-            cursor.setPosition(end, QTextCursor.KeepAnchor)
-            cursor.insertText(replacement)
-
-        cursor.endEditBlock()
         self._on_find_text_changed(self.txt_find.text())
+        if prev_focus is not None and (prev_focus is self or self.isAncestorOf(prev_focus)):
+            prev_focus.setFocus(Qt.OtherFocusReason)
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.KeyPress:
+            txt_find = getattr(self, "txt_find", None)
+            txt_replace = getattr(self, "txt_replace", None)
+            if watched is txt_find or watched is txt_replace:
+                key = event.key()
+                mods = event.modifiers()
+                if key == Qt.Key_Escape:
+                    self.hide_bar()
+                    return True
+                if key in (Qt.Key_Return, Qt.Key_Enter):
+                    if watched is txt_find:
+                        if mods & Qt.ShiftModifier:
+                            self.find_prev()
+                        else:
+                            self.find_next()
+                    else:
+                        self.replace_current()
+                    return True
+                if key == Qt.Key_C and (mods & Qt.AltModifier):
+                    self.btn_case.toggle()
+                    return True
+        return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key_Escape:

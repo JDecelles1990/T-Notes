@@ -19,9 +19,10 @@ class DebounceTimer(QObject):
         if callback is not None:
             self.timeout.connect(callback)
 
-    def trigger(self) -> None:
-        """Restarts the debounce timer countdown."""
-        self._timer.start(self.delay_ms)
+    def trigger(self, delay_ms: Optional[int] = None) -> None:
+        """Restarts the debounce timer countdown using an optional one-off delay override."""
+        effective_ms = self.delay_ms if delay_ms is None else max(0, int(delay_ms))
+        self._timer.start(effective_ms)
 
     def flush(self) -> None:
         """Immediately executes the pending callback if the timer is active."""

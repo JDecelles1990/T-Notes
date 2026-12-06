@@ -31,19 +31,19 @@ def test_default_page_and_accessible_navigation(main_window, qapp):
     assert stack.currentWidget() is original
     button = main_window.toolbar.btn_m365
     assert button.isVisible() and button.isEnabled()
-    assert button.text() == "M365 Launcher"
-    assert button.accessibleName() and button.toolTip()
+    assert button.text() == "🪟"
+    assert button.accessibleName() == "M365 Launcher" and button.toolTip()
     assert button.focusPolicy() == Qt.StrongFocus
     QTest.mouseClick(button, Qt.LeftButton)
     qapp.processEvents()
     assert stack.currentWidget() is main_window.m365_workspace
     assert isinstance(stack.currentWidget(), M365LauncherWidget)
-    assert button.text() == "T-Notes"
+    assert button.text() == "📝"
     assert button.isEnabled() is True
     QTest.mouseClick(main_window.m365_workspace.back_button, Qt.LeftButton)
     qapp.processEvents()
     assert stack.currentWidget() is original
-    assert button.text() == "M365 Launcher"
+    assert button.text() == "🪟"
     assert main_window._get_active_editor() is editor
 
 
@@ -246,11 +246,11 @@ def test_hud_from_m365_returns_notes_and_restores_split_history(main_window, qap
     assert main_window.is_m365_workspace
     assert main_window.is_mini_hud
     assert main_window.toolbar.isHidden()
-    assert main_window.btn_m365.text() == "T-Notes"
+    assert main_window.btn_m365.text() == "📝"
     main_window.toggle_mini_hud_mode()
     qapp.processEvents()
     assert not main_window.is_mini_hud
-    assert main_window.btn_m365.text() == "T-Notes"
+    assert main_window.btn_m365.text() == "📝"
     main_window.show_notes_workspace()
     assert main_window.toolbar.isVisible()
     assert main_window.secondary_tab_widget.isVisible()
@@ -259,7 +259,7 @@ def test_hud_from_m365_returns_notes_and_restores_split_history(main_window, qap
     assert main_window.show_m365_workspace()
     assert main_window.is_mini_hud
     assert main_window.is_m365_workspace
-    assert main_window.btn_m365.text() == "T-Notes"
+    assert main_window.btn_m365.text() == "📝"
 
 
 def test_f8_and_tray_reopen_keep_current_workspace(main_window, qapp, monkeypatch):
@@ -481,14 +481,14 @@ def test_alt_f8_safely_leaves_hud_and_preserves_normal_state(main_window, qapp, 
     press_alt_f8(editor, qapp)
     assert main_window.is_m365_workspace and main_window.is_mini_hud
     assert bool(main_window.windowFlags() & Qt.WindowStaysOnTopHint)
-    assert main_window.btn_m365.text() == "T-Notes"
+    assert main_window.btn_m365.text() == "📝"
     assert main_window.btn_m365.isEnabled() is True
     assert bytes(main_window._saved_normal_geometry) == saved_geometry
     assert QTest.qWaitForWindowActive(main_window, 1000)
     assert QApplication.focusWidget() is main_window.m365_workspace.back_button
     press_alt_f8(main_window.m365_workspace.back_button, qapp)
     assert not main_window.is_m365_workspace and main_window.is_mini_hud
-    assert main_window.btn_m365.text() == "M365 Launcher"
+    assert main_window.btn_m365.text() == "🪟"
     assert (stopwatch.current_scratchpad_id, stopwatch.elapsed_seconds, stopwatch.is_running) == state
     # Exiting HUD restores normal mode and all controls
     main_window.toggle_mini_hud_mode()

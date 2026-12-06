@@ -308,13 +308,15 @@ def test_main_window_bottom_history_button_and_restore_clone(qapp, tmp_path):
             win.toolbar.btn_history.click()
         assert win.history_drawer.isVisible()
 
-        # 3. Bottom History button switches main_stack to HistorySearchPage, transforms to 'T-Notes', swaps Split -> Active Ticket, & tucks drawer
-        assert win.bottom_history_btn.text() == "🕰️ History"
+        # 3. Bottom History button switches main_stack to HistorySearchPage, transforms to '📝', swaps Split -> Active Ticket, & tucks drawer
+        assert win.bottom_history_btn.text() == "🕰️"
+        assert "History Search" in win.bottom_history_btn.accessibleName()
         win.bottom_history_btn.click()
         qapp.processEvents()
         assert win.is_history_search_page is True
         assert win.bottom_history_btn.isChecked() is True
-        assert win.bottom_history_btn.text() == "T-Notes"
+        assert win.bottom_history_btn.text() == "📝"
+        assert win.bottom_history_btn.accessibleName() == "T-Notes"
         assert win.btn_toggle_split.isVisible() is False
         assert win.btn_history_active_ticket.isVisible() is True
         assert win.btn_history_active_ticket.text() == "Active Ticket"
@@ -341,12 +343,12 @@ def test_main_window_bottom_history_button_and_restore_clone(qapp, tmp_path):
         assert win.btn_history_active_ticket.isChecked() is False
         assert win.history_search_page.ticket_sidebar.isHidden() is True
 
-        # 5. Clicking bottom T-Notes (History) button again returns to workspace, restores '🕰️ History', swaps Active Ticket -> Split, & restores drawer
+        # 5. Clicking bottom T-Notes (History) button again returns to workspace, restores '🕰️', swaps Active Ticket -> Split, & restores drawer
         win.bottom_history_btn.click()
         qapp.processEvents()
         assert win.is_history_search_page is False
         assert win.bottom_history_btn.isChecked() is False
-        assert win.bottom_history_btn.text() == "🕰️ History"
+        assert win.bottom_history_btn.text() == "🕰️"
         assert win.btn_toggle_split.isVisible() is True
         assert win.btn_history_active_ticket.isVisible() is False
         assert win.history_drawer.isVisible() is True

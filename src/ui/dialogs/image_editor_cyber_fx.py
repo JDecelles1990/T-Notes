@@ -162,7 +162,7 @@ def style_cyber_button(
     """Applies a colorful glossy Cyber Neon gradient stylesheet to a button."""
     spec = CYBER_BUTTON_THEMES.get(theme_key, CYBER_BUTTON_THEMES["cyan"])
     cls = "QToolButton" if isinstance(button, QToolButton) else "QPushButton"
-    pad = "3px 6px" if compact else "5px 12px"
+    pad = "3px 4px" if compact else "5px 12px"
     font_size = "9pt" if compact else "9.5pt"
     button.setProperty("cyberTheme", theme_key)
     button.setStyleSheet(
@@ -857,3 +857,258 @@ class CyberNeonSplitter(QSplitter):
 
     def createHandle(self) -> QSplitterHandle:
         return _CyberNeonSplitterHandle(self.orientation(), self, self._clock)
+
+
+class NeonRainbowEdgeBar(QWidget):
+    """Sleek 3px-tall animated neon rainbow bottom edge bar with soft upward glow."""
+
+    def __init__(
+        self,
+        clock: CyberNeonClock,
+        *,
+        thickness: int = 3,
+        phase_offset: float = 0.0,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._clock = clock
+        self._thickness = max(2, int(thickness))
+        self._phase_offset = float(phase_offset)
+        self.setObjectName("neonRainbowEdgeBar")
+        self.setFixedHeight(self._thickness + 2)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._clock.tick.connect(self._on_tick)
+
+    def _on_tick(self, _phase: float) -> None:
+        try:
+            if self.isVisible():
+                self.update()
+        except RuntimeError:
+            pass
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        phase = self._clock.phase + self._phase_offset
+
+        grad = QLinearGradient(0.0, 0.0, float(w), 0.0)
+        glow_grad = QLinearGradient(0.0, 0.0, float(w), 0.0)
+        steps = 8
+        for i in range(steps + 1):
+            t = i / float(steps)
+            p = phase + t * 0.9
+            grad.setColorAt(t, sample_cyber_rainbow(p, 245))
+            glow_grad.setColorAt(t, sample_cyber_rainbow(p, 75))
+
+        glow_h = max(0, h - self._thickness)
+        if glow_h > 0:
+            painter.fillRect(QRectF(0.0, 0.0, float(w), float(glow_h)), QBrush(glow_grad))
+        painter.fillRect(QRectF(0.0, float(glow_h), float(w), float(self._thickness)), QBrush(grad))
+        painter.end()
+
+
+class CyberGlassBackdropController(QObject):
+    """Animated shining glass backdrop with rainbow trails, hover spotlight, and click ripples."""
+
+    MAX_RIPPLES = 4
+
+    def __init__(self, owner: QWidget, clock: CyberNeonClock) -> None:
+        super().__init__(owner)
+        self._owner = owner
+        self._clock = clock
+        self._cursor_pos: Optional[QPointF] = None
+        self._hover_intensity: float = 0.0
+        self._ripples: list[dict[str, object]] = []
+        self._tracked: set[int] = set()
+
+        owner.setMouseTracking(True)
+        owner.installEventFilter(self)
+        self._tracked.add(id(owner))
+        self._clock.tick.connect(self._on_tick)
+
+    @property
+    def cursor_pos(self) -> Optional[QPointF]:
+        return self._cursor_pos
+
+    @property
+    def active_ripples(self) -> list[dict[str, object]]:
+        return list(self._ripples)
+
+    def install_chrome_tracking(
+        self,
+        roots: Iterable[QWidget],
+        *,
+        exclude: Iterable[QWidget] = (),
+    ) -> None:
+        """Installs cursor/ripple tracking on chrome containers while excluding drawing canvases."""
+        excluded_ids = {id(w) for w in exclude if w is not None}
+        for root in roots:
+            if root is None or id(root) in excluded_ids:
+                continue
+            widgets = [root] + list(root.findChildren(QWidget))
+            for widget in widgets:
+                wid = id(widget)
+                if wid in excluded_ids or wid in self._tracked:
+                    continue
+                if any(widget is ex or ex.isAncestorOf(widget) for ex in exclude if ex is not None):
+                    continue
+                self._tracked.add(wid)
+                widget.setMouseTracking(True)
+                widget.installEventFilter(self)
+
+    def spawn_ripple(self, origin: QPointF) -> None:
+        """Starts an expanding translucent neon click ripple anchored at *origin*."""
+        self._ripples.append(
+            {
+                "origin": QPointF(origin),
+                "progress": 0.02,
+                "hue_offset": self._clock.phase,
+            }
+        )
+        if len(self._ripples) > self.MAX_RIPPLES:
+            self._ripples = self._ripples[-self.MAX_RIPPLES :]
+        try:
+            if self._owner.isVisible():
+                self._owner.update()
+        except RuntimeError:
+            pass
+
+    def _on_tick(self, _phase: float) -> None:
+        try:
+            if not self._owner.isVisible():
+                return
+        except RuntimeError:
+            return
+
+        if self._cursor_pos is not None:
+            self._hover_intensity = min(1.0, self._hover_intensity + 0.18)
+        else:
+            self._hover_intensity = max(0.0, self._hover_intensity - 0.14)
+
+        next_ripples: list[dict[str, object]] = []
+        for r in self._ripples:
+            p = float(r["progress"]) + 0.09
+            if p < 1.0:
+                r["progress"] = p
+                next_ripples.append(r)
+        self._ripples = next_ripples
+        self._owner.update()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        try:
+            if isinstance(watched, QWidget):
+                etype = event.type()
+                if etype == QEvent.MouseMove and isinstance(event, QMouseEvent):
+                    local_pt = event.position() if hasattr(event, "position") else QPointF(event.pos())
+                    mapped = watched.mapTo(self._owner, local_pt.toPoint())
+                    self._cursor_pos = QPointF(mapped)
+                    self._hover_intensity = max(0.35, self._hover_intensity)
+                    if self._owner.isVisible():
+                        self._owner.update()
+                elif etype == QEvent.MouseButtonPress and isinstance(event, QMouseEvent):
+                    if event.button() == Qt.LeftButton:
+                        local_pt = event.position() if hasattr(event, "position") else QPointF(event.pos())
+                        mapped = watched.mapTo(self._owner, local_pt.toPoint())
+                        self._cursor_pos = QPointF(mapped)
+                        self.spawn_ripple(QPointF(mapped))
+                elif etype == QEvent.Leave and watched is self._owner:
+                    self._cursor_pos = None
+                    if self._owner.isVisible():
+                        self._owner.update()
+        except RuntimeError:
+            pass
+        return super().eventFilter(watched, event)
+
+    def paint_backdrop(self, painter: QPainter, rect: QRect) -> None:
+        """Paints translucent glass base, diagonal specular sheen, rainbow trails, spotlight, and ripples."""
+        w, h = float(rect.width()), float(rect.height())
+        if w <= 0.0 or h <= 0.0:
+            return
+        phase = self._clock.phase
+
+        # 1. Deep translucent cyber-glass base gradient
+        bg = QLinearGradient(0.0, 0.0, w, h)
+        bg.setColorAt(0.0, QColor("#050311"))
+        bg.setColorAt(0.5, QColor("#0b0722"))
+        bg.setColorAt(1.0, QColor("#061326"))
+        painter.fillRect(rect, QBrush(bg))
+
+        # Subtle shifting ambient corner nebulas
+        g1 = QRadialGradient(QPointF(0.0, 0.0), max(w, h) * 0.55)
+        g1.setColorAt(0.0, sample_cyber_rainbow(phase, 34))
+        g1.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(rect, QBrush(g1))
+
+        g2 = QRadialGradient(QPointF(w, h), max(w, h) * 0.55)
+        g2.setColorAt(0.0, sample_cyber_rainbow(phase + 0.45, 34))
+        g2.setColorAt(1.0, QColor(0, 0, 0, 0))
+        painter.fillRect(rect, QBrush(g2))
+
+        # 2. Flowing low-alpha rainbow Bezier light trails behind chrome/margins
+        ribbon_specs = (
+            (0.16, 0.22, 0.0, 14.0, 22),
+            (0.48, 0.54, 0.33, 18.0, 18),
+            (0.82, 0.76, 0.66, 12.0, 22),
+        )
+        for idx, (y_start_ratio, y_end_ratio, offset, stroke_w, alpha) in enumerate(ribbon_specs):
+            wave = math.sin((phase + offset) * math.tau)
+            wave2 = math.cos((phase * 1.3 + offset) * math.tau)
+            p0 = QPointF(-w * 0.05, h * y_start_ratio + wave * 18.0)
+            c1 = QPointF(w * 0.33, h * y_start_ratio - wave2 * 44.0)
+            c2 = QPointF(w * 0.68, h * y_end_ratio + wave * 42.0)
+            p3 = QPointF(w * 1.05, h * y_end_ratio - wave2 * 18.0)
+
+            trail = QPainterPath(p0)
+            trail.cubicTo(c1, c2, p3)
+
+            r_grad = QLinearGradient(p0, p3)
+            for s in range(5):
+                st = s / 4.0
+                r_grad.setColorAt(st, sample_cyber_rainbow(phase + offset + st * 0.8 + idx * 0.1, alpha))
+
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QBrush(r_grad), stroke_w * 1.9, Qt.SolidLine, Qt.RoundCap))
+            painter.drawPath(trail)
+
+            # Inner crisp filament
+            f_grad = QLinearGradient(p0, p3)
+            for s in range(5):
+                st = s / 4.0
+                f_grad.setColorAt(st, sample_cyber_rainbow(phase + offset + st * 0.8, min(55, alpha + 20)))
+            painter.setPen(QPen(QBrush(f_grad), 3.0, Qt.SolidLine, Qt.RoundCap))
+            painter.drawPath(trail)
+
+        # 3. Diagonal glass specular sheen sweep
+        sweep_x = ((phase * 1.5) % 1.6 - 0.3) * (w + h)
+        sheen = QLinearGradient(sweep_x - 140.0, 0.0, sweep_x + 140.0, h * 0.65)
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 0))
+        sheen.setColorAt(0.5, QColor(186, 230, 253, 18))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillRect(rect, QBrush(sheen))
+
+        # 4. Cursor-following radial prism/aurora glass spotlight
+        if self._cursor_pos is not None and self._hover_intensity > 0.01:
+            spot_r = max(140.0, min(w, h) * 0.32)
+            spot = QRadialGradient(self._cursor_pos, spot_r)
+            inner = sample_cyber_rainbow(phase + 0.15, int(44 * self._hover_intensity))
+            mid = sample_cyber_rainbow(phase + 0.55, int(20 * self._hover_intensity))
+            spot.setColorAt(0.0, inner)
+            spot.setColorAt(0.45, mid)
+            spot.setColorAt(1.0, QColor(0, 0, 0, 0))
+            painter.fillRect(rect, QBrush(spot))
+
+        # 5. Expanding translucent neon click ripples
+        for ripple in self._ripples:
+            origin = ripple["origin"]
+            progress = float(ripple["progress"])
+            hue_off = float(ripple["hue_offset"])
+            radius = 12.0 + progress * 115.0
+            fade = max(0, int(130 * (1.0 - progress) ** 1.4))
+            if isinstance(origin, QPointF) and fade > 0:
+                col = sample_cyber_rainbow(hue_off + progress * 0.45, fade)
+                painter.setBrush(QColor(col.red(), col.green(), col.blue(), max(0, fade // 4)))
+                painter.setPen(QPen(col, 2.0))
+                painter.drawEllipse(origin, radius, radius)

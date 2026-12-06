@@ -44,7 +44,11 @@ The note-taking canvas in T-Notes is built upon `TechPadEditor`, a customized `Q
 | **Underline** | `Ctrl+U` | Toggles text underline. |
 | **Monospace Code Block** | `Ctrl+Alt+C` | Formats selected text or inserts a dark monospace container block. |
 | **Insert Checklist Item** | `Ctrl+Alt+L` | Inserts an interactive task checklist item (`[ ]`) at current line. |
-| **Insert Timestamp** | `F5` / `Ctrl+Alt+T` | Injects current timestamp in format `[YYYY-MM-DD HH:MM:SS]`. |
+| **Insert Random Kaomoji Line** | `Ctrl+Enter` | Inserts a curated UTF-8 multi-kaomoji divider line cleanly on its own paragraph (single `Ctrl+Z` undo). |
+| **Insert Single Random Kaomoji** | `Ctrl+Shift+Enter` | Inserts one random UTF-8 kaomoji inline at the cursor with reset body formatting. |
+| **Word-Style Auto Horizontal Dividers** | `---`, `___`, `===`, `***` + `Enter` | Converts standalone 3+ character divider lines into thin, thick, double, or dotted full-width horizontal rules. |
+| **Insert Timestamp** | `F5` | Injects current timestamp in format `[YYYY-MM-DD HH:MM:SS]`. |
+| **Translate Selection (FR → EN)** | `Ctrl+Alt+T` | Translates highlighted French text via context-aware local Ollama (`qwen3.5:4b`) or offline Argos fallback (`Shift+Click` `🌐` appends `[EN]` below). |
 | **Insert Image File** | `Ctrl+Alt+I` | Prompts file picker to insert screenshot or image. |
 | **Ticket Skeletons** | `Ctrl+Alt+S` | Opens template skeleton menu. |
 | **Copy for PSA Note** | `Ctrl+Alt+N` | Exports clean Markdown/plain-text stripped of HTML to clipboard. |
@@ -69,10 +73,13 @@ The note-taking canvas in T-Notes is built upon `TechPadEditor`, a customized `Q
 
 `TechPadEditor` automatically detects and formats web addresses (`https://...`, `http://...`, `www....`):
 - **Typing Auto-Link:** When typing a URL and pressing `Space` or `Enter`, `_auto_link_preceding_word()` inspects only the immediately preceding token in the edited block (never crossing `\u2029` paragraph breaks or modifying existing anchors) and formats `[tok_start, tok_end]` in-place via a separate `QTextCursor` (`beginEditBlock()`/`endEditBlock()` + `mergeCharFormat()`) guarded by `_is_formatting` and `QSignalBlocker`, preserving rapid-`Enter` caret stability.
-- **Full-Width Layout & HTML Sanitization:** `TechPadEditor` enforces `QTextEdit.LineWrapMode.WidgetWidth` and re-synchronizes `document().setTextWidth(viewport().width())` via `sync_document_width()` on show, resize, focus, paste, and when returning from M365, History Search (`Active Ticket` shared-document sidebar), or Mini-HUD. `sanitize_layout_html()` strips narrow `width`, `max-width`, `min-width`, `margin-right`, large `padding-right`, and single-column wrapper `<table>` constraints on both `load_content()` and rich-HTML `insertFromMimeData()` while preserving `image://local/` `<img>` dimensions, `task://toggle` checkboxes, `https://` links, and monospace code blocks.
-- **Pasting Auto-Link:** When pasting plain text containing URLs, the text is scanned with regex and bare URLs are converted into clickable links.
+- **Full-Width Layout & HTML Sanitization:** `TechPadEditor` enforces `QTextEdit.LineWrapMode.WidgetWidth` and re-synchronizes `document().setTextWidth(viewport().width())` via `sync_document_width()` (short-circuiting within `1.0 px` tolerance and skipping unloaded lazy stubs) on show, resize, focus, paste, and when returning from M365, History Search (`Active Ticket` shared-document sidebar), or Mini-HUD. `sanitize_layout_html()` strips narrow `width`, `max-width`, `min-width`, `margin-right`, large `padding-right`, single-column wrapper `<table>` constraints, and redundant attribute-less `<span>` wrappers on both `load_content()` and rich-HTML `insertFromMimeData()` while preserving `image://local/` `<img>` dimensions, `task://toggle` checkboxes, `https://` links, `100%`-width horizontal divider rules, `100%`-width rounded callout boxes (`#38bdf8` border / `#1e293b` background), and monospace code blocks.
+- **Word-Style Selection Mini Formatting Bar & Rounded Box:** Highlighting text surfaces `SelectionMiniBar` (`src/ui/components/selection_mini_bar.py`) above the selection without stealing editor focus, offering quick `B`, `I`, `U`, text color, highlight color, and **Rounded Box** / **Remove Box** controls (`wrap_selection_in_rounded_box()` / `remove_rounded_box_from_selection_or_block()`, single-step undo), and auto-hiding cleanly on selection clear, `Esc`, scroll, or focus loss.
+- **Curated Context-Aware Right-Click Menu (`create_custom_context_menu`):** Preserves standard editing actions, conditional `Reset Zoom`, image resize/annotate/copy/save actions, and adds context-sensitive task toggle (`task://`), link open/copy, Wrap/Remove Rounded Box, and curated `➕ Insert` (including Kaomoji & Horizontal Dividers), `🧰 Ticket & Tools`, and `📤 View & Export` submenus wiring only implemented actions.
+- **Drag-Selection & Hover Cursor Hygiene:** `mouseMoveEvent()` bypasses `anchorAt()` and image hit-testing while a mouse button is held (`event.buttons() != Qt.NoButton`) so drag-selecting across large 2,000+ line documents avoids repeated layout walks, and caches hover cursor/tooltip values to prevent redundant Qt redraws.
+- **Pasting Auto-Link & Link-Bleed Prevention:** Pasting plain URLs or rich HTML anchors (`<a href="https://...">`) styles them with neon-cyan (`#38bdf8`) + underline and immediately resets both `cursor.setCharFormat()` and `setCurrentCharFormat()` to a non-anchor format (`setAnchor(False)`, `setAnchorHref("")`, `setFontUnderline(False)`, cleared foreground). `keyPressEvent()` and `cursorPositionChanged` (`_is_at_anchor_right_boundary()`) also guard anchor boundaries so typing immediately after a link never bleeds anchor formatting into subsequent text.
 - **Pointing Hand Cursor:** Hovering the mouse over any link changes the cursor to `Qt.PointingHandCursor` and displays a tooltip previewing the target URL.
-- **Click to Launch:** Clicking an anchor opens the link in the technician's default web browser via `QDesktopServices.openUrl()`.
+- **Click to Launch vs. Drag-Select:** Single left-clicking an `https://` / `http://` anchor (`<= 6 px` movement) launches the URL via `QDesktopServices.openUrl()`, while dragging across a link preserves normal text selection without launching a browser; `task://toggle` anchors continue routing exclusively to interactive checklist toggling.
 
 ---
 
@@ -86,7 +93,7 @@ Dedicated strictly to rich-text authoring, colors, and content markup:
 - **Colors:** Text Color picker (`🎨`), Text Highlight background picker (`🖍️`)
 - **Developer Markup:** Monospace CLI container (`</>`), Log Badges dropdown (`🏷️ Tag` for `PASS`, `FAIL`, `WARN`, `INFO`, `RESOLVED`, `BLOCKED`, `WAITING`, `P1`, `VIP`)
 - **Checklists:** Dedicated Interactive Checkbox button (`☑ Checkbox` / `Ctrl+Alt+L`)
-- **Injections:** Current timestamp injection (`🕒`), Screenshot/Image file insertion (`🖼️`)
+- **Injections & Translation:** Current timestamp injection (`🕒`), Screenshot/Image file insertion (`🖼️`), and FR-to-EN selection translator (`🌐` / `Ctrl+Alt+T`, supporting `Shift+Click` to append `[EN]` below).
 
 ### 4.2 Row 2: Ticket Workflow, Skeletons & Utilities Ribbon
 Dedicated to ticket-level actions, troubleshooting duration, translucency, and preferences:
@@ -98,6 +105,7 @@ Dedicated to ticket-level actions, troubleshooting duration, translucency, and p
 - **History Drawer Toggle (`🕰️`):** Quick 1-click toggle for the History & Archival drawer.
 - **Settings Gear (`⚙️`):** Launches preferences modal for defaults, delays, and compression.
 - **Command Palette (`🔍` / `Ctrl+K`) & Tech Quick-Tools (`⚡` / `Ctrl+Alt+Q`):** Compact micro-controls opening the keyboard-first Command Palette and Smart Entity Extractor / Quick Generators dialog.
+- **Random Kaomoji Line (`🎭` / `Ctrl+Enter`):** Compact toolbar button inserting an 8-kaomoji celebratory/divider line (`Shift+Click` or `Ctrl+Shift+Enter` for a single random kaomoji). Also supports Word-style auto horizontal dividers when typing a standalone line of `---` (thin solid), `___` (thick solid), `===` (double), or `***` (dotted) followed by plain `Enter` (single `Ctrl+Z` reverts to raw characters).
 - **Zero Whitespace & Zero Overflow:** Both rows feature balanced, compact grouping without artificial `QSizePolicy.Expanding` gaps, keeping all tools within easy reach while completely eliminating the 3-dots overflow button.
 - **Auto-Pause on Lock or 5-Minute Inactivity:**
   - Uses Windows system APIs (`user32.dll:GetLastInputInfo` and `user32.dll:OpenInputDesktop`).
@@ -172,6 +180,21 @@ The `Copy Note` dropdown menu features `💾 Export Note (T-Notes Folder)` (shor
   - If client name is absent: `{ticket_name}_{YYYY-MM-DD_HHh}.txt`.
 - **Same-Hour Overwrite:** If triggered multiple times within the same hour, the file cleanly overwrites itself within the day's folder, allowing technicians to save frequently without folder clutter.
 - **Status Bar Feedback:** Confirms successful export with relative path notification (e.g. `✓ Exported note (#INC-2020) to T-Notes/2026-11-04/INC-2020_Wayne_Enterprises_2026-11-04_14h.txt`).
+- **Active-Only Multi-Pane Exports (`ActiveExportService`):** The `Copy Note` dropdown also provides two workspace-pane exports strictly excluding archived/deleted History tickets:
+  - `📁 Export Active Notes (2 Pane Folders)...`: Creates `1_Active_Pane` and `2_Split_Pane` subfolders inside the chosen folder and writes sanitized `.md` files (plus `images/` when screenshots exist) for open active tabs in each pane.
+  - `📂 Export All Active Tickets (Both Panes)...`: Exports every deduplicated open active ticket from both panes into a single chosen destination folder.
+
+### 5.5b Standalone HTML5 Export & Native Print Preview (`Ctrl+P` / `Ctrl+Shift+P`)
+`HtmlExportService` (`src/services/html_export_service.py`) provides self-contained light-mode HTML5 archival/sharing exports and CSS2.1-safe Qt print documents routed through `TechPadMainWindow` (`src/core/global_shortcuts.py`):
+- **Base64 Image Embedding & Per-Pane Isolation:** Resolves `image://local/<uuid>` references independently per pane from `in_memory_images` and `ImageService.get_image_bytes(scratchpad_id, name)` into `src="data:image/jpeg;base64,..."` with zero cross-pane image bleed.
+- **Light-Mode Sanitization & Triage Pill Preservation:** Converts dark-mode `QTextDocument.toHtml()` neutral text colors to charcoal (`#1e293b`) on white paper (`#ffffff`) and dark neutral code/surface containers to `#f1f5f9`, while preserving all `LOG_BADGES` semantic pill colors (`PASS`, `FAIL`, `WARN`, `INFO`, `RESOLVED`, `BLOCKED`, `WAITING`, `P1`, `VIP`) and unwrapping `task://toggle` anchors into non-underlined `☐` / `☑` `<span>` glyphs.
+- **Active Ticket HTML & Portrait Print Preview (`Ctrl+P` / Row-1 `🖨️` button):**
+  - `🌐 Export Active Ticket (HTML)...` (also in Command Palette `Ctrl+K`) saves `<sanitized_ticket_title>.html` into `<export_dir>/<YYYY-MM-DD>/` or a user-selected destination, including ticket title, export timestamp, and stopwatch duration (`elapsed_seconds > 0`).
+  - `Ctrl+P` / `🖨️ Print Active Ticket` renders CSS2.1-safe print HTML (with page-width-constrained images) via a temporary `QTextDocument` into a native `QPrintPreviewDialog` using `QPrinter` (`Portrait`).
+- **Split View 2-Column HTML & Landscape Print Preview (`Ctrl+Shift+P`):**
+  - `▤ Export Split View (HTML)...` and `🖨️ Print Split View (Ctrl+Shift+P)` are dynamically enabled in the `Copy Note` menu and Command Palette (`Ctrl+K`) only while Split View is active, and strictly exclude History drawer/search content.
+  - `build_split_view_html()` outputs a responsive 2-column CSS Grid (`grid-template-columns: 1fr 1fr`) with `@page { size: landscape; }`, distinct Pane 1 / Pane 2 metadata headers, and `@media print` page-break protection, saved by default as `SplitView_<pane1>_and_<pane2>.html`.
+  - `Ctrl+Shift+P` (`build_split_view_print_html()`) formats a CSS2.1-compatible `<table width="100%">` two-column `50% / 50%` layout constraining embedded screenshots to ~48% of landscape printable width and launches `QPrintPreviewDialog` with `QPageLayout.Orientation.Landscape`. Invoking `Ctrl+Shift+P` when Split View is inactive displays a non-blocking `"Split View is not active"` status toast.
 
 ---
 
@@ -190,13 +213,13 @@ The `Copy Note` dropdown menu features `💾 Export Note (T-Notes Folder)` (shor
 
 ---
 
-### 5.7 In-Note Search & Replace Overlay (`Ctrl+F`)
+### 5.7 In-Note Search & Replace Overlay (`Ctrl+F` / `Ctrl+H`)
 `TechPadEditor` integrates a floating, VS Code-style search & replace overlay bar (`FindReplaceBar`) positioned at the top-right of the editor canvas:
-- **Instant Search-as-You-Type:** Typing immediately scans the document and displays a match count badge (`X of Y` in emerald green, or `0 of 0` in red when no matches exist).
-- **Match Highlighting:** Leverages `QTextEdit.ExtraSelection` to provide non-destructive visual highlighting:
-  - All matching occurrences across the document are softly tinted in amber (`rgba(100, 75, 0, 0.6)`).
-  - The current active match is highlighted with a bright blue accent (`#007acc`).
-  - Automatically scrolls the editor viewport to ensure the active match is visible (`ensureCursorVisible()`).
+- **Instant Search-as-You-Type & Focus Stability:** Typing into `Find...` scans the `QTextDocument` via `QTextDocument.find()` without stealing keyboard focus back to the editor (`_find_in_progress` + `FindReplaceBar.isVisible()` guard `_on_cursor_or_focus` and the Selection Mini-Bar), keeping focus inside the search/replace input across every keystroke.
+- **Match Highlighting:** Leverages `QTextEdit.ExtraSelection` and `viewport().update()` to provide non-destructive visual highlighting:
+  - All matching occurrences across the document are tinted in amber (`rgba(180, 120, 0, 175)` with white text).
+  - The current active match is highlighted in bright cyan-blue (`rgba(14, 165, 233, 235)` with white text).
+  - Automatically scrolls the editor viewport to ensure the active match is visible (`ensureCursorVisible()`) while preserving focus in the active input box.
 - **Match Navigation:** Navigate forward (`Enter` or `▼`) and backward (`Shift+Enter` or `▲`). Pressing `Ctrl+F` while the bar is open toggles between Find and Replace modes.
 - **Match Case Toggle (`Aa`):** Toggles case-sensitive string matching.
 - **In-Place Text Replacement:** Clicking `▶` expands the Replace row:
@@ -447,7 +470,7 @@ To support portrait monitors (e.g. 1050x1680 at 150% scaling yielding a 700-logi
 - **Compact Mode (width < 775px):** Secondary tools (`act_badge`, `act_timestamp`, `act_image`) automatically move their toolbar representations into the compact `More ▾` popup menu (`btn_more` / `menu_more`). Dedicated toolbar button widgets (`act_timestamp_btn`, `act_image_btn`) are hidden from the toolbar row, while their underlying `QAction` objects remain active and visible in the `More ▾` menu. All keyboard shortcuts (`Alt+1..4`, `F5`/`Ctrl+Alt+T`, `Ctrl+Alt+I`) remain fully operational with 100% action parity. Triggering any action from the `More ▾` menu restores keyboard focus to the active `TechPadEditor`.
 - **Hysteresis:** Thresholds (compact < 775px, normal >= 800px) prevent resize flickering or oscillating layouts during window dragging.
 - **Secondary Micro-Toolbar Adaptations:** Under compact mode, `Copy Note` shortens to `Copy`, `Template` shortens, and opacity slider width contracts from 85px to 50px, ensuring row 2 controls never clip or overflow.
-- **M365 Launcher Button:** Positioned on the left side of the bottom status bar, placed 2nd between the HUD and Split buttons, persistently accessible across all window widths and in HUD mode. While in the M365 PowerShell Launcher module, this button dynamically transforms into 'T-Notes', remaining enabled to permit seamless bidirectional toggling between T-Notes and M365 Launcher in normal and HUD modes.
+- **M365 Launcher Button (`🪟` / `📝`):** Positioned 2nd on the left side of the bottom status bar with compact emoji-only styling, accessible across all window widths and `440px` Mini-HUD mode. While in the M365 PowerShell Launcher module, it toggles to `📝` (*Return to T-Notes (Alt+F8)*).
 
 ### 10.2 Responsive History Drawer Auto-Collapse
 - **Automatic Collapse:** When horizontal workspace width falls below 850px, the History drawer automatically hides (`history_auto_collapsed = True`) to prioritize the active ticket editor canvas.
@@ -465,11 +488,11 @@ To support portrait monitors (e.g. 1050x1680 at 150% scaling yielding a 700-logi
 ### 10.4 Right-Sidebar Mini-HUD Mode & Down-Left Status Control
 - **Right-Sidebar Docking & Elongated Height:** Mini-HUD mode (`Alt+T`) docks TechPad as an always-on-top right sidebar (`Qt.WindowStaysOnTopHint`) positioned along the right edge of the monitor's available screen geometry (`sidebar_x = avail.x() + avail.width() - sidebar_width`, `sidebar_width = min(440, avail.width())`).
 - **Taskbar Boundary Clamping & Frame Metric Compensation:** To prevent the bottom status bar from submerging behind the Windows taskbar, HUD mode calculates native window frame decorations (`extra_h = frameGeometry().height() - geometry().height()`, `title_h = max(0, geometry().y() - frameGeometry().y())`). Client height is bounded to `avail.height() - extra_h` and client Y is set to `avail.y() + title_h`. Furthermore, `setMaximumHeight(avail.height() - extra_h)` and dynamic clamping in `resizeEvent` and `moveEvent` (`_clamp_hud_geometry()`) ensure manual window resizing or moving never extends the window frame past `screen.availableGeometry().bottom()`. Exiting HUD mode cleanly resets `maximumHeight` to restore standard unconstrained window resizing.
-- **Left-Side Bottom Bar Module Clusters:** The bottom bar provides module-aware controls positioned at the exact same left emplacement in both standard workspace mode and HUD mode:
-  - **T-Notes Module:** Features `HUD` -> `M365 Launcher` -> `Split` -> `History`. The `Split` and `History` buttons belong strictly to T-Notes and are visible exclusively within this module.
-  - **M365 PowerShell Launcher Module:** When viewing M365 Launcher, `Split` and `History` are removed from the bottom bar and replaced with `Categories` (which toggles the left navigation sidebar) and `Active Ticket` (which toggles the right active ticket sidebar): `HUD` -> `T-Notes` -> `Categories` -> `Active Ticket`. Both buttons feature bidirectional synchronization with the launcher's sidebar toggles (`nav_toggle` and `ticket_panel_toggle`).
+- **Left-Side Bottom Bar Module Clusters:** The bottom bar provides compact emoji-only, module-aware controls positioned at the exact same left emplacement in both standard workspace mode and `440px` HUD mode:
+  - **T-Notes Module:** Features `📌` (*Always-on-Top Mini-HUD (Alt+T)*) -> `🪟` (*M365 Launcher (Alt+F8)*) -> `◫` / `▭` (*Toggle Split View (Alt+Z)*) -> `🕰️` (*History Search (Ctrl+Shift+F)*). The Split and History Search buttons belong strictly to T-Notes.
+  - **M365 PowerShell Launcher Module:** When viewing M365 Launcher, Split and History Search are hidden and replaced with `Categories` and `Active Ticket`: `📌` -> `📝` -> `Categories` -> `Active Ticket`. Both buttons synchronize bidirectionally with the launcher's sidebar toggles (`nav_toggle` and `ticket_panel_toggle`).
 - **Tabs Bar Navigation Arrows (`◀` and `▶`):** In HUD mode, left (`btn_prev` at `Qt.TopLeftCorner`) and right (`btn_next` at `Qt.TopRightCorner`) arrow buttons are displayed on the tabs bar, allowing technicians to quickly cycle through open ticket tabs in the narrow sidebar with automatic wrap-around, active editor focus, and title updates.
-- **Persistent Visibility During Status Messages:** Connected to `status_bar.messageChanged` to ensure the left-side bottom bar buttons (`HUD`, `M365 Launcher`, `Split`, `History`) remain persistently visible even when temporary notification messages are posted to the status bar.
+- **Persistent Visibility During Status Messages:** Connected to `status_bar.messageChanged` to ensure the left-side bottom bar buttons (`📌`, `🪟`/`📝`, `◫`/`▭`, `🕰️`) remain persistently visible without horizontal overlap even at `440px` Mini-HUD width.
 - **Compact Sidebar Layout:** Both top formatting/workflow toolbars remain visible in compact mode in T-Notes during both Normal and HUD mode (hidden only when viewing the M365 Launcher workspace), while the history drawer is collapsed in HUD mode and core window controls remain accessible along the bottom bar.
 
 
@@ -551,4 +574,4 @@ Clicking **`✨ Format Ticket Summary... / Résumé...`** opens a two-column mod
 
 - **Quick Command Palette (`Ctrl+K` / `🔍`):** Modal search overlay (`CommandPaletteDialog`) built with `PaletteEntry` items populated exclusively through existing services (`scratchpad_service`, `m365_workspace.catalog_service`). Supports real-time multi-token filtering, arrow-key navigation, and instant jump/execution across open tabs, layout toggles, all 9 triage badges (`LOG_BADGES`), built-in/custom templates, archived tickets, and M365 operations.
 - **Smart Entity Extractor & Quick Generators (`Ctrl+Alt+Q` / `⚡`):** `TechToolsService` extracts deduplicated Emails/UPNs, Entra GUIDs, valid IPv4 addresses, ticket IDs (`INC-`/`SR-`/`CHG-`), and URLs from active note text. `QuickToolsDialog` allows 1-click copy, cursor insertion, or routing a detected UPN/GUID directly into `M365LauncherWorkspace`'s target identity fields (`target_upn` / `target_object_id`), alongside cryptographically random temporary password (`secrets`), UUID v4, and Local+UTC timestamp generators.
-- **Live Telemetry & Save Status Pills:** `TechPadEditor.get_document_telemetry()` supplies live word count, block/line count, checklist completion ratio, and image count to the status bar's glowing `lbl_telemetry` pill (`📝 <w>w • <L>L`), complemented by glow pulses on `lbl_save_status` and clipboard export actions.
+- **Live Telemetry, Debounced Scans & Save Status Pills:** `TechPadEditor.get_document_telemetry()` extracts plain text once per scan to supply live word count, block/line count, checklist completion ratio, and image count to `lbl_telemetry` (`📝 <w>w • <L>L`). Toolbar formatting sync (`75 ms`), telemetry updates (`400 ms` normal / `750 ms` for `>= 25K` chars), checklist tab-badge scans, and adaptive auto-save debounce (`src/core/editor_performance.py`: `base_ms` normal, `1800 ms` at `>= 25K` chars, `2800 ms` at `>= 60K` chars) are coalesced via single-shot timers to keep editing and drag-selection responsive on heavy notes.

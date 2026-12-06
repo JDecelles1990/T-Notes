@@ -83,6 +83,8 @@ try {
     }
 
     # 5. Build standalone --onedir executable via PyInstaller
+    # Note: if bundling argostranslate for offline FR->EN fallback in frozen builds,
+    # include native runtime libs via: --collect-binaries ctranslate2 --collect-binaries sentencepiece
     Write-Host "[4/7] Running PyInstaller --clean --noconfirm T-Notes.spec..." -ForegroundColor Cyan
     & $PythonExe -m PyInstaller --clean --noconfirm (Join-Path $ProjectRoot "T-Notes.spec")
     if ($LASTEXITCODE -ne 0) {

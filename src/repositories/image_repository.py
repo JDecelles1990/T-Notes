@@ -58,6 +58,19 @@ class ImageRepository:
         ).fetchone()
         return row["image_data"] if row else None
 
+    def get_image_by_name(self, image_name: str) -> Optional[bytes]:
+        """Retrieves raw image bytes matching image_name across scratchpads."""
+        conn = self.db.get_connection()
+        row = conn.execute(
+            """
+            SELECT image_data
+            FROM scratchpad_images
+            WHERE image_name = ?
+            """,
+            (image_name,),
+        ).fetchone()
+        return row["image_data"] if row else None
+
     def delete_unreferenced_images(self, scratchpad_id: int, active_image_names: Set[str]) -> int:
         """
         Removes image BLOBs belonging to scratchpad_id whose image_name is no longer

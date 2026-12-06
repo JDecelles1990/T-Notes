@@ -633,7 +633,7 @@ def test_ui_split_view_toggle_and_layout(main_window):
     assert main_window.tab_widget.count() == 1
     assert main_window.secondary_tab_widget.count() == 1
     assert main_window.toolbar.btn_split.isChecked()
-    assert "Single" in main_window.btn_toggle_split.text()
+    assert main_window.btn_toggle_split.text() == "▭"
 
     # Toggle Split View OFF: hides split sidebar without destroying/evicting secondary tabs
     main_window.toolbar.btn_split.click()
@@ -641,7 +641,7 @@ def test_ui_split_view_toggle_and_layout(main_window):
     assert main_window.tab_widget.count() == 1
     assert main_window.secondary_tab_widget.count() == 1
     assert not main_window.toolbar.btn_split.isChecked()
-    assert "Split" in main_window.btn_toggle_split.text()
+    assert main_window.btn_toggle_split.text() == "◫"
 
     # Toggle Split View ON again: secondary tabs remain intact in the split sidebar
     main_window.toolbar.btn_split.click()
@@ -866,7 +866,8 @@ def test_ui_mini_hud_toggle_geometry_and_flags(main_window):
     assert main_window.height() >= 400
     assert "[HUD]" in main_window.windowTitle()
     assert main_window.toolbar.btn_pin.isChecked() is True
-    assert "Normal" in main_window.btn_status_hud.text()
+    assert main_window.btn_status_hud.text() == "📌"
+    assert "Exit" in main_window.btn_status_hud.toolTip()
     # HUD, M365 Launcher, Split, and History buttons are on the left side of the bottom bar in HUD mode
     assert main_window.btn_status_hud.isVisible() is True
     assert main_window.btn_m365.isVisible() is True
@@ -896,7 +897,8 @@ def test_ui_mini_hud_toggle_geometry_and_flags(main_window):
     assert main_window.toolbar.secondary_toolbar.isVisible() is True
     assert "[HUD]" not in main_window.windowTitle()
     assert main_window.toolbar.btn_pin.isChecked() is False
-    assert "HUD" in main_window.btn_status_hud.text()
+    assert main_window.btn_status_hud.text() == "📌"
+    assert "Alt+T" in main_window.btn_status_hud.toolTip()
     # HUD, M365 Launcher, Split, and History buttons remain on the left side of the bottom bar in normal mode
     assert main_window.btn_status_hud.isVisible() is True
     assert main_window.btn_m365.isVisible() is True
@@ -1011,7 +1013,8 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     # 1. Normal mode in T-Notes: Split and History visible; Categories and Active Ticket hidden
     assert main_window.is_m365_workspace is False
     assert main_window.is_mini_hud is False
-    assert main_window.btn_m365.text() == "M365 Launcher"
+    assert main_window.btn_m365.text() == "🪟"
+    assert main_window.btn_m365.accessibleName() == "M365 Launcher"
     assert main_window.btn_m365.isEnabled() is True
     assert main_window.btn_toggle_split.isVisible() is True
     assert main_window.btn_toggle_drawer.isVisible() is True
@@ -1026,7 +1029,8 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     qapp.processEvents()
     assert main_window.is_m365_workspace is True
     assert main_window.is_mini_hud is False
-    assert main_window.btn_m365.text() == "T-Notes"
+    assert main_window.btn_m365.text() == "📝"
+    assert main_window.btn_m365.accessibleName() == "T-Notes"
     assert main_window.btn_m365.isEnabled() is True
     assert main_window.btn_toggle_split.isVisible() is False
     assert main_window.btn_toggle_drawer.isVisible() is False
@@ -1039,7 +1043,7 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     qapp.processEvents()
     assert main_window.is_m365_workspace is False
     assert main_window.is_mini_hud is False
-    assert main_window.btn_m365.text() == "M365 Launcher"
+    assert main_window.btn_m365.text() == "🪟"
     assert main_window.btn_m365.isEnabled() is True
     assert main_window.btn_toggle_split.isVisible() is True
     assert main_window.btn_toggle_drawer.isVisible() is True
@@ -1051,7 +1055,7 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     qapp.processEvents()
     assert main_window.is_m365_workspace is False
     assert main_window.is_mini_hud is True
-    assert main_window.btn_m365.text() == "M365 Launcher"
+    assert main_window.btn_m365.text() == "🪟"
     assert main_window.btn_m365.isEnabled() is True
     assert main_window.btn_toggle_split.isVisible() is True
     assert main_window.btn_toggle_drawer.isVisible() is True
@@ -1066,7 +1070,7 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     qapp.processEvents()
     assert main_window.is_m365_workspace is True
     assert main_window.is_mini_hud is True
-    assert main_window.btn_m365.text() == "T-Notes"
+    assert main_window.btn_m365.text() == "📝"
     assert main_window.btn_m365.isEnabled() is True
     assert "[HUD]" in main_window.windowTitle()
     assert main_window.btn_toggle_split.isVisible() is False
@@ -1080,7 +1084,7 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     qapp.processEvents()
     assert main_window.is_m365_workspace is False
     assert main_window.is_mini_hud is True
-    assert main_window.btn_m365.text() == "M365 Launcher"
+    assert main_window.btn_m365.text() == "🪟"
     assert main_window.btn_m365.isEnabled() is True
     assert "[HUD]" in main_window.windowTitle()
     assert main_window.btn_toggle_split.isVisible() is True
@@ -1093,7 +1097,7 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     qapp.processEvents()
     assert main_window.is_mini_hud is False
     assert main_window.is_m365_workspace is False
-    assert main_window.btn_m365.text() == "M365 Launcher"
+    assert main_window.btn_m365.text() == "🪟"
 
 
 def test_ui_m365_bottom_bar_categories_and_active_ticket_toggles(main_window, qapp):

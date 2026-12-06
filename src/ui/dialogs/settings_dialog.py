@@ -3,8 +3,9 @@
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -16,12 +17,19 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 from src.core.constants import APP_NAME
+from src.services.ai.ollama_helper import (
+    PROFILE_DUAL_GPU_8K,
+    PROFILE_GPU16K_CPU_EMBED,
+)
+from src.services.translation_service import TranslationService
 from src.ui.components.glow_effect import apply_glow_to_buttons
+from src.ui.components.translation_worker import ArgosInstallWorker
 
 
 class SettingsDialog(QDialog):
@@ -33,6 +41,7 @@ class SettingsDialog(QDialog):
         parent: Optional[QWidget] = None,
         autostart_service: Optional[Any] = None,
         backup_service: Optional[Any] = None,
+        ai_status_text: str = "",
     ):
         super().__init__(parent)
         self.setWindowTitle(f"{APP_NAME} Preferences")
@@ -42,6 +51,7 @@ class SettingsDialog(QDialog):
         self._settings = current_settings
         self.autostart_service = autostart_service
         self.backup_service = backup_service
+        self._ai_status_text = ai_status_text
         self._setup_ui()
 
     def _setup_ui(self) -> None:
@@ -121,6 +131,100 @@ class SettingsDialog(QDialog):
         form.addRow("Default Summary Language:", self.combo_default_language)
 
         layout.addLayout(form)
+
+        # Translation (FR -> EN) Group
+        translation_group = QGroupBox("Translation (FR → EN)")
+        translation_group.setStyleSheet("""
+            QGroupBox {
+                color: #9cdcfe;
+                font-weight: bold;
+                border: 1px solid #3c3c3c;
+                border-radius: 4px;
+                margin-top: 10px;
+                padding-top: 12px;
+            }
+        """)
+        trans_form = QFormLayout(translation_group)
+        trans_form.setSpacing(8)
+
+        self.txt_ollama_url = QLineEdit(self._settings.get("ollama_base_url", "http://127.0.0.1:11434"))
+        self.txt_ollama_url.setPlaceholderText("http://127.0.0.1:11434")
+        trans_form.addRow("Ollama Base URL:", self.txt_ollama_url)
+
+        self.txt_ollama_model = QLineEdit(self._settings.get("ollama_model", "qwen3.5:4b"))
+        self.txt_ollama_model.setPlaceholderText("qwen3.5:4b")
+        trans_form.addRow("Ollama Model:", self.txt_ollama_model)
+
+        self.chk_translation_context = QCheckBox("Use surrounding ticket context around selection (±800 chars)")
+        self.chk_translation_context.setChecked(self._settings.get("translation_use_context", "true") == "true")
+        trans_form.addRow("Context Window:", self.chk_translation_context)
+
+        pack_row = QHBoxLayout()
+        self.btn_download_argos = QPushButton("📥 Download Offline FR→EN Pack")
+        self.btn_download_argos.setToolTip("Downloads Argos Translate French-to-English offline model into local app data")
+        self.btn_download_argos.clicked.connect(self._on_download_argos_clicked)
+        self.lbl_argos_status = QLabel("")
+        self.lbl_argos_status.setStyleSheet("color: #9cdcfe; font-size: 9pt;")
+        pack_row.addWidget(self.btn_download_argos)
+        pack_row.addWidget(self.lbl_argos_status, 1)
+        trans_form.addRow("Offline Fallback:", pack_row)
+
+        self._argos_worker: Optional[ArgosInstallWorker] = None
+        layout.addWidget(translation_group)
+
+        # Local AI (Ollama) Group
+        ai_group = QGroupBox("Local AI (Ollama)")
+        ai_group.setStyleSheet("""
+            QGroupBox {
+                color: #9cdcfe;
+                font-weight: bold;
+                border: 1px solid #3c3c3c;
+                border-radius: 4px;
+                margin-top: 10px;
+                padding-top: 12px;
+            }
+        """)
+        ai_form = QFormLayout(ai_group)
+        ai_form.setSpacing(8)
+
+        profile_row = QHBoxLayout()
+        profile_row.setSpacing(12)
+        self.rb_ai_gpu16k = QRadioButton("16K GPU + CPU Embed")
+        self.rb_ai_dual8k = QRadioButton("8K Dual GPU")
+        self.ai_profile_group = QButtonGroup(self)
+        self.ai_profile_group.addButton(self.rb_ai_gpu16k)
+        self.ai_profile_group.addButton(self.rb_ai_dual8k)
+
+        saved_profile = (
+            self._settings.get("ai_vram_profile", PROFILE_GPU16K_CPU_EMBED).strip().lower()
+        )
+        if saved_profile == PROFILE_DUAL_GPU_8K:
+            self.rb_ai_dual8k.setChecked(True)
+        else:
+            self.rb_ai_gpu16k.setChecked(True)
+
+        self.rb_ai_gpu16k.setToolTip(
+            "qwen3.5:4b on GPU at 16K context + qwen3-embedding:0.6b on CPU (recommended)"
+        )
+        self.rb_ai_dual8k.setToolTip(
+            "qwen3.5:4b on GPU at 8K context + qwen3-embedding:0.6b on GPU"
+        )
+        profile_row.addWidget(self.rb_ai_gpu16k)
+        profile_row.addWidget(self.rb_ai_dual8k)
+        profile_row.addStretch()
+        ai_form.addRow("VRAM Profile:", profile_row)
+
+        self.chk_ai_pause_indexing = QCheckBox("Pause background indexing")
+        self.chk_ai_pause_indexing.setChecked(
+            self._settings.get("ai_indexing_paused", "false").strip().lower() == "true"
+        )
+        ai_form.addRow("Embeddings:", self.chk_ai_pause_indexing)
+
+        self.lbl_ai_status = QLabel(self._ai_status_text or "Status: Idle (checked on first AI task)")
+        self.lbl_ai_status.setStyleSheet("color: #9cdcfe; font-size: 9pt;")
+        ai_form.addRow("Status / Queue:", self.lbl_ai_status)
+
+        layout.addWidget(ai_group)
 
         # Backup & Export Group
         backup_group = QGroupBox("Data Safety & Notes Export")
@@ -233,6 +337,30 @@ class SettingsDialog(QDialog):
         except Exception as e:
             QMessageBox.warning(self, "Export Error", f"Failed to export notes: {e}")
 
+    def _on_download_argos_clicked(self) -> None:
+        """Downloads/installs the offline Argos FR->EN language pack on a background worker."""
+        self.btn_download_argos.setEnabled(False)
+        self.lbl_argos_status.setText("Downloading FR→EN pack...")
+        svc = TranslationService(
+            ollama_url=self.txt_ollama_url.text().strip() or "http://127.0.0.1:11434",
+            ollama_model=self.txt_ollama_model.text().strip() or "qwen3.5:4b",
+        )
+        worker = ArgosInstallWorker(svc)
+        self._argos_worker = worker
+        worker.signals.finished.connect(self._on_argos_download_finished)
+        worker.signals.failed.connect(self._on_argos_download_failed)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_argos_download_finished(self, _ok: bool) -> None:
+        self._argos_worker = None
+        self.btn_download_argos.setEnabled(True)
+        self.lbl_argos_status.setText("✓ Offline FR→EN pack ready")
+
+    def _on_argos_download_failed(self, err: str) -> None:
+        self._argos_worker = None
+        self.btn_download_argos.setEnabled(True)
+        self.lbl_argos_status.setText(f"Download failed: {err}")
+
     def _on_save_clicked(self) -> None:
         """Applies autostart registry configuration and accepts dialog."""
         if self.autostart_service:
@@ -256,4 +384,11 @@ class SettingsDialog(QDialog):
             "technician_name": self.txt_technician_name.text().strip(),
             "technician_email": self.txt_technician_email.text().strip(),
             "summary_default_language": self.combo_default_language.currentData() or "en",
+            "ollama_base_url": self.txt_ollama_url.text().strip() or "http://127.0.0.1:11434",
+            "ollama_model": self.txt_ollama_model.text().strip() or "qwen3.5:4b",
+            "translation_use_context": "true" if self.chk_translation_context.isChecked() else "false",
+            "ai_vram_profile": (
+                PROFILE_DUAL_GPU_8K if self.rb_ai_dual8k.isChecked() else PROFILE_GPU16K_CPU_EMBED
+            ),
+            "ai_indexing_paused": "true" if self.chk_ai_pause_indexing.isChecked() else "false",
         }

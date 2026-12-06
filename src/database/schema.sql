@@ -168,3 +168,15 @@ CREATE TABLE IF NOT EXISTS ticket_embeddings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ticket_embeddings_model_id ON ticket_embeddings(model_id);
+
+-- Local AI background embeddings for Related Past Notes cosine similarity
+CREATE TABLE IF NOT EXISTS scratchpad_embeddings (
+    scratchpad_id INTEGER PRIMARY KEY REFERENCES scratchpads(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_scratchpad_embeddings_model ON scratchpad_embeddings(model);

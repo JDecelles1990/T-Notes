@@ -91,6 +91,15 @@ class ImageService:
         document.addResource(QTextDocument.ImageResource, QUrl(url_str), qimage)
         return url_str
 
+    def get_image_bytes(self, scratchpad_id: int, image_name: str) -> Optional[bytes]:
+        """Fetches stored JPEG bytes for a scratchpad image, falling back by image name."""
+        if not self.repo:
+            return None
+        data = self.repo.get_image(scratchpad_id, image_name)
+        if not data and hasattr(self.repo, "get_image_by_name"):
+            data = self.repo.get_image_by_name(image_name)
+        return data
+
     def load_scratchpad_images_into_document(
         self,
         scratchpad_id: int,

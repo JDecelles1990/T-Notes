@@ -101,6 +101,8 @@ def init_database(db_manager: DatabaseManager) -> None:
             ("semantic_ollama_url", "http://127.0.0.1:11434"),
             ("semantic_embedding_model", "bge-m3"),
             ("semantic_search_mode", "exact"),
+            ("ai_vram_profile", "gpu16k_cpu_embed"),
+            ("ai_indexing_paused", "false"),
         ]
         for key, val in default_settings:
             conn.execute(
@@ -135,3 +137,20 @@ def init_database(db_manager: DatabaseManager) -> None:
     migrate_history_fts(conn)
     # 10. Apply versioned semantic embeddings migration (PRAGMA user_version = 4)
     migrate_semantic_embeddings(conn)
+    # 11. Ensure scratchpad_embeddings table exists idempotently for Local AI Related Notes
+    with conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scratchpad_embeddings (
+                scratchpad_id INTEGER PRIMARY KEY REFERENCES scratchpads(id) ON DELETE CASCADE,
+                model TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                vector BLOB NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_scratchpad_embeddings_model ON scratchpad_embeddings(model);"
+        )

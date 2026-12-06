@@ -319,7 +319,7 @@ Tabs are painted by `TechPadTabBar.paintEvent()`, so they use a painted glow ins
 
 - **`assets/styles/dark_theme.qss` (Neon Aurora Glass Dark):** Uses deep obsidian/slate surfaces with glossy multi-stop `qlineargradient` toolbars, tab bar, dock titles, status bar, buttons, neon-bordered list selections, and glowing slider/scrollbar tracks while maintaining dark-mode contrast rules.
 - **Input field glow (`InputGlowAnimator`, `apply_glow_to_inputs`):** Decorates `QLineEdit`, `QComboBox`, `QAbstractSpinBox`, and `QPlainTextEdit` inputs across drawers, find/replace, M365 workspace panels, and dialogs with hover/focus neon halos while skipping internal child line edits inside spin/combo controls and disabling its `QGraphicsDropShadowEffect` when idle.
-- **Shimmer strips (`AuroraAccentBar`):** Pin-attached 2px gradient accent strips mounted along the bottom edge of `secondary_toolbar` and top edge of `status_bar` (`WA_TransparentForMouseEvents`), tracking resize/show/hide events without perturbing toolbar layout geometry.
+- **Shimmer strips (`AuroraAccentBar`):** Pin-attached 2px gradient accent strips mounted along the bottom edge of `secondary_toolbar` and top edge of `status_bar` (`WA_TransparentForMouseEvents`), tracking resize/show/hide events without perturbing toolbar layout geometry, and automatically pausing their repaint timer while dragging or editing large documents (`>= 25,000` characters via `src/core/editor_performance.py`).
 - **Feedback pulse (`pulse_widget_glow`):** Flashes a fading glow halo around status-bar telemetry/save pills on save completion or clipboard exports.
 
 ### 6.4 Global Neon Aurora Hover Tooltips (`src/ui/components/aurora_tooltip.py`)

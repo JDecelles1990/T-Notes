@@ -1273,6 +1273,115 @@ def test_image_editor_highlighter_tool_and_button(qapp):
         dlg.deleteLater()
 
 
+def test_image_editor_top_ok_cancel_rainbow_edge_and_glass_backdrop(qapp):
+    """Verifies top-aligned OK/Cancel, removed footer, 3px NeonRainbowEdgeBar, and interactive glass FX."""
+    from PySide6.QtWidgets import QFrame
+    from src.ui.dialogs.image_editor_cyber_fx import (
+        CyberClickShineEffect,
+        CyberGlassBackdropController,
+        NeonRainbowEdgeBar,
+    )
+
+    img = QImage(320, 200, QImage.Format_ARGB32_Premultiplied)
+    img.fill(QColor("#14213d"))
+
+    dlg = ResizeImageDialog(
+        current_width=320,
+        current_height=200,
+        original_width=320,
+        original_height=200,
+        image=img,
+    )
+    try:
+        dlg.showNormal()
+        dlg.resize(1020, 680)
+        qapp.processEvents()
+
+        # 1. Lower footer bar removed; OK/Cancel relocated into top annotation toolbar
+        assert dlg.findChild(QFrame, "cyberBottomBar") is None
+        toolbar = dlg.findChild(QFrame, "annotationToolbar")
+        assert toolbar is not None
+        assert dlg.btn_ok.parentWidget() is toolbar
+        assert dlg.btn_cancel.parentWidget() is toolbar
+        assert dlg.btn_cancel.geometry().right() <= toolbar.width()
+        assert abs(dlg.btn_ok.y() - dlg.btn_tool_select.y()) <= 4
+        assert isinstance(getattr(dlg.btn_ok, "_cyber_click_shine", None), CyberClickShineEffect)
+        assert isinstance(getattr(dlg.btn_cancel, "_cyber_click_shine", None), CyberClickShineEffect)
+
+        # 2. Flush NeonRainbowEdgeBar sits along the bottom edge
+        edge = dlg.findChild(NeonRainbowEdgeBar, "neonRainbowEdgeBar")
+        assert edge is not None
+        assert edge.height() == 5
+        assert edge.geometry().bottom() >= dlg.height() - 2
+
+        # 3. Interactive Glass Backdrop tracks hover spotlight and click ripples
+        ctrl = dlg._glass_backdrop
+        assert isinstance(ctrl, CyberGlassBackdropController)
+        assert dlg.hasMouseTracking() is True
+        move_ev = QMouseEvent(
+            QEvent.MouseMove,
+            QPointF(180.0, 24.0),
+            QPointF(180.0, 24.0),
+            Qt.NoButton,
+            Qt.NoButton,
+            Qt.NoModifier,
+        )
+        QApplication.sendEvent(dlg, move_ev)
+        assert ctrl.cursor_pos is not None
+
+        press_ev = QMouseEvent(
+            QEvent.MouseButtonPress,
+            QPointF(180.0, 24.0),
+            QPointF(180.0, 24.0),
+            Qt.LeftButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        QApplication.sendEvent(dlg, press_ev)
+        assert len(ctrl.active_ripples) >= 1
+        dlg._cyber_clock.advance(0.1)
+        dlg.repaint()
+        edge.repaint()
+
+        # Exported image pixels remain clean and uncorrupted
+        exported = dlg.get_annotated_image()
+        assert exported is not None
+        assert exported.pixelColor(10, 10) == QColor("#14213d")
+
+        # 4. Hiding/closing stops the shared animation clock cleanly
+        dlg.close()
+        qapp.processEvents()
+        assert dlg._cyber_clock.is_running is False
+    finally:
+        dlg.deleteLater()
+
+    # Standalone (no-image) ResizeImageDialog and TextAnnotationDialog also use top OK/Cancel + edge bar
+    nodlg = ResizeImageDialog(320, 200, 320, 200, image=None)
+    try:
+        nodlg.show()
+        qapp.processEvents()
+        assert nodlg.findChild(QFrame, "cyberBottomBar") is None
+        assert nodlg.findChild(NeonRainbowEdgeBar, "neonRainbowEdgeBar") is not None
+        assert nodlg.btn_ok.mapTo(nodlg, QPoint(0, 0)).y() < nodlg.spin_width.mapTo(nodlg, QPoint(0, 0)).y()
+        nodlg.close()
+        assert nodlg._cyber_clock.is_running is False
+    finally:
+        nodlg.deleteLater()
+
+    tdlg = TextAnnotationDialog(QRect(10, 10, 180, 60))
+    try:
+        tdlg.show()
+        qapp.processEvents()
+        assert tdlg.findChild(NeonRainbowEdgeBar, "neonRainbowEdgeBar") is not None
+        assert tdlg.btn_ok.mapTo(tdlg, QPoint(0, 0)).y() < tdlg.text_edit.mapTo(tdlg, QPoint(0, 0)).y()
+        tdlg.close()
+        assert tdlg._cyber_clock.is_running is False
+    finally:
+        tdlg.deleteLater()
+        qapp.processEvents()
+
+
+
 
 
 

@@ -132,7 +132,8 @@ When focus shifts between the Split View side panel and the main window:
 - **Toolbar Ribbon:** Top bar formatting tools, color swatches, font size dropdown, and checklist indicators re-bind to the active editor.
 - **Troubleshooting Stopwatch:** Time tracking automatically updates and logs against the active ticket.
 - **Copy Note & Markdown Export:** `📋 Copy Note` (`Ctrl+Shift+C`) and `📤 Copy Clean Note for Ticket Tool` (`Ctrl+Alt+N`) operate strictly on the active ticket.
-- **Plain-Text File Export:** `💾 Export Note (T-Notes Folder)` (`Ctrl+Alt+E`) writes the unformatted plain text of the active ticket into the daily timestamped repository directory.
+- **Plain-Text & Active-Only Multi-Pane Exports:** `💾 Export Note (T-Notes Folder)` (`Ctrl+Alt+E`) writes the unformatted plain text of the active ticket into the daily timestamped directory; `📁 Export Active Notes (2 Pane Folders)...` (`1_Active_Pane` / `2_Split_Pane`) and `📂 Export All Active Tickets (Both Panes)...` export open active tabs cleanly while excluding archived History tickets.
+- **Compact Bottom-Left Controls:** The status bar displays compact emoji-only buttons (`📌`, `🪟`/`📝`, `◫`/`▭`, `🕰️`) with descriptive shortcut tooltips so they never overlap even at `440px` Mini-HUD width.
 
 ### Browser-Style Keyboard Shortcuts
 
@@ -230,7 +231,7 @@ Tab layout and arrangement are continuously synchronized and reliably persisted:
 
 ### 5.1 Architecture & Pane Division
 T-Notes supports dual concurrent ticket editing via a horizontal `QSplitter` containing two independent `TechPadTabWidget` instances:
-- **Split Sidebar Pane (Left):** Collapsible split view sidebar (`secondary_tab_widget`) that toggles on demand.
+- **Split Sidebar Pane (Left):** Collapsible split view sidebar (`secondary_tab_widget`) that toggles on demand, outfitted with animated neon-aurora vertical & horizontal scrollbars (`NeonAnimatedScrollBar` in `src/ui/components/neon_scrollbar.py`) across split editors, picker lists, and history panels (smooth hover/press thickness & glow animation plus active-scroll shimmer that stops cleanly when idle or hidden for ~0% idle CPU; horizontal scrolling enabled for long titles/badges).
 - **Main Window Pane (Right):** Houses main ticket tabs (`tab_widget`) and expands to full 100% width when the Split sidebar is closed.
 - **Draggable Handle (6px):** 6-pixel wide splitter divider (`#2d2d2d`, highlighting to `#007acc` on hover) allowing fluid 30/70, 50/50, or custom spatial partitioning. `setChildrenCollapsible(False)` prevents either pane from accidentally vanishing when dragged.
 
@@ -286,6 +287,20 @@ Ticket tabs in both panes glow with a colorful, slowly hue-cycling neon halo on 
 ### Split sidebar slide transition
 
 Opening or closing the Split sidebar (`Alt+Z`, ribbon `◫`, status bar, context menus) slides the pane in/out over ~220ms instead of snapping. On close the pane stays visible until the slide finishes, but `is_split_view_active` flips immediately and tabs are never moved. Compact single-pane mode and Mini-HUD switch instantly. See `docs/architecture/system-overview.md` section 7.
+
+## 6. Lazy Tab Hydration & Zero-Data-Loss Stub Guard
+
+On startup workspace restoration (`_restore_workspace()`), only the active tab in the primary pane (plus the active tab in the Split sidebar if Split View starts visible) eagerly parses HTML into its `QTextDocument`. All other inactive tabs initialize as lightweight stub editors (`_content_loaded = False`):
+- **Transparent On-Demand Loading (`ensure_editor_loaded`):** Inactive stub tabs hydrate synchronously through `ScratchpadService` when clicked/switched to, moved between panes, opened in Split View or M365/History sidebars, searched via Find/Replace, copied/exported, or archived, with `_loading_content = True` preventing false dirty flags.
+- **Hard Zero-Data-Loss Guard on Stubs:** `_save_session_state()` records all primary and secondary tab IDs in exact order regardless of hydration state. `_execute_save()` and `flush_all_saves()` skip any editor with `_content_loaded == False`, guaranteeing an unloaded stub never overwrites saved SQLite content.
+
+### Single-Process Detached Ticket Window (`↗` / `Ctrl+Alt+D`)
+- **Independent Top-Level Window (`DetachedTicketWindow`):** Instantiated in the same running process (`parent=None`, standard `Qt.Window` flags—no `Qt.Tool` or `Qt.Popup`, no duplicate `F8` hotkey or tray icon) so Windows 11 Task View (`Win+Tab`) and the taskbar allow moving detached tickets independently across Virtual Desktops.
+- **Distinct Low-Glare Slate Theme (`assets/styles/detached_light_slate.qss`):** Scoped strictly under `#DetachedTicketWindow` (`#DCE3EC` / `#EEF2F7` cool slate-mist surface, `#1E293B` text, `#0284C7` / `#6366F1` accents, `↩ Dock Back` banner) without altering Main T-Notes' Cyber Neon Dark theme.
+- **Neighbor-Anchored Return (`src/core/ticket_placement.py`):** `TicketPlacementManager` tracks single-owner 4-slot placement (`main_left`, `main_split`, `detached_left`, `detached_split`) and records `left_neighbor_id`, `right_neighbor_id`, and `origin_index` so docking a ticket back lands cleanly at its neighbor anchor (falling back safely to `main_left` if Split View was closed while detached, and clamping safely if neighbors closed).
+- **Detached Split Pane (`◫` / `Ctrl+\`) & 4-Pane Vertical Ticket Picker:** Clicking `◫ Split` inside `DetachedTicketWindow` opens `DetachedSplitPickerDialog` displaying non-archived tickets grouped across `Main Window — Left Pane`, `Main Window — Split Pane` (highlighting active pane tickets), `Detached Window — Left/Split`, and `Other Active Tickets` (`build_four_pane_directory`). Selecting any ticket moves it cleanly into `Detached Split` (`secondary_tab_widget`), updates the header's 4-pane location badge (`Detached Left/Split • from Main Left/Split`), and collapses `Detached Split` automatically when its last tab docks back.
+- **Detached M365 Launcher (`☁️` / local `Alt+F8`) & History Search (`🕰️` / local `Ctrl+Shift+F`):** `DetachedTicketWindow` embeds its own `M365LauncherWidget` (bound strictly to the detached active ticket's document and coordinated across windows via `src/core/m365_execution_guard.py:M365ExecutionCoordinator`) and `HistorySearchPage` (routing restored tickets directly into the detached window with `origin_pane="main_left"` so closing later docks them cleanly back into Main T-Notes). Returning from either workspace calls `sync_document_width()` across all detached editors.
+- **Zero-Data-Loss Close & Quit Behavior:** Closing a tab (`✕`) in either detached pane or closing `DetachedTicketWindow` (`✕`) never archives or deletes a ticket—it cancels/shuts down detached M365/History workers cleanly, switches back to Notes, flushes saves via `ScratchpadService`, and docks every ticket back to Main T-Notes. `quit_application()` and teardown `closeEvent()` dock all detached tickets back before persisting `app_session`.
 
 ---
 

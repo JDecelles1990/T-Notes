@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from src.services.scratchpad_service import ScratchpadService
+from src.ui.components.neon_scrollbar import install_neon_scrollbars
 
 
 class HistoryDrawer(QDockWidget):
@@ -54,6 +55,12 @@ class HistoryDrawer(QDockWidget):
 
         # List of tickets
         self.list_tickets = QListWidget()
+        self.list_tickets.setTextElideMode(Qt.TextElideMode.ElideNone)
+        install_neon_scrollbars(
+            self.list_tickets,
+            horizontal_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+        )
         self.list_tickets.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.list_tickets.itemSelectionChanged.connect(self._update_button_states)
         self.list_tickets.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -77,6 +84,26 @@ class HistoryDrawer(QDockWidget):
         btn_layout.addWidget(self.btn_delete)
         layout.addLayout(btn_layout)
 
+        # Related Past Notes (Semantic Embedding Cosine Matches)
+        self.lbl_related_header = QLabel("🔗 Related Past Notes")
+        self.lbl_related_header.setStyleSheet("color: #7dd3fc; font-weight: bold; margin-top: 4px;")
+        layout.addWidget(self.lbl_related_header)
+
+        self.list_related = QListWidget()
+        self.list_related.setTextElideMode(Qt.TextElideMode.ElideNone)
+        install_neon_scrollbars(
+            self.list_related,
+            horizontal_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+        )
+        self.list_related.setMinimumHeight(80)
+        self.list_related.setMaximumHeight(150)
+        self.list_related.itemDoubleClicked.connect(self._on_related_double_clicked)
+        self.list_related.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_related.customContextMenuRequested.connect(self._on_related_context_menu)
+        layout.addWidget(self.list_related)
+
+        self.set_related_notes([])
         self.setWidget(container)
 
     def refresh_list(self) -> None:
@@ -183,5 +210,49 @@ class HistoryDrawer(QDockWidget):
         act_delete.triggered.connect(self._on_delete_clicked)
 
         menu.exec(self.list_tickets.mapToGlobal(pos))
+
+    def set_related_notes(self, hits: List[Any]) -> None:
+        """Populates the Related Past Notes list from semantic similarity hits."""
+        self.list_related.clear()
+        if not hits:
+            placeholder = QListWidgetItem("No indexed semantic matches yet.")
+            placeholder.setFlags(Qt.NoItemFlags)
+            self.list_related.addItem(placeholder)
+            return
+
+        for hit in hits:
+            t_num = getattr(hit, "ticket_number", "")
+            client = getattr(hit, "client_name", "")
+            title = getattr(hit, "title", "")
+            score = float(getattr(hit, "score", 0.0))
+            pct = int(round(score * 100))
+            label = f"#{t_num}" if t_num else f"Note {getattr(hit, 'scratchpad_id', '')}"
+            if client:
+                label += f" — {client}"
+            if title:
+                label += f" ({title})"
+            item = QListWidgetItem(f"{pct}% | {label}")
+            item.setToolTip(f"Similarity: {score:.2f} | Status: {getattr(hit, 'status', '')}")
+            item.setData(Qt.UserRole, getattr(hit, "scratchpad_id", None))
+            self.list_related.addItem(item)
+
+    def _on_related_double_clicked(self, item: QListWidgetItem) -> None:
+        ticket_id = item.data(Qt.UserRole)
+        if ticket_id is not None:
+            self.restore_requested.emit(int(ticket_id))
+
+    def _on_related_context_menu(self, pos) -> None:
+        item = self.list_related.itemAt(pos)
+        if not item:
+            return
+        ticket_id = item.data(Qt.UserRole)
+        if ticket_id is None:
+            return
+        menu = QMenu(self)
+        act_open = menu.addAction("Open / Restore Tab")
+        act_open.triggered.connect(lambda: self.restore_requested.emit(int(ticket_id)))
+        act_split = menu.addAction("◫ Open in Side-by-Side Split")
+        act_split.triggered.connect(lambda: self.split_restore_requested.emit(int(ticket_id)))
+        menu.exec(self.list_related.mapToGlobal(pos))
 
 

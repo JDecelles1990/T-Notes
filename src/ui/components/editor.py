@@ -1,12 +1,27 @@
 """Customized QTextEdit for rich text, screenshots, drag-drop, and clickable links."""
 
 import base64
+import html as html_stdlib
 import uuid
 from datetime import datetime
 from pathlib import Path
+import random
 import re
 from typing import Dict, Optional, Tuple
-from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QMimeData, QPoint, QRect, QSignalBlocker, Qt, QUrl, Signal
+from PySide6.QtCore import (
+    QBuffer,
+    QByteArray,
+    QEvent,
+    QIODevice,
+    QMimeData,
+    QPoint,
+    QRect,
+    QSignalBlocker,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -20,14 +35,17 @@ from PySide6.QtGui import (
     QPainter,
     QPen,
     QShortcut,
+    QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
     QTextImageFormat,
+    QTextTable,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QColorDialog,
     QDialog,
     QFileDialog,
     QMenu,
@@ -36,10 +54,13 @@ from PySide6.QtWidgets import (
     QToolTip,
 )
 from src.core.constants import LOCAL_IMAGE_URL_PREFIX
+from src.core.editor_performance import compute_telemetry_debounce_ms
+from src.core.kaomoji_bank import format_kaomoji_line, random_single_kaomoji
 from src.services.image_service import ImageService
 from src.ui.components.aurora_tooltip import hide_aurora_tooltip, show_aurora_tooltip
 from src.ui.dialogs.resize_image_dialog import ResizeImageDialog
 from src.ui.components.find_replace_bar import FindReplaceBar
+from src.ui.components.selection_mini_bar import SelectionMiniBar
 
 
 class TechPadEditor(QTextEdit):
@@ -51,10 +72,20 @@ class TechPadEditor(QTextEdit):
     switch_tab_requested = Signal(int) # Emits relative delta (-1 for previous, +1 for next)
     checklist_stats_changed = Signal(int, int, int)  # Emits scratchpad_id, completed, total
     editor_focused = Signal(int)                      # Emits scratchpad_id when focus enters editor
+    drag_state_changed = Signal(bool)                 # Emits True while left-button drag selecting
 
     URL_PATTERN = re.compile(r'((?:https?://|www\.)[^\s<>"\'\)]+)', re.IGNORECASE)
     CHECKBOX_UNCHECKED_HTML = '<a href="task://toggle" style="color: #4ade80; text-decoration: none; font-family: Consolas, monospace; font-size: 13px; font-weight: bold;">[ ]</a>&nbsp;'
     CHECKBOX_CHECKED_HTML = '<a href="task://toggle" style="color: #4ade80; text-decoration: none; font-family: Consolas, monospace; font-size: 13px; font-weight: bold;">[✔]</a>&nbsp;'
+    AUTO_DIVIDER_PATTERN = re.compile(r"^([-_=*])\1{2,}$")
+    AUTO_DIVIDER_STYLES: Dict[str, str] = {
+        "-": "1px solid #64748B",
+        "_": "3px solid #38BDF8",
+        "=": "3px double #818CF8",
+        "*": "2px dotted #F472B6",
+    }
+    ROUNDED_BOX_BORDER_HEX: str = "#38bdf8"
+    ROUNDED_BOX_BG_HEX: str = "#1e293b"
 
     MIN_ZOOM_LEVEL: int = -8
     MAX_ZOOM_LEVEL: int = 25
@@ -67,10 +98,29 @@ class TechPadEditor(QTextEdit):
         # In-memory dictionary holding unsaved image bytes {image_name: bytes}
         self.in_memory_images: Dict[str, bytes] = {}
         self._pressed_anchor = ""
+        self._pressed_pos: QPoint = QPoint()
 
         # Zoom level tracking (-8 to +25 steps relative to base font styling)
         self._zoom_level: int = 0
         self._is_formatting: bool = False
+        self._content_loaded: bool = True
+        self._loading_content: bool = False
+        self._is_mouse_dragging: bool = False
+        self._last_hover_cursor_shape: Optional[Qt.CursorShape] = None
+        self._last_hover_tooltip: str = ""
+
+        # Coalesce checklist tab-badge scans off keystroke hot paths
+        self._checklist_scan_timer = QTimer(self)
+        self._checklist_scan_timer.setSingleShot(True)
+        self._checklist_scan_timer.timeout.connect(self._emit_checklist_stats)
+
+        # Floating Word-style mini formatting bar on text selection
+        self._selection_mini_bar: Optional[SelectionMiniBar] = None
+        self._mini_bar_timer = QTimer(self)
+        self._mini_bar_timer.setSingleShot(True)
+        self._mini_bar_timer.setInterval(120)
+        self._mini_bar_timer.timeout.connect(self._on_selection_mini_bar_timeout)
+        self.selectionChanged.connect(self._on_selection_changed_for_mini_bar)
 
         # Image selection & interactive resize tracking
         self._selected_image_pos: Optional[int] = None
@@ -90,6 +140,7 @@ class TechPadEditor(QTextEdit):
         self.cursorPositionChanged.connect(self._on_cursor_or_focus)
 
         # In-Note Floating Find & Replace Bar
+        self._find_in_progress: bool = False
         self.find_replace_bar = FindReplaceBar(self)
 
         # Keyboard Zoom Shortcuts (Ctrl++, Ctrl+=, Ctrl+-, Ctrl+0)
@@ -176,20 +227,33 @@ class TechPadEditor(QTextEdit):
 
         # 3. Ctrl+Wheel (without Shift) -> Fast vertical scroll (Qt page step)
         # 4. Standard Wheel (no modifiers) -> Normal vertical scroll
+        self.hide_selection_mini_bar()
         super().wheelEvent(event)
 
     def _on_cursor_or_focus(self) -> None:
+        if self._is_at_anchor_right_boundary(self.textCursor()):
+            self._reset_anchor_format()
+        if getattr(self, "_find_in_progress", False):
+            return
+        if hasattr(self, "find_replace_bar") and self.find_replace_bar and self.find_replace_bar.isVisible():
+            return
         if not self.hasFocus():
             self.setFocus()
 
     def sync_document_width(self) -> None:
-        """Ensures WidgetWidth wrapping and clears any narrow textWidth left by a shared sidebar."""
+        """Ensures WidgetWidth wrapping and syncs textWidth only when viewport width changes (> 1 px)."""
+        if not getattr(self, "_content_loaded", True):
+            return
         if self.lineWrapMode() != QTextEdit.LineWrapMode.WidgetWidth:
             self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         vw = self.viewport().width()
         doc = self.document()
-        if doc is not None and vw > 0 and doc.textWidth() != float(vw):
-            doc.setTextWidth(float(vw))
+        if doc is None or vw <= 0:
+            return
+        target = float(max(1, vw))
+        if abs(doc.textWidth() - target) <= 1.0:
+            return
+        doc.setTextWidth(target)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -204,14 +268,18 @@ class TechPadEditor(QTextEdit):
     def show_find_replace(self, replace_mode: bool = False) -> None:
         selected = self.textCursor().selectedText()
         query = selected if (selected and "\u2029" not in selected and "\n" not in selected and len(selected) <= 60) else ""
-        self.find_replace_bar.show_bar(replace_mode=replace_mode, initial_query=query)
         self.editor_focused.emit(self.scratchpad_id)
+        self.find_replace_bar.show_bar(replace_mode=replace_mode, initial_query=query)
 
     def _on_text_changed(self) -> None:
-        if self._is_formatting:
+        if self._is_formatting or getattr(self, "_loading_content", False):
+            return
+        if not getattr(self, "_content_loaded", True):
             return
         self.content_modified.emit(self.scratchpad_id)
-        self._emit_checklist_stats()
+        doc = self.document()
+        char_count = doc.characterCount() if doc is not None else 0
+        self._checklist_scan_timer.start(compute_telemetry_debounce_ms(char_count))
 
     _CONSTRAINED_STYLE_PROP_RE = re.compile(
         r"(?:^|;)\s*(?:width|max-width|min-width|margin-right|padding-right|margin-left|padding-left|float|position|table-layout)\s*:[^;]*",
@@ -226,11 +294,51 @@ class TechPadEditor(QTextEdit):
         re.IGNORECASE,
     )
     _ATTR_WIDTH_RE = re.compile(r'\s+width\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', re.IGNORECASE)
+    _NON_FULL_TABLE_WIDTH_RE = re.compile(
+        r'\s+width\s*=\s*(?!"100%"|\'100%\'|100%(?=[\s>]))(?:"[^"]*"|\'[^\']*\'|[^\s>]+)',
+        re.IGNORECASE,
+    )
     _STYLE_ATTR_RE = re.compile(r'(\bstyle\s*=\s*)(["\'])(.*?)\2', re.IGNORECASE | re.DOTALL)
 
     _TABLE_BLOCK_RE = re.compile(r"<table\b[^>]*>(.*?)</table>", re.IGNORECASE | re.DOTALL)
     _TR_BLOCK_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
     _CELL_BLOCK_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
+
+    @classmethod
+    def _is_divider_table(cls, table_html: str) -> bool:
+        """Returns True if table_html represents a horizontal divider rule."""
+        match = cls._TABLE_BLOCK_RE.fullmatch(table_html.strip())
+        if not match:
+            return False
+        inner = match.group(1)
+        if "<table" in inner.lower() or "border-bottom" not in inner.lower():
+            return False
+        rows = cls._TR_BLOCK_RE.findall(inner)
+        if len(rows) != 1:
+            return False
+        cells = cls._CELL_BLOCK_RE.findall(rows[0])
+        if len(cells) != 1:
+            return False
+        visible_text = re.sub(r"<[^>]+>", "", cells[0])
+        visible_text = visible_text.replace("&nbsp;", "").replace("\xa0", "").strip()
+        return visible_text == ""
+
+    @classmethod
+    def _is_rounded_box_table(cls, table_html: str) -> bool:
+        """Returns True if table_html represents a T-Notes rounded callout text box."""
+        match = cls._TABLE_BLOCK_RE.fullmatch(table_html.strip())
+        if not match:
+            return False
+        inner = match.group(1)
+        lower_full = table_html.lower()
+        if "<table" in inner.lower():
+            return False
+        if cls.ROUNDED_BOX_BORDER_HEX not in lower_full or cls.ROUNDED_BOX_BG_HEX not in lower_full:
+            return False
+        rows = cls._TR_BLOCK_RE.findall(inner)
+        if len(rows) != 1:
+            return False
+        return len(cls._CELL_BLOCK_RE.findall(rows[0])) == 1
 
     @classmethod
     def _unwrap_single_column_tables(cls, html_content: str) -> str:
@@ -239,6 +347,8 @@ class TechPadEditor(QTextEdit):
             return html_content
 
         def _replace(match: re.Match) -> str:
+            if cls._is_divider_table(match.group(0)) or cls._is_rounded_box_table(match.group(0)):
+                return match.group(0)
             inner = match.group(1)
             if "<table" in inner.lower():
                 return match.group(0)
@@ -266,7 +376,7 @@ class TechPadEditor(QTextEdit):
 
     @classmethod
     def sanitize_layout_html(cls, html_content: str) -> str:
-        """Strips fixed narrow column widths/margins from container tags while keeping images, links, and code blocks."""
+        """Strips fixed narrow column widths/margins from container tags while keeping images, links, dividers, and code blocks."""
         if not html_content:
             return ""
 
@@ -278,7 +388,10 @@ class TechPadEditor(QTextEdit):
             if not attrs:
                 return match.group(0)
 
-            cleaned_attrs = cls._ATTR_WIDTH_RE.sub("", attrs)
+            if tag.lower() == "table":
+                cleaned_attrs = cls._NON_FULL_TABLE_WIDTH_RE.sub("", attrs)
+            else:
+                cleaned_attrs = cls._ATTR_WIDTH_RE.sub("", attrs)
 
             def _clean_style(style_match: re.Match) -> str:
                 prefix = style_match.group(1)
@@ -294,20 +407,219 @@ class TechPadEditor(QTextEdit):
             cleaned_attrs = cls._STYLE_ATTR_RE.sub(_clean_style, cleaned_attrs)
             return f"<{tag}{cleaned_attrs}>"
 
-        return cls._LAYOUT_TAG_RE.sub(_clean_tag, unwrapped)
+        cleaned = cls._LAYOUT_TAG_RE.sub(_clean_tag, unwrapped)
+        # Collapse empty <span></span> noise and plain-text attribute-less <span>...</span> wrappers safely
+        if "<span" in cleaned.lower():
+            for _ in range(3):
+                collapsed = re.sub(r"<span>([^<]*)</span>", r"\1", cleaned, flags=re.IGNORECASE)
+                collapsed = re.sub(r"<span(?:\s+style=['\"]['\"])?\s*>\s*</span>", "", collapsed, flags=re.IGNORECASE)
+                if collapsed == cleaned:
+                    break
+                cleaned = collapsed
+        return cleaned
+
+    @staticmethod
+    def _extract_html_body_fragment(raw_html: str) -> str:
+        """Extracts inner HTML fragment from QTextDocumentFragment.toHtml()."""
+        if not raw_html:
+            return ""
+        frag_match = re.search(r"<!--StartFragment-->(.*?)<!--EndFragment-->", raw_html, re.IGNORECASE | re.DOTALL)
+        if frag_match:
+            inner = frag_match.group(1)
+        else:
+            body_match = re.search(r"<body\b[^>]*>(.*?)</body>", raw_html, re.IGNORECASE | re.DOTALL)
+            inner = body_match.group(1) if body_match else raw_html
+        return inner.strip()
+
+    @classmethod
+    def _build_rounded_box_html(cls, inner_html: str) -> str:
+        """Builds a Qt-safe 100%-width rounded callout box table preserving rich text inside."""
+        content = inner_html.strip() or "&nbsp;"
+        return (
+            f'<table border="1" width="100%" cellspacing="0" cellpadding="8" '
+            f'style="border-color: {cls.ROUNDED_BOX_BORDER_HEX}; border-style: solid; '
+            f'border-radius: 8px; margin-top: 4px; margin-bottom: 4px;" '
+            f'bgcolor="{cls.ROUNDED_BOX_BG_HEX}">'
+            "<tr>"
+            f'<td bgcolor="{cls.ROUNDED_BOX_BG_HEX}" '
+            f'style="border: 1px solid {cls.ROUNDED_BOX_BORDER_HEX}; border-radius: 8px; padding: 8px;">'
+            f"{content}"
+            "</td>"
+            "</tr>"
+            "</table>"
+        )
+
+    @classmethod
+    def _find_rounded_box_on_table(cls, tbl: Optional[QTextTable]) -> Optional[QTextTable]:
+        if tbl is None or tbl.rows() != 1 or tbl.columns() != 1:
+            return None
+        tbl_fmt = tbl.format()
+        border_hex = tbl_fmt.borderBrush().color().name().lower()
+        bg_hex = tbl_fmt.background().color().name().lower()
+        cell_bg_hex = tbl.cellAt(0, 0).format().background().color().name().lower()
+        if border_hex == cls.ROUNDED_BOX_BORDER_HEX or cls.ROUNDED_BOX_BG_HEX in (bg_hex, cell_bg_hex):
+            return tbl
+        return None
+
+    def _find_rounded_box_table(self, cursor: Optional[QTextCursor] = None) -> Optional[QTextTable]:
+        """Returns the enclosing 1x1 rounded box QTextTable if cursor or selection is inside one."""
+        cur = cursor or self.textCursor()
+        if (tbl := self._find_rounded_box_on_table(cur.currentTable())) is not None:
+            return tbl
+        if cur.hasSelection():
+            doc = self.document()
+            for pos in (cur.selectionStart(), max(cur.selectionStart(), cur.selectionEnd() - 1)):
+                probe = QTextCursor(doc)
+                probe.setPosition(pos)
+                if (tbl := self._find_rounded_box_on_table(probe.currentTable())) is not None:
+                    return tbl
+        return None
+
+    def is_selection_or_cursor_in_rounded_box(self) -> bool:
+        """Returns True if the current cursor or selection sits inside a rounded box."""
+        return self._find_rounded_box_table() is not None
+
+    def wrap_selection_in_rounded_box(self) -> bool:
+        """Wraps currently selected text in a styled rounded box container in one undo step."""
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            return False
+        if self._find_rounded_box_table(cursor) is not None:
+            return False
+
+        frag_html = self._extract_html_body_fragment(cursor.selection().toHtml())
+        if not frag_html:
+            frag_html = html_stdlib.escape(cursor.selectedText()).replace("\u2029", "<br>")
+
+        box_html = self._build_rounded_box_html(frag_html)
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                cursor.beginEditBlock()
+                cursor.insertHtml(box_html)
+                # Keep caret inside cell (0, 0) so immediate Undo / Remove Box detects the box
+                cursor.setPosition(max(0, cursor.position() - 2))
+                cursor.endEditBlock()
+            self.setTextCursor(cursor)
+        finally:
+            self._is_formatting = False
+
+        self.hide_selection_mini_bar()
+        self._on_text_changed()
+        return True
+
+    def remove_rounded_box_from_selection_or_block(self) -> bool:
+        """Unwraps the active/selected rounded box while preserving inner text and rich formatting."""
+        cursor = self.textCursor()
+        tbl = self._find_rounded_box_table(cursor)
+        if tbl is None:
+            return False
+
+        doc = self.document()
+        cell = tbl.cellAt(0, 0)
+        cell_cursor = QTextCursor(doc)
+        cell_cursor.setPosition(cell.firstPosition())
+        cell_cursor.setPosition(cell.lastPosition(), QTextCursor.KeepAnchor)
+        inner_html = self._extract_html_body_fragment(cell_cursor.selection().toHtml())
+        # Strip inherited box background shading while keeping user bold/italic/underline/colors/links
+        inner_html = re.sub(
+            r"background-color\s*:\s*#1e293b\s*;?",
+            "",
+            inner_html,
+            flags=re.IGNORECASE,
+        )
+        inner_html = re.sub(r'\s+style\s*=\s*["\']\s*["\']', "", inner_html, flags=re.IGNORECASE)
+
+        normal_fmt = self._default_body_char_format()
+        start_pos = max(0, tbl.firstPosition() - 1)
+        end_pos = min(max(0, doc.characterCount() - 1), tbl.lastPosition() + 1)
+
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                cursor.beginEditBlock()
+                cursor.setPosition(start_pos)
+                cursor.setPosition(end_pos, QTextCursor.KeepAnchor)
+                cursor.removeSelectedText()
+                if inner_html:
+                    cursor.insertHtml(inner_html)
+                cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(normal_fmt)
+        finally:
+            self._is_formatting = False
+
+        self.hide_selection_mini_bar()
+        self._on_text_changed()
+        return True
+
+    @classmethod
+    def _match_auto_divider_char(cls, line_text: str) -> Optional[str]:
+        """Returns the divider trigger char ('-', '_', '=', '*') for a standalone 3+ char line."""
+        match = cls.AUTO_DIVIDER_PATTERN.fullmatch((line_text or "").strip())
+        return match.group(1) if match else None
+
+    @classmethod
+    def _build_auto_divider_html(cls, trigger_char: str) -> str:
+        """Builds a Qt-safe 100%-width horizontal divider table preserving border-bottom styles."""
+        border_style = cls.AUTO_DIVIDER_STYLES[trigger_char]
+        return (
+            '<table border="0" width="100%" cellspacing="0" cellpadding="0" '
+            'style="margin-top: 6px; margin-bottom: 6px; border-collapse: collapse;">'
+            "<tr>"
+            f'<td style="border-bottom: {border_style};">'
+            '<p style="margin: 0;"><span style="font-size: 1px;">&nbsp;</span></p>'
+            "</td>"
+            "</tr>"
+            "</table>"
+        )
 
     @classmethod
     def linkify_text(cls, text: str) -> str:
-        """Converts bare URLs in plain text to styled clickable HTML anchors."""
+        """Converts bare URLs in plain text to styled clickable neon-cyan HTML anchors."""
         def repl(match):
             url = match.group(0)
             href = url if url.lower().startswith(('http://', 'https://')) else f'http://{url}'
-            return f'<a href="{href}" style="color: #4fc1ff; text-decoration: underline;">{url}</a>'
+            return f'<a href="{href}" style="color: #38bdf8; text-decoration: underline;">{url}</a>'
         return cls.URL_PATTERN.sub(repl, text)
 
-    def get_checklist_stats(self) -> tuple[int, int]:
-        """Calculates (completed_count, total_count) of checklist items in the document."""
-        text = self.toPlainText()
+    @staticmethod
+    def _plain_non_anchor_format() -> QTextCharFormat:
+        """Returns a non-anchor character format restoring default editor foreground color."""
+        fmt = QTextCharFormat()
+        fmt.setAnchor(False)
+        fmt.setAnchorHref("")
+        fmt.setFontUnderline(False)
+        fmt.clearForeground()
+        return fmt
+
+    @staticmethod
+    def _is_at_anchor_right_boundary(cursor: QTextCursor) -> bool:
+        """True when caret sits immediately after an anchor whose href does not continue right."""
+        if cursor.hasSelection():
+            return False
+        cur_fmt = cursor.charFormat()
+        if not cur_fmt.isAnchor():
+            return False
+        if cursor.atBlockEnd():
+            return True
+        probe = QTextCursor(cursor)
+        if not probe.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1):
+            return True
+        return probe.charFormat().anchorHref() != cur_fmt.anchorHref()
+
+    def _reset_anchor_format(self, cursor: Optional[QTextCursor] = None) -> QTextCharFormat:
+        """Clears anchor/link styling on the given cursor and active typing char format."""
+        plain_fmt = self._plain_non_anchor_format()
+        target = cursor if cursor is not None else self.textCursor()
+        if not target.hasSelection():
+            target.setCharFormat(plain_fmt)
+            self.setTextCursor(target)
+        self.setCurrentCharFormat(plain_fmt)
+        return plain_fmt
+
+    @staticmethod
+    def _count_checklist_in_text(text: str) -> tuple[int, int]:
         total = 0
         completed = 0
         for line in text.splitlines():
@@ -319,8 +631,14 @@ class TechPadEditor(QTextEdit):
                 completed += 1
         return completed, total
 
+    def get_checklist_stats(self) -> tuple[int, int]:
+        """Calculates (completed_count, total_count) of checklist items in the document."""
+        return self._count_checklist_in_text(self.toPlainText())
+
     def _emit_checklist_stats(self) -> None:
         """Emits checklist progress statistics for tab header updates."""
+        if not getattr(self, "_content_loaded", True):
+            return
         completed, total = self.get_checklist_stats()
         self.checklist_stats_changed.emit(self.scratchpad_id, completed, total)
 
@@ -331,7 +649,7 @@ class TechPadEditor(QTextEdit):
         clean_text = plain.replace("\ufffc", " ")
         words = len(clean_text.split()) if clean_text.strip() else 0
         lines = self.document().blockCount()
-        completed, total = self.get_checklist_stats()
+        completed, total = self._count_checklist_in_text(plain)
         return {
             "words": words,
             "lines": lines,
@@ -357,6 +675,8 @@ class TechPadEditor(QTextEdit):
         finally:
             self._is_formatting = False
         self._on_text_changed()
+        self._checklist_scan_timer.stop()
+        self._emit_checklist_stats()
 
     def _toggle_checkbox_at(self, pos: QPoint) -> None:
         """Toggles checklist checkbox [ ] <-> [✔] and updates strikethrough styling."""
@@ -429,6 +749,8 @@ class TechPadEditor(QTextEdit):
             self._is_formatting = False
 
         self._on_text_changed()
+        self._checklist_scan_timer.stop()
+        self._emit_checklist_stats()
 
     def canInsertFromMimeData(self, source: QMimeData) -> bool:
         """Enables paste if clipboard contains image or URLs or text."""
@@ -467,15 +789,24 @@ class TechPadEditor(QTextEdit):
             if source.hasText():
                 sanitized_mime.setText(source.text())
             super().insertFromMimeData(sanitized_mime)
+            if self.textCursor().charFormat().isAnchor() or self.currentCharFormat().isAnchor():
+                self._reset_anchor_format(self.textCursor())
             self.sync_document_width()
             return
 
-        # Auto-detect URLs in plain-text paste
+        # Auto-detect URLs in plain-text paste and reset trailing format to prevent link-bleed
         if source.hasText():
             text = source.text()
             if self.URL_PATTERN.search(text):
                 html = self.linkify_text(text).replace("\n", "<br>")
-                self.textCursor().insertHtml(html)
+                cursor = self.textCursor()
+                cursor.beginEditBlock()
+                cursor.insertHtml(html)
+                plain_fmt = self._plain_non_anchor_format()
+                cursor.setCharFormat(plain_fmt)
+                cursor.endEditBlock()
+                self.setTextCursor(cursor)
+                self.setCurrentCharFormat(plain_fmt)
                 return
 
         super().insertFromMimeData(source)
@@ -511,15 +842,7 @@ class TechPadEditor(QTextEdit):
             # 2. Check database repository if available
             if not jpeg_bytes and self.image_service and getattr(self.image_service, "repo", None):
                 try:
-                    jpeg_bytes = self.image_service.repo.get_image(self.scratchpad_id, raw_name)
-                    if not jpeg_bytes and hasattr(self.image_service.repo, "db"):
-                        conn = self.image_service.repo.db.get_connection()
-                        row = conn.execute(
-                            "SELECT image_data FROM scratchpad_images WHERE image_name = ?",
-                            (raw_name,),
-                        ).fetchone()
-                        if row:
-                            jpeg_bytes = row["image_data"]
+                    jpeg_bytes = self.image_service.get_image_bytes(self.scratchpad_id, raw_name)
                 except Exception:
                     pass
 
@@ -617,6 +940,19 @@ class TechPadEditor(QTextEdit):
         has_ctrl = bool(mods & Qt.ControlModifier)
         has_shift = bool(mods & Qt.ShiftModifier)
 
+        if event.key() == Qt.Key_Escape:
+            self.hide_selection_mini_bar()
+
+        # Prevent link-bleed when typing immediately after an anchor boundary
+        is_delimiter_or_printable = (
+            event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab)
+            or (bool(event.text()) and not has_ctrl and not bool(mods & Qt.AltModifier))
+        )
+        if is_delimiter_or_printable and (
+            self.currentCharFormat().isAnchor() or self._is_at_anchor_right_boundary(self.textCursor())
+        ):
+            self._reset_anchor_format(self.textCursor())
+
         # Handle image deletion when an image is selected
         if self._selected_image_pos is not None:
             if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
@@ -695,6 +1031,22 @@ class TechPadEditor(QTextEdit):
             self.insert_checklist_item()
             event.accept()
             return
+
+        # 3b. Insert Random Kaomoji Line (Ctrl+Enter) / Single Kaomoji (Ctrl+Shift+Enter)
+        if has_ctrl and not bool(mods & Qt.AltModifier) and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.insert_random_kaomoji_line(single=has_shift)
+            event.accept()
+            return
+
+        # 4a. Word-style Auto Horizontal Dividers (---, ___, ===, *** + plain Enter)
+        if mods == Qt.NoModifier and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            cur_cursor = self.textCursor()
+            if cur_cursor.currentTable() is None:
+                trigger_char = self._match_auto_divider_char(cur_cursor.block().text())
+                if trigger_char is not None:
+                    self._insert_auto_divider(trigger_char)
+                    event.accept()
+                    return
 
         # 4. Handle Enter continuation for checklists
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
@@ -786,7 +1138,7 @@ class TechPadEditor(QTextEdit):
         link_fmt = QTextCharFormat()
         link_fmt.setAnchor(True)
         link_fmt.setAnchorHref(href)
-        link_fmt.setForeground(QColor("#4fc1ff"))
+        link_fmt.setForeground(QColor("#38bdf8"))
         link_fmt.setFontUnderline(True)
 
         self._is_formatting = True
@@ -795,22 +1147,99 @@ class TechPadEditor(QTextEdit):
                 link_cursor.beginEditBlock()
                 link_cursor.mergeCharFormat(link_fmt)
                 if not on_enter and doc_end < active_cursor.position():
-                    plain_fmt = QTextCharFormat()
-                    plain_fmt.setAnchor(False)
-                    plain_fmt.setAnchorHref("")
-                    plain_fmt.setFontUnderline(False)
+                    plain_fmt = self._plain_non_anchor_format()
                     link_cursor.setPosition(doc_end)
                     link_cursor.setPosition(active_cursor.position(), QTextCursor.KeepAnchor)
-                    link_cursor.mergeCharFormat(plain_fmt)
+                    link_cursor.setCharFormat(plain_fmt)
                 link_cursor.endEditBlock()
-                if self.currentCharFormat().isAnchor():
-                    reset_fmt = QTextCharFormat()
-                    reset_fmt.setAnchor(False)
-                    reset_fmt.setAnchorHref("")
-                    reset_fmt.setFontUnderline(False)
-                    self.setCurrentCharFormat(reset_fmt)
+                if self.currentCharFormat().isAnchor() or self._is_at_anchor_right_boundary(self.textCursor()):
+                    self._reset_anchor_format(self.textCursor())
         finally:
             self._is_formatting = False
+
+    @staticmethod
+    def _default_body_char_format() -> QTextCharFormat:
+        """Returns a clean default character format that clears anchors, bold, colors, and borders."""
+        fmt = QTextCharFormat()
+        fmt.setAnchor(False)
+        fmt.setAnchorHref("")
+        fmt.setFontWeight(QFont.Normal)
+        fmt.setFontItalic(False)
+        fmt.setFontUnderline(False)
+        return fmt
+
+    def insert_random_kaomoji_line(
+        self,
+        *,
+        single: bool = False,
+        rng: Optional[random.Random] = None,
+    ) -> str:
+        """Inserts a random kaomoji line (or single kaomoji) safely in one undo step."""
+        text = random_single_kaomoji(rng=rng) if single else format_kaomoji_line(rng=rng)
+        normal_fmt = self._default_body_char_format()
+        cursor = self.textCursor()
+
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                cursor.beginEditBlock()
+                if cursor.hasSelection():
+                    cursor.removeSelectedText()
+                if not single and cursor.block().text().strip():
+                    cursor.insertBlock(QTextBlockFormat(), normal_fmt)
+                cursor.setCharFormat(normal_fmt)
+                cursor.insertText(text, normal_fmt)
+                if not single and cursor.atBlockEnd():
+                    cursor.insertBlock(QTextBlockFormat(), normal_fmt)
+                cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(normal_fmt)
+        finally:
+            self._is_formatting = False
+
+        self.ensureCursorVisible()
+        self._on_text_changed()
+        return text
+
+    def _insert_auto_divider(self, trigger_char: str) -> None:
+        """Converts a standalone divider line (---, ___, ===, ***) into a horizontal rule in one undo step."""
+        normal_fmt = self._default_body_char_format()
+        divider_html = self._build_auto_divider_html(trigger_char)
+        cursor = self.textCursor()
+        block = cursor.block()
+
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                cursor.beginEditBlock()
+                cursor.setPosition(block.position())
+                cursor.setPosition(block.position() + len(block.text()), QTextCursor.KeepAnchor)
+                cursor.removeSelectedText()
+                cursor.setBlockFormat(QTextBlockFormat())
+                cursor.setCharFormat(normal_fmt)
+                cursor.insertHtml(divider_html)
+
+                tbl = cursor.currentTable()
+                if tbl is not None:
+                    last_pos = tbl.lastPosition()
+                    if last_pos + 1 < self.document().characterCount():
+                        cursor.setPosition(last_pos + 1)
+                    else:
+                        cursor.movePosition(QTextCursor.End)
+
+                if cursor.currentTable() is not None or cursor.block().text().strip():
+                    cursor.insertBlock(QTextBlockFormat(), normal_fmt)
+                else:
+                    cursor.setBlockFormat(QTextBlockFormat())
+                    cursor.setCharFormat(normal_fmt)
+                cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(normal_fmt)
+        finally:
+            self._is_formatting = False
+
+        self.ensureCursorVisible()
+        self._on_text_changed()
 
     def insert_embedded_image(self, source) -> None:
         """
@@ -866,14 +1295,25 @@ class TechPadEditor(QTextEdit):
         self.ensureCursorVisible()
         self._on_text_changed()
 
+    def mark_as_lazy_stub(self) -> None:
+        """Marks this editor as an unhydrated inactive stub without parsing HTML yet."""
+        self._checklist_scan_timer.stop()
+        self._content_loaded = False
+
     def load_content(self, html_content: str) -> None:
         """Populates document, normalizes legacy layout constraints, and loads SQLite images."""
         cleaned_html = self.sanitize_layout_html(html_content or "")
+        self._checklist_scan_timer.stop()
+        self._loading_content = True
+        self._content_loaded = True
         self.blockSignals(True)
-        self.image_service.load_scratchpad_images_into_document(self.scratchpad_id, self.document())
-        self.setHtml(cleaned_html)
-        self.sync_document_width()
-        self.blockSignals(False)
+        try:
+            self.image_service.load_scratchpad_images_into_document(self.scratchpad_id, self.document())
+            self.setHtml(cleaned_html)
+            self.sync_document_width()
+        finally:
+            self.blockSignals(False)
+            self._loading_content = False
         self._emit_checklist_stats()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -1072,6 +1512,16 @@ class TechPadEditor(QTextEdit):
                     else:
                         parent_win.status_bar.showMessage(f"✓ Resized image in Image Editor to {new_w} × {new_h} px", 3000)
 
+    def _set_viewport_cursor_if_changed(self, shape: Qt.CursorShape) -> None:
+        if self._last_hover_cursor_shape != shape:
+            self._last_hover_cursor_shape = shape
+            self.viewport().setCursor(shape)
+
+    def _set_tooltip_if_changed(self, text: str) -> None:
+        if self._last_hover_tooltip != text:
+            self._last_hover_tooltip = text
+            self.setToolTip(text)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         # 1. Active interactive resize dragging
         if getattr(self, "_is_resizing_image", False) and self._selected_image_pos is not None:
@@ -1085,7 +1535,7 @@ class TechPadEditor(QTextEdit):
                 new_h = max(20, int(round(new_w / self._resize_aspect_ratio)))
             self._resize_current_width = new_w
             self._resize_current_height = new_h
-            self.viewport().setCursor(Qt.SizeFDiagCursor)
+            self._set_viewport_cursor_if_changed(Qt.SizeFDiagCursor)
             self.viewport().update()
             show_aurora_tooltip(
                 self.mapToGlobal(event.pos()),
@@ -1096,37 +1546,45 @@ class TechPadEditor(QTextEdit):
             event.accept()
             return
 
+        # Skip anchor/image layout hit-testing completely while dragging/selecting text
+        if event.buttons() != Qt.NoButton:
+            self._set_viewport_cursor_if_changed(Qt.IBeamCursor)
+            super().mouseMoveEvent(event)
+            return
+
+        pos_pt = event.position().toPoint()
+
         # 2. Check hover over corner resize handle of currently selected image
         if self._selected_image_pos is not None:
             info = self._get_image_info_at_doc_pos(self._selected_image_pos)
             if info:
                 handle_rect = self._get_resize_handle_rect(info["rect"])
-                if handle_rect.adjusted(-4, -4, 4, 4).contains(event.pos()):
-                    self.viewport().setCursor(Qt.SizeFDiagCursor)
-                    self.setToolTip("Drag to resize image (Hold Shift to unlock aspect ratio)")
+                if handle_rect.adjusted(-4, -4, 4, 4).contains(pos_pt):
+                    self._set_viewport_cursor_if_changed(Qt.SizeFDiagCursor)
+                    self._set_tooltip_if_changed("Drag to resize image (Hold Shift to unlock aspect ratio)")
                     super().mouseMoveEvent(event)
                     return
 
         # 3. Check hover over any image
-        info = self._get_image_info_at_pos(event.pos())
+        info = self._get_image_info_at_pos(pos_pt)
         if info:
-            self.viewport().setCursor(Qt.PointingHandCursor)
-            self.setToolTip("Click to select image • Double-click or Right-click to resize")
+            self._set_viewport_cursor_if_changed(Qt.PointingHandCursor)
+            self._set_tooltip_if_changed("Click to select image • Double-click or Right-click to resize")
             super().mouseMoveEvent(event)
             return
 
-        # 4. Standard link and checklist anchors
-        anchor = self.anchorAt(event.pos())
+        # 4. Standard link and checklist anchors (hover only)
+        anchor = self.anchorAt(pos_pt)
         if anchor:
             if anchor.startswith("task://"):
-                self.viewport().setCursor(Qt.PointingHandCursor)
-                self.setToolTip("Click to toggle task completion")
+                self._set_viewport_cursor_if_changed(Qt.PointingHandCursor)
+                self._set_tooltip_if_changed("Click to toggle task completion")
             else:
-                self.viewport().setCursor(Qt.PointingHandCursor)
-                self.setToolTip(f"Open link: {anchor}")
+                self._set_viewport_cursor_if_changed(Qt.PointingHandCursor)
+                self._set_tooltip_if_changed(f"Open link: {anchor}")
         else:
-            self.viewport().setCursor(Qt.IBeamCursor)
-            self.setToolTip("")
+            self._set_viewport_cursor_if_changed(Qt.IBeamCursor)
+            self._set_tooltip_if_changed("")
         super().mouseMoveEvent(event)
 
     def eventFilter(self, watched, event):
@@ -1156,7 +1614,7 @@ class TechPadEditor(QTextEdit):
                         return
 
             # 2. Check if clicking on an image to select it
-            clicked_img = self._get_image_info_at_pos(event.pos())
+            clicked_img = self._get_image_info_at_pos(event.position().toPoint())
             if clicked_img:
                 self._selected_image_pos = clicked_img["pos"]
                 self.viewport().update()
@@ -1170,9 +1628,14 @@ class TechPadEditor(QTextEdit):
                     self._selected_image_pos = None
                     self.viewport().update()
 
-            self._pressed_anchor = self.anchorAt(event.pos())
+            self._pressed_anchor = self.anchorAt(event.position().toPoint())
+            self._pressed_pos = event.position().toPoint()
+            self._is_mouse_dragging = True
+            self.hide_selection_mini_bar()
+            self.drag_state_changed.emit(True)
         else:
             self._pressed_anchor = ""
+            self._pressed_pos = QPoint()
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
@@ -1186,6 +1649,10 @@ class TechPadEditor(QTextEdit):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         """Applies dragged resize dimensions, launches external links, or toggles task checkboxes."""
+        if self._is_mouse_dragging:
+            self._is_mouse_dragging = False
+            self.drag_state_changed.emit(False)
+
         if getattr(self, "_is_resizing_image", False) and self._selected_image_pos is not None:
             self._is_resizing_image = False
             new_w = getattr(self, "_resize_current_width", 0)
@@ -1202,10 +1669,13 @@ class TechPadEditor(QTextEdit):
             return
 
         if event.button() == Qt.LeftButton:
-            anchor = self.anchorAt(event.pos())
-            if anchor and anchor == self._pressed_anchor:
+            pos_pt = event.position().toPoint()
+            anchor = self.anchorAt(pos_pt)
+            click_distance = (pos_pt - self._pressed_pos).manhattanLength() if not self._pressed_pos.isNull() else 0
+            # Do NOT open links if the user dragged to select text across a link
+            if anchor and anchor == self._pressed_anchor and click_distance <= 6:
                 if anchor.startswith("task://"):
-                    self._toggle_checkbox_at(event.pos())
+                    self._toggle_checkbox_at(pos_pt)
                     event.accept()
                     return
                 target_url = anchor if not anchor.startswith("www.") else f"http://{anchor}"
@@ -1214,7 +1684,7 @@ class TechPadEditor(QTextEdit):
                 return
 
             # Direct click on bracket checkboxes even if anchor wasn't hit
-            cursor = self.cursorForPosition(event.pos())
+            cursor = self.cursorForPosition(pos_pt)
             block = cursor.block()
             line_text = block.text()
             pos_in_block = cursor.position() - block.position()
@@ -1222,12 +1692,16 @@ class TechPadEditor(QTextEdit):
                 if sym in line_text:
                     idx = line_text.find(sym)
                     if abs(pos_in_block - idx) <= 4:
-                        self._toggle_checkbox_at(event.pos())
+                        self._toggle_checkbox_at(pos_pt)
                         event.accept()
                         return
         super().mouseReleaseEvent(event)
         self.setFocus()
         self.editor_focused.emit(self.scratchpad_id)
+        if self.textCursor().hasSelection():
+            self.show_selection_mini_bar()
+        else:
+            self.hide_selection_mini_bar()
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -1280,6 +1754,139 @@ class TechPadEditor(QTextEdit):
         self.setFocus()
         self.editor_focused.emit(self.scratchpad_id)
 
+    def focusOutEvent(self, event) -> None:
+        self.hide_selection_mini_bar()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self.hide_selection_mini_bar()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self.hide_selection_mini_bar()
+        super().closeEvent(event)
+
+    def scrollContentsBy(self, dx: int, dy: int) -> None:
+        self.hide_selection_mini_bar()
+        super().scrollContentsBy(dx, dy)
+
+    @property
+    def selection_mini_bar(self) -> SelectionMiniBar:
+        return self._ensure_selection_mini_bar()
+
+    def _ensure_selection_mini_bar(self) -> SelectionMiniBar:
+        if self._selection_mini_bar is None:
+            bar = SelectionMiniBar(self)
+            bar.bold_toggled.connect(self._toggle_selection_bold)
+            bar.italic_toggled.connect(self._toggle_selection_italic)
+            bar.underline_toggled.connect(self._toggle_selection_underline)
+            bar.text_color_requested.connect(self._pick_selection_text_color)
+            bar.highlight_color_requested.connect(self._pick_selection_highlight_color)
+            bar.box_action_requested.connect(self._toggle_selection_rounded_box)
+            self._selection_mini_bar = bar
+        return self._selection_mini_bar
+
+    def _on_selection_changed_for_mini_bar(self) -> None:
+        if getattr(self, "_find_in_progress", False) or (
+            hasattr(self, "find_replace_bar") and self.find_replace_bar and self.find_replace_bar.isVisible()
+        ):
+            self.hide_selection_mini_bar()
+            return
+        if not self.textCursor().hasSelection():
+            self.hide_selection_mini_bar()
+        elif not self._is_mouse_dragging and self.hasFocus():
+            self._mini_bar_timer.start()
+
+    def _on_selection_mini_bar_timeout(self) -> None:
+        if not self._is_mouse_dragging and self.hasFocus() and self.textCursor().hasSelection():
+            self.show_selection_mini_bar()
+
+    def show_selection_mini_bar(self) -> bool:
+        """Positions and displays the floating mini formatting bar above the active selection."""
+        cursor = self.textCursor()
+        if not cursor.hasSelection() or not self.isVisible():
+            self.hide_selection_mini_bar()
+            return False
+
+        bar = self._ensure_selection_mini_bar()
+        fmt = cursor.charFormat()
+        bar.sync_state(
+            bold=(fmt.fontWeight() == QFont.Bold),
+            italic=fmt.fontItalic(),
+            underline=fmt.fontUnderline(),
+            in_box=self.is_selection_or_cursor_in_rounded_box(),
+        )
+
+        end_cur = QTextCursor(self.document())
+        end_cur.setPosition(cursor.selectionEnd())
+        start_cur = QTextCursor(self.document())
+        start_cur.setPosition(cursor.selectionStart())
+        r_start = self.cursorRect(start_cur)
+        r_end = self.cursorRect(end_cur)
+        sel_rect = r_start.united(r_end)
+        global_rect = QRect(
+            self.viewport().mapToGlobal(sel_rect.topLeft()),
+            self.viewport().mapToGlobal(sel_rect.bottomRight()),
+        ).normalized()
+
+        screen = self.screen() or QApplication.primaryScreen()
+        screen_rect = screen.availableGeometry() if screen is not None else QRect()
+        bar.show_above_rect(global_rect, screen_rect=screen_rect)
+        return True
+
+    def hide_selection_mini_bar(self) -> None:
+        """Hides the floating mini formatting bar immediately without affecting editor focus."""
+        if hasattr(self, "_mini_bar_timer"):
+            self._mini_bar_timer.stop()
+        if getattr(self, "_selection_mini_bar", None) is not None and self._selection_mini_bar.isVisible():
+            self._selection_mini_bar.hide()
+
+    def _apply_mini_bar_char_format(self, fmt: QTextCharFormat) -> None:
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            cursor.mergeCharFormat(fmt)
+            self.setTextCursor(cursor)
+        self.mergeCurrentCharFormat(fmt)
+        self.setFocus()
+        if self.textCursor().hasSelection():
+            self.show_selection_mini_bar()
+
+    def _toggle_selection_bold(self, checked: bool) -> None:
+        fmt = QTextCharFormat()
+        fmt.setFontWeight(QFont.Bold if checked else QFont.Normal)
+        self._apply_mini_bar_char_format(fmt)
+
+    def _toggle_selection_italic(self, checked: bool) -> None:
+        fmt = QTextCharFormat()
+        fmt.setFontItalic(bool(checked))
+        self._apply_mini_bar_char_format(fmt)
+
+    def _toggle_selection_underline(self, checked: bool) -> None:
+        fmt = QTextCharFormat()
+        fmt.setFontUnderline(bool(checked))
+        self._apply_mini_bar_char_format(fmt)
+
+    def _pick_selection_text_color(self) -> None:
+        color = QColorDialog.getColor(Qt.white, self, "Select Text Color")
+        if color.isValid():
+            fmt = QTextCharFormat()
+            fmt.setForeground(color)
+            self._apply_mini_bar_char_format(fmt)
+
+    def _pick_selection_highlight_color(self) -> None:
+        color = QColorDialog.getColor(QColor("#264f78"), self, "Select Highlight Color")
+        if color.isValid():
+            fmt = QTextCharFormat()
+            fmt.setBackground(color)
+            self._apply_mini_bar_char_format(fmt)
+
+    def _toggle_selection_rounded_box(self) -> None:
+        if self.is_selection_or_cursor_in_rounded_box():
+            self.remove_rounded_box_from_selection_or_block()
+        else:
+            self.wrap_selection_in_rounded_box()
+        self.setFocus()
+
     def _copy_image_to_clipboard(self, qimage: QImage) -> None:
         """Copies image to system clipboard and notifies status bar."""
         QApplication.clipboard().setImage(qimage)
@@ -1319,9 +1926,15 @@ class TechPadEditor(QTextEdit):
                 parent_win.status_bar.showMessage(f"✓ Saved image to {file_path}", 3500)
 
     def create_custom_context_menu(self, pos: QPoint) -> QMenu:
-        """Constructs enhanced context menu with image copy/export, zoom reset, and formatting actions."""
+        """Constructs curated, context-aware context menu without dead actions."""
+        self.hide_selection_mini_bar()
         img_info_full = self._get_image_info_at_pos(pos)
         menu = QMenu(self)
+        cursor = self.textCursor()
+        has_selection = cursor.hasSelection()
+        in_rounded_box = self.is_selection_or_cursor_in_rounded_box()
+        anchor = self.anchorAt(pos)
+        parent_win = self.window()
 
         # 1. Image Actions (if right-clicking an embedded screenshot/image)
         if img_info_full:
@@ -1330,7 +1943,6 @@ class TechPadEditor(QTextEdit):
             img_url = img_info_full["name"]
             qimage = img_info_full["qimage"]
 
-            # Submenu: 📏 Quick Resize
             menu_resize = menu.addMenu("📏 Quick Resize")
             menu_resize.setToolTip("Quickly scale image to preset percentage or fit pane")
 
@@ -1338,17 +1950,9 @@ class TechPadEditor(QTextEdit):
             act_fit.triggered.connect(lambda checked=False, i=img_info_full: self._quick_resize_image(i, "fit"))
 
             menu_resize.addSeparator()
-            act_100 = menu_resize.addAction("100% (Original Size)")
-            act_100.triggered.connect(lambda checked=False, i=img_info_full: self._quick_resize_image(i, 1.0))
-
-            act_75 = menu_resize.addAction("75%")
-            act_75.triggered.connect(lambda checked=False, i=img_info_full: self._quick_resize_image(i, 0.75))
-
-            act_50 = menu_resize.addAction("50%")
-            act_50.triggered.connect(lambda checked=False, i=img_info_full: self._quick_resize_image(i, 0.50))
-
-            act_25 = menu_resize.addAction("25%")
-            act_25.triggered.connect(lambda checked=False, i=img_info_full: self._quick_resize_image(i, 0.25))
+            for label, factor in (("100% (Original Size)", 1.0), ("75%", 0.75), ("50%", 0.50), ("25%", 0.25)):
+                act = menu_resize.addAction(label)
+                act.triggered.connect(lambda checked=False, i=img_info_full, f=factor: self._quick_resize_image(i, f))
 
             act_dialog = menu.addAction("📐 Resize & Annotate Image...")
             act_dialog.setToolTip("Open dialog to resize, draw shapes, add text callouts, or annotate image")
@@ -1366,33 +1970,122 @@ class TechPadEditor(QTextEdit):
 
             menu.addSeparator()
 
-        # 2. Standard text editing context actions (Undo, Redo, Cut, Copy, Paste, Select All)
+        # 2. Context-sensitive anchor (task checkbox / link) and selection / box actions
+        added_context_top = False
+        if anchor:
+            if anchor.startswith("task://"):
+                act_toggle_task = menu.addAction("☑ Toggle Task Completion")
+                act_toggle_task.triggered.connect(lambda checked=False, p=pos: self._toggle_checkbox_at(p))
+                added_context_top = True
+            else:
+                target_url = anchor if not anchor.startswith("www.") else f"http://{anchor}"
+                act_open_link = menu.addAction("🔗 Open Link in Browser")
+                act_open_link.triggered.connect(lambda checked=False, u=target_url: QDesktopServices.openUrl(QUrl(u)))
+                act_copy_link = menu.addAction("📋 Copy Link URL")
+                act_copy_link.triggered.connect(lambda checked=False, u=target_url: QApplication.clipboard().setText(u))
+                added_context_top = True
+
+        if in_rounded_box:
+            act_remove_box = menu.addAction("✕ Remove Rounded Box")
+            act_remove_box.triggered.connect(self.remove_rounded_box_from_selection_or_block)
+            added_context_top = True
+        elif has_selection:
+            act_wrap_box = menu.addAction("▭ Wrap Selection in Rounded Box")
+            act_wrap_box.triggered.connect(self.wrap_selection_in_rounded_box)
+            added_context_top = True
+
+        if has_selection and parent_win is not None:
+            if hasattr(parent_win, "_open_translation_dialog"):
+                act_translate = menu.addAction("🌐 Translate Selection")
+                act_translate.triggered.connect(parent_win._open_translation_dialog)
+                added_context_top = True
+            if hasattr(parent_win, "_scrub_pii_in_selection"):
+                act_scrub = menu.addAction("🛡️ Scrub PII")
+                act_scrub.triggered.connect(parent_win._scrub_pii_in_selection)
+                added_context_top = True
+
+        if added_context_top:
+            menu.addSeparator()
+
+        # 3. Standard text editing actions (Undo, Redo, Cut, Copy, Paste, Delete, Select All)
         standard_menu = self.createStandardContextMenu()
         for act in standard_menu.actions():
             menu.addAction(act)
 
-        menu.addSeparator()
-
-        act_copy_note = menu.addAction("📋 Copy Entire Formatted Note (Ctrl+Shift+C)")
-        act_copy_note.setToolTip("Copies all note text, formatting, colors, and embedded images to clipboard")
-        act_copy_note.triggered.connect(self._copy_entire_formatted_note_action)
-
         if self._zoom_level != 0:
+            menu.addSeparator()
             act_reset_zoom = menu.addAction(f"🔍 Reset Zoom to 100% (Currently {self.get_zoom_percentage()}%) (Ctrl+0)")
             act_reset_zoom.setToolTip("Reset editor text size back to 100%")
             act_reset_zoom.triggered.connect(self.reset_zoom)
 
         menu.addSeparator()
 
-        # 3. Technician quick formatting actions
-        act_checklist = menu.addAction("☑ Insert Checklist Item (Ctrl+Alt+L)")
+        # 4. Curated submenus (only actually implemented actions)
+        insert_menu = menu.addMenu("➕ Insert")
+        act_checklist = insert_menu.addAction("☑ Checklist Item (Ctrl+Alt+L)")
         act_checklist.triggered.connect(self.insert_checklist_item)
-
-        act_timestamp = menu.addAction("🕒 Insert Timestamp (F5 / Ctrl+Alt+T)")
+        act_timestamp = insert_menu.addAction("🕒 Timestamp (F5)")
         act_timestamp.triggered.connect(self._insert_timestamp)
-
-        act_code = menu.addAction("</> Insert Code Block (Ctrl+Alt+C)")
+        act_code = insert_menu.addAction("</> Code Block (Ctrl+Alt+C)")
         act_code.triggered.connect(self._insert_code_block)
+        insert_menu.addSeparator()
+        act_kaomoji_line = insert_menu.addAction("🎭 Random Kaomoji Line (Ctrl+Enter)")
+        act_kaomoji_line.triggered.connect(lambda: self.insert_random_kaomoji_line(single=False))
+        act_kaomoji_single = insert_menu.addAction("🎭 Single Kaomoji (Ctrl+Shift+Enter)")
+        act_kaomoji_single.triggered.connect(lambda: self.insert_random_kaomoji_line(single=True))
+
+        divider_menu = insert_menu.addMenu("➖ Horizontal Divider")
+        for label, ch in (
+            ("Thin Solid (---)", "-"),
+            ("Thick Solid (___)", "_"),
+            ("Double Line (===)", "="),
+            ("Dotted Line (***)", "*"),
+        ):
+            act_div = divider_menu.addAction(label)
+            act_div.triggered.connect(lambda checked=False, c=ch: self._insert_auto_divider(c))
+
+        if parent_win is not None:
+            ticket_menu = menu.addMenu("🧰 Ticket & Tools")
+            ticket_items = (
+                ("_open_summary_formatter_dialog", "✨ Format Ticket Summary...", None),
+                ("_open_quick_tools", "⚡ Tech Quick-Tools (Ctrl+Alt+Q)", None),
+                ("_open_command_palette", "🔍 Command Palette (Ctrl+K)", None),
+                ("open_history_search_page", "🕰️ History Search", None),
+                ("switch_workspace", "☁️ M365 Launcher (Alt+F8)", None),
+                ("_open_similar_tickets", "🔎 Similar Tickets (Ctrl+Alt+S)", None),
+            )
+            added_ticket_count = 0
+            for attr, label, _unused in ticket_items:
+                if hasattr(parent_win, attr) and callable(getattr(parent_win, attr)):
+                    act_t = ticket_menu.addAction(label)
+                    act_t.triggered.connect(getattr(parent_win, attr))
+                    added_ticket_count += 1
+            if added_ticket_count == 0:
+                menu.removeAction(ticket_menu.menuAction())
+
+        export_menu = menu.addMenu("📤 View & Export")
+        act_copy_note = export_menu.addAction("📋 Copy Entire Formatted Note (Ctrl+Shift+C)")
+        act_copy_note.setToolTip("Copies all note text, formatting, colors, and embedded images to clipboard")
+        act_copy_note.triggered.connect(self._copy_entire_formatted_note_action)
+        if parent_win is not None:
+            for attr, label in (
+                ("_on_export_note", "📤 Copy Clean PSA Note (Ctrl+Alt+N)"),
+                ("_on_export_active_ticket_file", "💾 Export Plain-Text Note (Ctrl+Alt+E)"),
+                ("_on_send_active_ticket_to_default_email", "📧 Send Active Ticket to Default Email (Ctrl+Alt+M)"),
+            ):
+                if hasattr(parent_win, attr) and callable(getattr(parent_win, attr)):
+                    act_e = export_menu.addAction(label)
+                    act_e.triggered.connect(getattr(parent_win, attr))
+            export_menu.addSeparator()
+            for attr, label in (
+                ("_toggle_split_view", "◫ Toggle Split View (Alt+Z)"),
+                ("toggle_mini_hud_mode", "📌 Toggle Mini-HUD (Alt+T)"),
+                ("_detach_active_tab", "↗ Detach Active Tab"),
+                ("_print_active_note", "🖨️ Export / Print Note (Ctrl+P)"),
+            ):
+                if hasattr(parent_win, attr) and callable(getattr(parent_win, attr)):
+                    act_v = export_menu.addAction(label)
+                    act_v.triggered.connect(getattr(parent_win, attr))
 
         return menu
 

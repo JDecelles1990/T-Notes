@@ -5,6 +5,7 @@ from typing import Callable, Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
+    QApplication,
     QColorDialog,
     QFileDialog,
     QHBoxLayout,
@@ -30,6 +31,12 @@ class TechPadToolBar(QToolBar):
     copy_formatted_requested = Signal() # Emits when rich formatted copy requested
     export_note_requested = Signal()
     export_file_requested = Signal()     # Emits when 'Export Note' to file is clicked
+    export_two_panes_requested = Signal()    # Emits when 'Export Active Notes (2 Pane Folders)' clicked
+    export_all_active_requested = Signal()   # Emits when 'Export All Active Tickets (Both Panes)' clicked
+    export_active_html_requested = Signal()  # Emits when 'Export Active Ticket (HTML)' clicked
+    print_active_requested = Signal()        # Emits when 'Print Active Ticket (Ctrl+P)' clicked
+    export_split_html_requested = Signal()   # Emits when 'Export Split View (HTML)' clicked
+    print_split_requested = Signal()         # Emits when 'Print Split View (Ctrl+Shift+P)' clicked
     copy_client_email_requested = Signal(str)  # Emits language ('en' or 'fr')
     copy_psa_note_requested = Signal(str)      # Emits language ('en' or 'fr')
     send_default_email_requested = Signal()    # Emits to open default email client for active ticket
@@ -44,6 +51,9 @@ class TechPadToolBar(QToolBar):
     m365_requested = Signal()           # Workspace navigation only
     command_palette_requested = Signal() # Emits when 🔍 palette button clicked
     quick_tools_requested = Signal()     # Emits when ⚡ quick-tools button clicked
+    translate_requested = Signal(bool)   # Emits append_below flag (True on Shift+Click)
+    ocr_requested = Signal()             # Emits when 📷 Screenshot OCR is clicked
+    kaomoji_requested = Signal(bool)     # Emits True for single kaomoji (Shift+Click), False for line
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__("Formatting", parent)
@@ -182,9 +192,9 @@ class TechPadToolBar(QToolBar):
 
         self.sep_media = self.addSeparator()
 
-        # Timestamp Action & Toolbar Button (F5 / Ctrl+Alt+T)
+        # Timestamp Action & Toolbar Button (F5)
         self.act_timestamp = QAction("🕒", self)
-        self.act_timestamp.setToolTip("Insert Current Timestamp (F5 / Ctrl+Alt+T)")
+        self.act_timestamp.setToolTip("Insert Current Timestamp (F5)")
         self.act_timestamp.setShortcut(QKeySequence("F5"))
         self.act_timestamp.triggered.connect(self._insert_timestamp)
 
@@ -201,6 +211,27 @@ class TechPadToolBar(QToolBar):
         self.btn_image = QToolButton(self)
         self.btn_image.setDefaultAction(self.act_image)
         self.act_image_btn = self.addWidget(self.btn_image)
+
+        # Translate Highlighted Selection FR -> EN Button (🌐 / Ctrl+Alt+T)
+        self.btn_translate = QToolButton(self)
+        self.btn_translate.setText("🌐")
+        self.btn_translate.setToolTip("Translate Selection (FR → EN) — Ctrl+Alt+T | Shift+Click to append below")
+        self.btn_translate.clicked.connect(self._on_translate_clicked)
+        self.act_translate_btn = self.addWidget(self.btn_translate)
+
+        # Local AI Screenshot OCR Button (📷)
+        self.btn_ocr = QToolButton(self)
+        self.btn_ocr.setText("📷")
+        self.btn_ocr.setToolTip("Screenshot OCR — Extract text & error codes from clipboard or tab image (Local AI)")
+        self.btn_ocr.clicked.connect(self.ocr_requested.emit)
+        self.act_ocr_btn = self.addWidget(self.btn_ocr)
+
+        # Print / Print Preview Button (🖨️ / Ctrl+P)
+        self.btn_print = QToolButton(self)
+        self.btn_print.setText("🖨️")
+        self.btn_print.setToolTip("Print Active Ticket / Print Preview (Ctrl+P)")
+        self.btn_print.clicked.connect(self.print_active_requested.emit)
+        self.act_print_btn = self.addWidget(self.btn_print)
 
         # Responsive More Tools overflow menu button for compact viewports
         self.btn_more = QToolButton(self)
@@ -280,6 +311,50 @@ class TechPadToolBar(QToolBar):
         self.act_export_file.setToolTip("Export plain text note to T-Notes folder without formatting or images (overwrites within same hour)")
         self.act_export_file.triggered.connect(self.export_file_requested.emit)
         copy_menu.addAction(self.act_export_file)
+
+        self.act_export_two_panes = QAction("📁 Export Active Notes (2 Pane Folders)...", self.secondary_toolbar)
+        self.act_export_two_panes.setToolTip(
+            "Export open active tickets from both panes into 1_Active_Pane and 2_Split_Pane subfolders"
+        )
+        self.act_export_two_panes.triggered.connect(self.export_two_panes_requested.emit)
+        copy_menu.addAction(self.act_export_two_panes)
+
+        self.act_export_all_active = QAction("📂 Export All Active Tickets (Both Panes)...", self.secondary_toolbar)
+        self.act_export_all_active.setToolTip(
+            "Export all open active tickets from both panes into a single folder (deduplicated)"
+        )
+        self.act_export_all_active.triggered.connect(self.export_all_active_requested.emit)
+        copy_menu.addAction(self.act_export_all_active)
+
+        copy_menu.addSeparator()
+
+        self.act_export_html = QAction("🌐 Export Active Ticket (HTML)...", self.secondary_toolbar)
+        self.act_export_html.setToolTip(
+            "Export the active ticket as a self-contained light-mode HTML file with embedded images"
+        )
+        self.act_export_html.triggered.connect(self.export_active_html_requested.emit)
+        copy_menu.addAction(self.act_export_html)
+
+        self.act_print_active = QAction("🖨️ Print Active Ticket (Ctrl+P)...", self.secondary_toolbar)
+        self.act_print_active.setToolTip("Open native print preview for the active ticket (Ctrl+P)")
+        self.act_print_active.triggered.connect(self.print_active_requested.emit)
+        copy_menu.addAction(self.act_print_active)
+
+        self.act_export_split_html = QAction("▤ Export Split View (HTML)...", self.secondary_toolbar)
+        self.act_export_split_html.setToolTip(
+            "Export both side-by-side Split View panes as a landscape HTML file with embedded images"
+        )
+        self.act_export_split_html.triggered.connect(self.export_split_html_requested.emit)
+        self.act_export_split_html.setEnabled(False)
+        copy_menu.addAction(self.act_export_split_html)
+
+        self.act_print_split = QAction("🖨️ Print Split View (Ctrl+Shift+P)...", self.secondary_toolbar)
+        self.act_print_split.setToolTip(
+            "Open landscape native print preview comparing both Split View panes (Ctrl+Shift+P)"
+        )
+        self.act_print_split.triggered.connect(self.print_split_requested.emit)
+        self.act_print_split.setEnabled(False)
+        copy_menu.addAction(self.act_print_split)
 
         copy_menu.addSeparator()
 
@@ -367,7 +442,7 @@ class TechPadToolBar(QToolBar):
         self.btn_split.setText("◫")
         self.btn_split.setToolTip("Toggle Split View (Alt+Z)")
         self.btn_split.setCheckable(True)
-        self.btn_split.setStyleSheet("font-size: 14px; padding: 2px 6px;")
+        self.btn_split.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_split.clicked.connect(self.split_view_requested.emit)
         self.secondary_toolbar.addWidget(self.btn_split)
         self.act_split = self.btn_split
@@ -377,7 +452,7 @@ class TechPadToolBar(QToolBar):
         self.btn_pin.setText("📌")
         self.btn_pin.setToolTip("Always-on-Top Mini-HUD Mode (Alt+T)")
         self.btn_pin.setCheckable(True)
-        self.btn_pin.setStyleSheet("font-size: 13px; padding: 2px 6px;")
+        self.btn_pin.setStyleSheet("font-size: 13px; padding: 2px 3px;")
         self.btn_pin.clicked.connect(self.mini_hud_requested.emit)
         self.secondary_toolbar.addWidget(self.btn_pin)
 
@@ -385,7 +460,7 @@ class TechPadToolBar(QToolBar):
         self.btn_history = QToolButton(self.secondary_toolbar)
         self.btn_history.setText("🕰️")
         self.btn_history.setToolTip("Ticket History & Archive (Alt+H)")
-        self.btn_history.setStyleSheet("font-size: 14px; padding: 2px 6px;")
+        self.btn_history.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_history.clicked.connect(self.history_requested.emit)
         self.secondary_toolbar.addWidget(self.btn_history)
 
@@ -393,7 +468,7 @@ class TechPadToolBar(QToolBar):
         self.btn_settings = QToolButton(self.secondary_toolbar)
         self.btn_settings.setText("⚙️")
         self.btn_settings.setToolTip("Preferences & Settings (Ctrl+,)")
-        self.btn_settings.setStyleSheet("font-size: 14px; padding: 2px 6px;")
+        self.btn_settings.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_settings.clicked.connect(self.settings_requested.emit)
         self.secondary_toolbar.addWidget(self.btn_settings)
 
@@ -401,7 +476,7 @@ class TechPadToolBar(QToolBar):
         self.btn_palette = QToolButton(self.secondary_toolbar)
         self.btn_palette.setText("🔍")
         self.btn_palette.setToolTip("Quick Command Palette (Ctrl+K)")
-        self.btn_palette.setStyleSheet("font-size: 14px; padding: 2px 5px;")
+        self.btn_palette.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_palette.clicked.connect(self.command_palette_requested.emit)
         self.secondary_toolbar.addWidget(self.btn_palette)
 
@@ -409,9 +484,17 @@ class TechPadToolBar(QToolBar):
         self.btn_quick_tools = QToolButton(self.secondary_toolbar)
         self.btn_quick_tools.setText("⚡")
         self.btn_quick_tools.setToolTip("Tech Quick-Tools & Smart Extractor (Ctrl+Alt+Q)")
-        self.btn_quick_tools.setStyleSheet("font-size: 14px; padding: 2px 5px;")
+        self.btn_quick_tools.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_quick_tools.clicked.connect(self.quick_tools_requested.emit)
         self.secondary_toolbar.addWidget(self.btn_quick_tools)
+
+        # 10. Random Kaomoji Line Button (🎭 / Ctrl+Enter | Shift+Click for single)
+        self.btn_kaomoji = QToolButton(self.secondary_toolbar)
+        self.btn_kaomoji.setText("🎭")
+        self.btn_kaomoji.setToolTip("Insert Random Kaomoji Line (Ctrl+Enter) | Shift+Click for single kaomoji")
+        self.btn_kaomoji.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+        self.btn_kaomoji.clicked.connect(self._on_kaomoji_clicked)
+        self.secondary_toolbar.addWidget(self.btn_kaomoji)
 
     @property
     def is_compact(self) -> bool:
@@ -451,6 +534,7 @@ class TechPadToolBar(QToolBar):
                 self.btn_settings,
                 self.btn_palette,
                 self.btn_quick_tools,
+                self.btn_kaomoji,
             ):
                 btn.setStyleSheet("font-size: 12px; padding: 2px 2px;")
 
@@ -459,12 +543,13 @@ class TechPadToolBar(QToolBar):
             self.btn_skeleton.setText("📋 Template")
             self.slider_opacity.setFixedWidth(64)
             self.lbl_opacity.setText(f"👁️ {self.slider_opacity.value()}%")
-            self.btn_split.setStyleSheet("font-size: 14px; padding: 2px 6px;")
-            self.btn_pin.setStyleSheet("font-size: 13px; padding: 2px 6px;")
-            self.btn_history.setStyleSheet("font-size: 14px; padding: 2px 6px;")
-            self.btn_settings.setStyleSheet("font-size: 14px; padding: 2px 6px;")
-            self.btn_palette.setStyleSheet("font-size: 14px; padding: 2px 5px;")
-            self.btn_quick_tools.setStyleSheet("font-size: 14px; padding: 2px 5px;")
+            self.btn_split.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+            self.btn_pin.setStyleSheet("font-size: 13px; padding: 2px 3px;")
+            self.btn_history.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+            self.btn_settings.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+            self.btn_palette.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+            self.btn_quick_tools.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+            self.btn_kaomoji.setStyleSheet("font-size: 14px; padding: 2px 3px;")
 
 
     def check_responsive_mode(self, available_width: int) -> None:
@@ -500,6 +585,24 @@ class TechPadToolBar(QToolBar):
         self.btn_pin.blockSignals(True)
         self.btn_pin.setChecked(active)
         self.btn_pin.blockSignals(False)
+
+    def _on_kaomoji_clicked(self) -> None:
+        single = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+        self.kaomoji_requested.emit(single)
+
+    def _on_translate_clicked(self) -> None:
+        append_below = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+        self.translate_requested.emit(append_below)
+
+    def set_translating_state(self, active: bool) -> None:
+        """Disables the 🌐 button while an async translation job is in flight."""
+        if hasattr(self, "btn_translate"):
+            self.btn_translate.setEnabled(not active)
+
+    def set_ocr_busy_state(self, active: bool) -> None:
+        """Disables the 📷 OCR button while an async vision job is in flight."""
+        if hasattr(self, "btn_ocr"):
+            self.btn_ocr.setEnabled(not active)
 
     def _on_opacity_changed(self, value: int) -> None:
         prefix = "" if self.is_compact else "👁️ "
@@ -596,6 +699,13 @@ class TechPadToolBar(QToolBar):
         cursor = self._current_editor.textCursor()
         cursor.insertHtml(tag)
         self._current_editor.setFocus()
+
+    def set_split_export_actions_enabled(self, enabled: bool) -> None:
+        """Enables or disables Split View HTML export and print actions."""
+        if hasattr(self, "act_export_split_html"):
+            self.act_export_split_html.setEnabled(bool(enabled))
+        if hasattr(self, "act_print_split"):
+            self.act_print_split.setEnabled(bool(enabled))
 
     def update_format_states(self, format: QTextCharFormat) -> None:
         """Updates bold/italic/underline action states based on current cursor position."""

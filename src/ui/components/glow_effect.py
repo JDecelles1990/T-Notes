@@ -437,6 +437,7 @@ class AuroraAccentBar(QWidget):
         self._phase = 0.0
         self._step = interval_ms / float(HUE_CYCLE_MS * 1.4)
         self._attached_target: _Union[QWidget, None] = None
+        self._paused: bool = False
 
         self.setFixedHeight(self._height)
         self.setAttribute(_Qt.WA_TransparentForMouseEvents, True)
@@ -451,6 +452,21 @@ class AuroraAccentBar(QWidget):
     @property
     def phase(self) -> float:
         return self._phase
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def set_paused(self, paused: bool) -> None:
+        """Pauses or resumes the decorative aurora shimmer timer cleanly."""
+        target_state = bool(paused)
+        if self._paused == target_state:
+            return
+        self._paused = target_state
+        if target_state:
+            self._timer.stop()
+        elif self.isVisible() and not self._timer.isActive():
+            self._timer.start()
 
     def attach_to(self, target: QWidget, edge: str = "bottom") -> "AuroraAccentBar":
         """Pin this bar along the *edge* ('top' or 'bottom') of *target*."""
@@ -473,7 +489,7 @@ class AuroraAccentBar(QWidget):
         self.setGeometry(0, y, w, self._height)
 
     def _tick(self) -> None:
-        if not self.isVisible():
+        if self._paused or not self.isVisible():
             self._timer.stop()
             return
         self._phase = (self._phase + self._step) % 1.0
@@ -481,7 +497,7 @@ class AuroraAccentBar(QWidget):
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
-        if not self._timer.isActive():
+        if not self._paused and not self._timer.isActive():
             self._timer.start()
 
     def hideEvent(self, event) -> None:  # type: ignore[override]

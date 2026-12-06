@@ -192,10 +192,14 @@ class M365LauncherWidget(QWidget):
         image_service=None,
         execution_service=None,
         synthetic_mode: bool = False,
+        execution_coordinator=None,
+        execution_owner: str = "main",
     ):
         super().__init__(parent)
         self.scratchpad_service = scratchpad_service
         self.image_service = image_service
+        self._execution_coordinator = execution_coordinator
+        self._execution_owner = execution_owner or "main"
         self._active_editor = None
         self._current_ticket_number = ""
         self._stopwatch = None
@@ -1243,6 +1247,30 @@ class M365LauncherWidget(QWidget):
             self.context_service.disconnect()
         except Exception:
             pass
+        if self._execution_coordinator is not None:
+            self._execution_coordinator.force_release_owner(self._execution_owner)
+
+    def _is_synthetic_execution(self) -> bool:
+        return getattr(self.context_service, "mode", "synthetic") != "live"
+
+    def _acquire_execution_lock(self, operation_name: str) -> bool:
+        if self._execution_coordinator is None:
+            return True
+        ok, msg = self._execution_coordinator.try_acquire(
+            self._execution_owner,
+            operation_name,
+            is_synthetic=self._is_synthetic_execution(),
+        )
+        if not ok:
+            self.notice_label.setText(msg)
+            self.lbl_exec_state.setText(f"State: BLOCKED — {msg}")
+            self.status_message_requested.emit(msg, 5000)
+            return False
+        return True
+
+    def _release_execution_lock(self) -> None:
+        if self._execution_coordinator is not None:
+            self._execution_coordinator.release(self._execution_owner)
 
     @property
     def current_category_id(self):
@@ -1446,7 +1474,12 @@ class M365LauncherWidget(QWidget):
                 step_ids = ["M365.ENTRA.USER_IDENTITY", *step_ids]
 
         ticket_id = self.ticket_editor.scratchpad_id if self._active_editor and self.ticket_editor.scratchpad_id > 0 else None
-        outcomes = self.execution_service.execute_workflow(f"CATEGORY.{cat_id.upper()}", step_ids, ticket_id=ticket_id)
+        if not self._acquire_execution_lock(f"CATEGORY.{cat_id.upper()}"):
+            return []
+        try:
+            outcomes = self.execution_service.execute_workflow(f"CATEGORY.{cat_id.upper()}", step_ids, ticket_id=ticket_id)
+        finally:
+            self._release_execution_lock()
         if outcomes:
             self._display_batch_outcomes(f"Category Run: {self.catalog_service.category(cat_id).label}", outcomes)
         return outcomes
@@ -1467,11 +1500,16 @@ class M365LauncherWidget(QWidget):
             self.quick_setup_context()
 
         ticket_id = self.ticket_editor.scratchpad_id if self._active_editor and self.ticket_editor.scratchpad_id > 0 else None
-        outcomes = self.execution_service.execute_workflow(
-            workflow_key,
-            list(wf["steps"]),
-            ticket_id=ticket_id,
-        )
+        if not self._acquire_execution_lock(workflow_key):
+            return []
+        try:
+            outcomes = self.execution_service.execute_workflow(
+                workflow_key,
+                list(wf["steps"]),
+                ticket_id=ticket_id,
+            )
+        finally:
+            self._release_execution_lock()
         if outcomes:
             self._display_batch_outcomes(str(wf["title"]), outcomes)
         return outcomes
@@ -1605,6 +1643,8 @@ class M365LauncherWidget(QWidget):
         script_id = self.current_operation_id
         if not script_id:
             return None
+        if not self._acquire_execution_lock(script_id):
+            return None
         params = self.collect_parameters()
         ticket_id = self.ticket_editor.scratchpad_id if self._active_editor and self.ticket_editor.scratchpad_id > 0 else None
         self.lbl_exec_state.setText(f"State: RUNNING ({script_id})...")
@@ -1613,14 +1653,20 @@ class M365LauncherWidget(QWidget):
 
         if async_mode:
             def _worker():
-                outcome = self.execution_service.execute(script_id, params, ticket_id=ticket_id)
+                try:
+                    outcome = self.execution_service.execute(script_id, params, ticket_id=ticket_id)
+                finally:
+                    self._release_execution_lock()
                 self.operation_finished.emit(outcome)
 
             t = threading.Thread(target=_worker, daemon=True)
             t.start()
             return None
 
-        outcome = self.execution_service.execute(script_id, params, ticket_id=ticket_id)
+        try:
+            outcome = self.execution_service.execute(script_id, params, ticket_id=ticket_id)
+        finally:
+            self._release_execution_lock()
         self._on_operation_finished(outcome)
         return outcome
 

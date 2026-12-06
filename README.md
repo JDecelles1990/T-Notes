@@ -86,7 +86,7 @@
 
 ## How to Use the M365 PowerShell Launcher (`Alt+F8`)
 
-Switch between **T-Notes** and the **M365 PowerShell Launcher** at any time by clicking **`M365 Launcher`** / **`T-Notes`** in the bottom status bar or pressing **`Alt+F8`**. Switching automatically saves dirty notes and keeps the current focus ticket open in the right-hand **Active Ticket Sidebar** (using the same live `QTextDocument`, formatting bar, and stopwatch—zero sync lag).
+Switch between **T-Notes** and the **M365 PowerShell Launcher** at any time by clicking **`🪟`** / **`📝`** in the compact bottom-left status bar (`📌` HUD · `🪟` M365 · `◫`/`▭` Split · `🕰️` History Search) or pressing **`Alt+F8`**. Switching automatically saves dirty notes and keeps the current focus ticket open in the right-hand **Active Ticket Sidebar** (using the same live `QTextDocument`, formatting bar, and stopwatch—zero sync lag).
 
 ### Workspace Layout (3 Panes)
 1. **Left Pane — Category Navigation:** Switch between **📊 Dashboard**, **🏢 Companies & Context**, **11 M365 Operation Categories**, and **⇄ Guided Workflows**.
@@ -163,9 +163,11 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
 | `F8` | System-Wide (Win32) & App | Summon T-Notes to foreground / toggle window visibility to tray |
-| `Alt+F8` | Application-Wide | Toggle between **T-Notes** scratchpad and **M365 Launcher** workspace |
+| `Alt+F8` | Application-Wide (Main / Detached) | Toggle between active window's ticket scratchpad and its **M365 Launcher** workspace |
 | `Alt+T` | Application-Wide | Toggle Always-on-Top **Mini-HUD** docked right-sidebar mode |
 | `Alt+Z` | T-Notes Workspace | Toggle side-by-side **Split View** (or compact single-pane switch below 750 px) |
+| `Ctrl+Alt+D` | T-Notes Workspace & Tab Menu | Detach active ticket into single-process top-level **Detached Ticket Window** |
+| `Ctrl+\` | Detached Ticket Window | Open vertical **4-Pane Ticket Picker** (`◫ Split`) to mount a ticket into Detached Split |
 | `Alt+Shift+Z` | T-Notes (Compact Split) | Switch active editor pane (`Pane 1/2` ↔ `Pane 2/2`) when Split View is narrow |
 | `Alt+H` | T-Notes Workspace | Toggle History & FTS5 Archive Side Drawer |
 | `Ctrl+Shift+F` | Application-Wide | Open full-page **History Search** workspace and focus search bar |
@@ -203,7 +205,11 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Ctrl+Alt+L` | Editor & Toolbar | Insert interactive checklist item (`[ ]`) at cursor |
 | `[] ` or `- [ ] ` + `Space` | Editor Typing | Auto-convert typed bracket prefix into interactive clickable checkbox |
 | `Enter` (on checklist line) | Editor Typing | Continue checklist on next line (or exit checklist when line is empty) |
+| `Ctrl+Enter` | Editor / Main & Split Panes | Insert random multi-kaomoji divider line on its own paragraph |
+| `Ctrl+Shift+Enter` | Editor / Main & Split Panes | Insert single random kaomoji inline at cursor |
+| `---` / `___` / `===` / `***` + `Enter` | Editor Typing (Standalone Line) | Auto-convert into thin solid, thick solid, double, or dotted full-width horizontal divider |
 | `F5` | T-Notes Workspace | Insert `[YYYY-MM-DD HH:MM:SS]` current timestamp |
+| `Ctrl+Alt+T` | Application-Wide (Focused Editor / Sidebar) | Translate highlighted French text to technical English (Ollama context-aware or offline Argos fallback; `Shift+Click` `🌐` appends below) |
 | `Ctrl+Alt+I` | Toolbar / Editor | Open file picker to insert JPEG-compressed image |
 | `Alt+1` | Toolbar / Editor | Insert **🟢 PASS** badge |
 | `Alt+2` | Toolbar / Editor | Insert **🔴 FAIL** badge |
@@ -232,6 +238,8 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Ctrl+Alt+N` | Toolbar | Copy clean plain-text / Markdown PSA ticket note to clipboard |
 | `Ctrl+Alt+E` | Toolbar | Export plain-text active ticket note to `T-Notes/<YYYY-MM-DD>/` |
 | `Ctrl+Alt+M` | Toolbar | Launch OS default email client draft pre-addressed to your configured Default Email |
+| `Ctrl+P` | Application-Wide (`TechPadMainWindow`) & Toolbar (`🖨️`) | Open native **Portrait Print Preview** for the active ticket |
+| `Ctrl+Shift+P` | Application-Wide (`TechPadMainWindow`) | Open native **Landscape Print Preview** comparing Primary and Split View panes (status toast if Split View is inactive) |
 
 ### Image Editor (Cyber Neon Studio)
 | Shortcut | Scope | Action |
@@ -264,6 +272,12 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `↑` / `↓` | Command Palette Search Box | Navigate matching results without leaving search input |
 | `Enter` | Command Palette Search Box | Execute highlighted result and close palette |
 | `Esc` | Command Palette, Quick-Tools, Summary Formatter | Dismiss / cancel dialog |
+
+| `Ctrl+Alt+T` | Translate highlighted French text to English (`🌐`; `Shift+Click` appends `[EN]` below) |
+| `Ctrl+Alt+S` | Open right-side History drawer directly to **Similar Solved Tickets** (`🧭 Similar`) |
+| `Ctrl+Alt+D` | Open M365 Launcher (`Alt+F8`) and suggest matching diagnostics for Active Ticket (`⚡`) |
+| `Ctrl+Alt+Shift+L` | Append adaptive non-redundant troubleshooting checklist steps (`☑️`) |
+| `Ctrl+Alt+P` | Open PII Scrubber & Clean KB Exporter (`🛡️`; `Shift+Click` copies scrubbed note directly) |
 
 ---
 

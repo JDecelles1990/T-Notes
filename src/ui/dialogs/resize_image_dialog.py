@@ -42,10 +42,12 @@ from src.ui.components.glow_effect import apply_glow_to_buttons, apply_glow_to_i
 from src.ui.components.panel_transition import animate_dialog_show
 from src.ui.dialogs.image_editor_cyber_fx import (
     CYBER_RAINBOW_STOPS,
+    CyberGlassBackdropController,
     CyberNeonClock,
     CyberNeonLine,
     CyberNeonSplitter,
     CyberRainbowBorderFrame,
+    NeonRainbowEdgeBar,
     _paint_cyber_rainbow_frame,
     apply_cyber_click_shine,
     install_cyber_input_halos,
@@ -113,30 +115,23 @@ class TextAnnotationDialog(QDialog):
         self.resize(420, 290)
         self.setModal(True)
         self._cyber_clock = CyberNeonClock(self)
+        self._glass_backdrop = CyberGlassBackdropController(self, self._cyber_clock)
         self._shown_once = False
         self._setup_ui(rect, font_size, color)
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        w, h = float(self.width()), float(self.height())
-        bg = QLinearGradient(0.0, 0.0, w, h)
-        bg.setColorAt(0.0, QColor("#070417"))
-        bg.setColorAt(0.5, QColor("#0d0826"))
-        bg.setColorAt(1.0, QColor("#061329"))
-        painter.fillRect(self.rect(), QBrush(bg))
-
-        # Subtle neon ambient corner glow
-        glow_tl = QRadialGradient(QPointF(0.0, 0.0), max(w, h) * 0.6)
-        glow_tl.setColorAt(0.0, QColor(255, 0, 127, 45))
-        glow_tl.setColorAt(1.0, QColor(255, 0, 127, 0))
-        painter.fillRect(self.rect(), QBrush(glow_tl))
-
-        glow_br = QRadialGradient(QPointF(w, h), max(w, h) * 0.6)
-        glow_br.setColorAt(0.0, QColor(0, 240, 255, 45))
-        glow_br.setColorAt(1.0, QColor(0, 240, 255, 0))
-        painter.fillRect(self.rect(), QBrush(glow_br))
+        self._glass_backdrop.paint_backdrop(painter, self.rect())
         painter.end()
+
+    def closeEvent(self, event) -> None:
+        self._cyber_clock.stop()
+        super().closeEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._cyber_clock.stop()
+        super().hideEvent(event)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -146,14 +141,30 @@ class TextAnnotationDialog(QDialog):
 
     def _setup_ui(self, rect: QRect, font_size: int, color: QColor) -> None:
         layout = QVBoxLayout(self)
-        layout.setSpacing(10)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(8)
+        layout.setContentsMargins(14, 12, 14, 0)
 
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
         hdr = QLabel("⚡ CYBER TEXT OVERLAY")
         hdr.setStyleSheet(
             "font-weight: 800; font-size: 10.5pt; letter-spacing: 1.2px; color: #00f0ff;"
         )
-        layout.addWidget(hdr)
+        top_row.addWidget(hdr)
+        top_row.addStretch()
+
+        self.btn_ok = QPushButton("OK")
+        self.btn_ok.setToolTip("Apply Text Annotation (Ctrl+Enter)")
+        self.btn_ok.clicked.connect(self.accept)
+        style_cyber_button(self.btn_ok, "emerald", compact=True, radius=6)
+        top_row.addWidget(self.btn_ok)
+
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setToolTip("Cancel (Esc)")
+        self.btn_cancel.clicked.connect(self.reject)
+        style_cyber_button(self.btn_cancel, "crimson", compact=True, radius=6)
+        top_row.addWidget(self.btn_cancel)
+        layout.addLayout(top_row)
 
         info_lbl = QLabel(f"Text Box: <b>{rect.width()} × {rect.height()} px</b> at ({rect.x()}, {rect.y()})")
         info_lbl.setStyleSheet("color: #f472b6; font-size: 8.5pt; font-weight: 600;")
@@ -211,16 +222,12 @@ class TextAnnotationDialog(QDialog):
         opts_row.addStretch()
         layout.addWidget(opts_frame)
 
-        btn_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btn_box.accepted.connect(self.accept)
-        btn_box.rejected.connect(self.reject)
-        ok_btn = btn_box.button(QDialogButtonBox.Ok)
-        cancel_btn = btn_box.button(QDialogButtonBox.Cancel)
-        if ok_btn:
-            style_cyber_button(ok_btn, "emerald", compact=False, radius=7)
-        if cancel_btn:
-            style_cyber_button(cancel_btn, "crimson", compact=False, radius=7)
-        layout.addWidget(btn_box)
+        self.bottom_edge_bar = NeonRainbowEdgeBar(self._cyber_clock, thickness=3, phase_offset=0.25, parent=self)
+        layout.addWidget(self.bottom_edge_bar)
+
+        QShortcut(QKeySequence("Ctrl+Return"), self, self.accept, context=Qt.WidgetWithChildrenShortcut)
+        QShortcut(QKeySequence("Ctrl+Enter"), self, self.accept, context=Qt.WidgetWithChildrenShortcut)
+        QShortcut(QKeySequence("Escape"), self, self.reject, context=Qt.WidgetWithChildrenShortcut)
 
         self.setStyleSheet("""
             QDialog {
@@ -273,6 +280,7 @@ class TextAnnotationDialog(QDialog):
         apply_glow_to_inputs([self])
         install_cyber_input_halos([self], self._cyber_clock)
         apply_cyber_click_shine([self])
+        self._glass_backdrop.install_chrome_tracking([self], exclude=[self.text_edit])
 
     def get_text(self) -> str:
         return self.text_edit.toPlainText().strip()
@@ -1762,6 +1770,7 @@ class ResizeImageDialog(QDialog):
         self._has_shown = False
         self.canvas: Optional[ImageAnnotationCanvas] = None
         self._cyber_clock = CyberNeonClock(self)
+        self._glass_backdrop = CyberGlassBackdropController(self, self._cyber_clock)
 
         if self._image and not self._image.isNull():
             self.resize(1020, 680)
@@ -1774,43 +1783,24 @@ class ResizeImageDialog(QDialog):
         self._apply_styling()
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        """Paints deep cyber-void gradient backdrop with ambient synthwave neon nebulas."""
+        """Paints animated shining glass backdrop, flowing rainbow trails, hover spotlight, and click ripples."""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        w, h = float(self.width()), float(self.height())
-        phase = self._cyber_clock.phase
-
-        bg = QLinearGradient(0.0, 0.0, w, h)
-        bg.setColorAt(0.0, QColor("#050311"))
-        bg.setColorAt(0.5, QColor("#0b0722"))
-        bg.setColorAt(1.0, QColor("#061326"))
-        painter.fillRect(self.rect(), QBrush(bg))
-
-        # Shifting ambient cyber-neon corner glows
-        c1 = sample_cyber_rainbow(phase, 36)
-        c2 = sample_cyber_rainbow(phase + 0.45, 36)
-        c3 = sample_cyber_rainbow(phase + 0.78, 28)
-
-        g1 = QRadialGradient(QPointF(0.0, 0.0), max(w, h) * 0.55)
-        g1.setColorAt(0.0, c1)
-        g1.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.fillRect(self.rect(), QBrush(g1))
-
-        g2 = QRadialGradient(QPointF(w, h), max(w, h) * 0.55)
-        g2.setColorAt(0.0, c2)
-        g2.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.fillRect(self.rect(), QBrush(g2))
-
-        g3 = QRadialGradient(QPointF(w * 0.85, 0.0), max(w, h) * 0.42)
-        g3.setColorAt(0.0, c3)
-        g3.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.fillRect(self.rect(), QBrush(g3))
+        self._glass_backdrop.paint_backdrop(painter, self.rect())
         painter.end()
+
+    def closeEvent(self, event) -> None:
+        self._cyber_clock.stop()
+        super().closeEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._cyber_clock.stop()
+        super().hideEvent(event)
 
     def _setup_ui(self) -> None:
         main_layout = QVBoxLayout(self)
         main_layout.setSpacing(8)
-        main_layout.setContentsMargins(12, 10, 12, 10)
+        main_layout.setContentsMargins(8, 8, 8, 0)
 
         # 1. Top Cyber-Neon Single-Line Annotation Toolbar (if image is available)
         if self._image and not self._image.isNull():
@@ -1820,8 +1810,8 @@ class ResizeImageDialog(QDialog):
             toolbar_box.setToolTip("Double-click top bar to toggle full screen")
 
             tb_layout = QHBoxLayout(toolbar_box)
-            tb_layout.setContentsMargins(5, 5, 5, 5)
-            tb_layout.setSpacing(2)
+            tb_layout.setContentsMargins(3, 4, 3, 4)
+            tb_layout.setSpacing(0)
 
             # Drawing / Shape Tools (each styled with its own colorful cyber gradient)
             self.tool_group = QButtonGroup(self)
@@ -1906,6 +1896,7 @@ class ResizeImageDialog(QDialog):
             self.spin_font_size.setValue(18)
             self.spin_font_size.setSuffix(" pt")
             self.spin_font_size.setMinimumWidth(68)
+            self.spin_font_size.setMaximumWidth(74)
             self.spin_font_size.setToolTip("Font size for text overlay (8 to 96 pt)")
             self.spin_font_size.valueChanged.connect(self._on_font_size_changed)
             tb_layout.addWidget(self.spin_font_size)
@@ -1918,7 +1909,7 @@ class ResizeImageDialog(QDialog):
 
             for hex_color, name in ImageAnnotationCanvas.COLOR_PALETTE:
                 btn_c = QToolButton()
-                btn_c.setFixedSize(19, 19)
+                btn_c.setFixedSize(17, 17)
                 btn_c.setCheckable(True)
                 btn_c.setToolTip(f"{name} ({hex_color})")
                 btn_c.setStyleSheet(f"""
@@ -1931,7 +1922,7 @@ class ResizeImageDialog(QDialog):
                             stop: 1 {hex_color}
                         );
                         border: 2px solid #4c3b82;
-                        border-radius: 9px;
+                        border-radius: 8px;
                         padding: 0px;
                     }}
                     QToolButton:hover {{
@@ -2010,7 +2001,7 @@ class ResizeImageDialog(QDialog):
             self.lbl_zoom_val.setToolTip("Current zoom level")
             self.lbl_zoom_val.setStyleSheet(
                 "color: #00f0ff; font-family: Consolas, monospace; font-weight: 800; "
-                "font-size: 8.5pt; min-width: 38px; padding: 2px 4px; "
+                "font-size: 8.5pt; min-width: 32px; padding: 2px 3px; "
                 "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #180e3b, stop:1 #0b2442); "
                 "border: 1px solid #00f0ff; border-radius: 5px; qproperty-alignment: AlignCenter;"
             )
@@ -2062,6 +2053,21 @@ class ResizeImageDialog(QDialog):
             style_cyber_button(self.btn_maximize, "aurora", compact=True, radius=6)
             tb_layout.addWidget(self.btn_maximize)
 
+            tb_layout.addWidget(CyberNeonLine(self._cyber_clock, Qt.Vertical, thickness=2, phase_offset=0.9))
+
+            # Relocated Compact Top Action Cluster: OK / Cancel
+            self.btn_ok = QPushButton("OK")
+            self.btn_ok.setToolTip("Save & Apply Changes (Ctrl+Enter)")
+            self.btn_ok.clicked.connect(self.accept)
+            style_cyber_button(self.btn_ok, "emerald", compact=True, radius=6)
+            tb_layout.addWidget(self.btn_ok)
+
+            self.btn_cancel = QPushButton("Cancel")
+            self.btn_cancel.setToolTip("Cancel without saving (Esc)")
+            self.btn_cancel.clicked.connect(self.reject)
+            style_cyber_button(self.btn_cancel, "crimson", compact=True, radius=6)
+            tb_layout.addWidget(self.btn_cancel)
+
             self._toolbar_text_buttons = [
                 self.btn_tool_select,
                 self.btn_tool_pen,
@@ -2083,6 +2089,8 @@ class ResizeImageDialog(QDialog):
                 self.btn_redo,
                 self.btn_reset,
                 self.btn_maximize,
+                self.btn_ok,
+                self.btn_cancel,
             ]
 
             main_layout.addWidget(toolbar_box)
@@ -2263,9 +2271,25 @@ class ResizeImageDialog(QDialog):
             header_layout.setContentsMargins(12, 10, 12, 10)
             header_layout.setSpacing(4)
 
+            hdr_top = QHBoxLayout()
+            hdr_top.setSpacing(8)
             lbl_title = QLabel("📐 CYBER IMAGE RESIZER")
             lbl_title.setStyleSheet("font-weight: 800; font-size: 11pt; letter-spacing: 1px; color: #00f0ff;")
-            header_layout.addWidget(lbl_title)
+            hdr_top.addWidget(lbl_title)
+            hdr_top.addStretch()
+
+            self.btn_ok = QPushButton("OK")
+            self.btn_ok.setToolTip("Apply Dimensions (Ctrl+Enter)")
+            self.btn_ok.clicked.connect(self.accept)
+            style_cyber_button(self.btn_ok, "emerald", compact=True, radius=6)
+            hdr_top.addWidget(self.btn_ok)
+
+            self.btn_cancel = QPushButton("Cancel")
+            self.btn_cancel.setToolTip("Cancel (Esc)")
+            self.btn_cancel.clicked.connect(self.reject)
+            style_cyber_button(self.btn_cancel, "crimson", compact=True, radius=6)
+            hdr_top.addWidget(self.btn_cancel)
+            header_layout.addLayout(hdr_top)
 
             info_text = f"Original Size: <b>{self._orig_w} × {self._orig_h} px</b> | Current: <b>{self._curr_w} × {self._curr_h} px</b>"
             self.lbl_info = QLabel(info_text)
@@ -2342,36 +2366,26 @@ class ResizeImageDialog(QDialog):
             preset_layout.addLayout(presets_row)
             main_layout.addWidget(preset_box)
 
-        # 3. Bottom Cyber Action Bar
-        bottom_bar = CyberRainbowBorderFrame(self._cyber_clock, radius=9.0, phase_offset=0.55, corner_ticks=False)
-        bottom_bar.setObjectName("cyberBottomBar")
-        bottom_layout = QHBoxLayout(bottom_bar)
-        bottom_layout.setContentsMargins(12, 6, 12, 6)
-        bottom_layout.setSpacing(10)
+        # 3. Flush 3px Animated Neon Rainbow Bottom Edge Bar (replaces removed lower footer bar)
+        self.bottom_edge_bar = NeonRainbowEdgeBar(
+            self._cyber_clock,
+            thickness=3,
+            phase_offset=0.55,
+            parent=self,
+        )
+        main_layout.addWidget(self.bottom_edge_bar)
 
-        lbl_footer_tip = QLabel("✨ Cyber Neon Studio  •  Drag: Draw/Move  •  Right-Drag: Pan  •  Ctrl+Scroll: Zoom")
-        lbl_footer_tip.setStyleSheet("color: #a5b4fc; font-size: 8.5pt; font-weight: 600;")
-        if self._image and not self._image.isNull():
-            bottom_layout.addWidget(lbl_footer_tip)
-            bottom_layout.addStretch()
-
-        self.button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self.button_box.accepted.connect(self.accept)
-        self.button_box.rejected.connect(self.reject)
-        ok_btn = self.button_box.button(QDialogButtonBox.Ok)
-        cancel_btn = self.button_box.button(QDialogButtonBox.Cancel)
-        if ok_btn:
-            style_cyber_button(ok_btn, "emerald", compact=False, radius=7)
-        if cancel_btn:
-            style_cyber_button(cancel_btn, "crimson", compact=False, radius=7)
-        bottom_layout.addWidget(self.button_box)
-        main_layout.addWidget(bottom_bar)
+        QShortcut(QKeySequence("Ctrl+Return"), self, self.accept, context=Qt.WidgetWithChildrenShortcut)
+        QShortcut(QKeySequence("Ctrl+Enter"), self, self.accept, context=Qt.WidgetWithChildrenShortcut)
+        QShortcut(QKeySequence("Escape"), self, self.reject, context=Qt.WidgetWithChildrenShortcut)
 
         # Install full rainbow glow + input halos + shiny click-sweep effects across the Image Editor
         apply_glow_to_buttons([self])
         apply_glow_to_inputs([self])
         install_cyber_input_halos([self], self._cyber_clock)
         apply_cyber_click_shine([self])
+        exclude_widgets = [self.canvas] if self.canvas is not None else []
+        self._glass_backdrop.install_chrome_tracking([self], exclude=exclude_widgets)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

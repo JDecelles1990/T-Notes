@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from src.ui.components.editor import TechPadEditor
+from src.ui.components.neon_scrollbar import NeonAnimatedScrollBar, install_neon_scrollbars
 
 TAB_COLOR_PALETTE = [
     "#38bdf8",  # Sky Blue
@@ -508,6 +509,7 @@ class TechPadTabWidget(QTabWidget):
         super().__init__(parent)
         self._tab_checklist_progress: dict[int, tuple[int, int]] = {}
         self._tab_colors: dict[int, str] = {}
+        self._neon_scrollbars_enabled: bool = False
 
         # 1. Install custom tab bar FIRST before setting movable/closable properties
         self._tab_bar = TechPadTabBar(self)
@@ -725,8 +727,31 @@ class TechPadTabWidget(QTabWidget):
             return f"{t_display} — {secondary}"
         return t_display
 
+    def set_neon_scrollbars_enabled(self, enabled: bool = True) -> None:
+        """Installs animated vertical & horizontal scrollbars on editors inside this pane."""
+        self._neon_scrollbars_enabled = bool(enabled)
+        if not self._neon_scrollbars_enabled:
+            return
+        for i in range(self.count()):
+            ed = self.get_editor_at(i)
+            if ed is not None:
+                self._apply_neon_scrollbars_to_editor(ed)
+
+    @staticmethod
+    def _apply_neon_scrollbars_to_editor(editor: TechPadEditor) -> None:
+        if not isinstance(editor.verticalScrollBar(), NeonAnimatedScrollBar) or not isinstance(
+            editor.horizontalScrollBar(), NeonAnimatedScrollBar
+        ):
+            install_neon_scrollbars(
+                editor,
+                horizontal_policy=Qt.ScrollBarAsNeeded,
+                vertical_policy=Qt.ScrollBarAsNeeded,
+            )
+
     def insert_ticket_tab(self, index: int, ticket: dict, editor: TechPadEditor) -> int:
         """Inserts a tab at a specific index and binds ticket metadata."""
+        if getattr(self, "_neon_scrollbars_enabled", False):
+            self._apply_neon_scrollbars_to_editor(editor)
         elapsed = ticket.get("elapsed_seconds", 0) or 0
         sp_id = ticket.get("id")
         if sp_id is not None and sp_id not in self._tab_colors:
@@ -836,6 +861,13 @@ class TechPadTabWidget(QTabWidget):
         """Aligns the editor pane top aura accent border with the active tab color."""
         idx = self.currentIndex()
         accent = self.get_tab_color(idx).name() if idx >= 0 else "#38bdf8"
+        if self.property("detachedTheme") == "light_slate":
+            self.setStyleSheet(
+                "QTabWidget::pane { "
+                f"border: 1px solid #94a3b8; border-top: 2px solid {accent}; background-color: #e4eaf1; "
+                "}"
+            )
+            return
         self.setStyleSheet(
             "QTabWidget::pane { "
             f"border: 1px solid #24324d; border-top: 2px solid {accent}; background-color: #0e1422; "
