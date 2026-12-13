@@ -5,24 +5,30 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Optional
+from typing import Optional, Union
 
 from src.core.paths import get_app_data_dir
-from src.services.ollama_client import OllamaClient
+from src.services.ollama_client import OllamaClient, THINK_BLOCK_RE
+from src.services.tech_tools_service import TechToolsService
+from src.services.ticket_context_builder import (
+    TicketContext,
+    TicketContextBuilder,
+    TicketContextRequest,
+)
 
 _LOCAL_IMAGE_RE = re.compile(
     r"image://local/[0-9a-fA-F-]+(?:\.[a-zA-Z0-9]+)?",
     re.IGNORECASE,
 )
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 
 _SYSTEM_PROMPT = (
     "You are a bilingual IT helpdesk and Microsoft 365 translator. "
     "Translate ONLY the text inside <selection>...</selection> from Quebec French into clear, "
     "concise technical English. Use <context>...</context> strictly for terminology and tone "
     "disambiguation—never translate or repeat context outside <selection>. "
-    "Preserve all UPNs, email addresses, GUIDs, IP addresses, ticket numbers, PowerShell commands, "
-    "URLs, file paths, error codes, and bullet/list formatting verbatim. "
+    "Preserve all tokens in <preserved_tokens>...</preserved_tokens> as well as all UPNs, email "
+    "addresses, GUIDs, IP addresses, ticket numbers, PowerShell commands, URLs, file paths, "
+    "error codes, and bullet/list formatting verbatim. "
     "Return ONLY the translated English text without commentary or quotes."
 )
 
@@ -42,23 +48,31 @@ class TranslationService:
 
     def __init__(
         self,
+        ollama: Optional[OllamaClient] = None,
+        models_dir: Optional[Path] = None,
+        *,
         ollama_url: str = "http://127.0.0.1:11434",
         ollama_model: str = "qwen3.5:4b",
-        models_dir: Optional[Path] = None,
         health_ttl_sec: float = 10.0,
     ) -> None:
-        self.ollama_url = (ollama_url or "http://127.0.0.1:11434").rstrip("/")
-        self.ollama_model = ollama_model or "qwen3.5:4b"
+        if ollama is not None:
+            self._ollama = ollama
+            self.ollama_url = ollama.base_url
+            self.ollama_model = ollama.model
+        else:
+            self.ollama_url = (ollama_url or "http://127.0.0.1:11434").rstrip("/")
+            self.ollama_model = ollama_model or "qwen3.5:4b"
+            self._ollama = OllamaClient(
+                base_url=self.ollama_url,
+                model=self.ollama_model,
+                health_ttl_sec=health_ttl_sec,
+            )
         self.models_dir = (
             Path(models_dir)
             if models_dir is not None
             else (get_app_data_dir() / "models" / "argos")
         )
-        self._ollama = OllamaClient(
-            base_url=self.ollama_url,
-            model=self.ollama_model,
-            health_ttl_sec=health_ttl_sec,
-        )
+        self._context_builder = TicketContextBuilder(TechToolsService)
 
     def is_ollama_online(self, force: bool = False) -> bool:
         """Probes Ollama /api/tags with 0.8s timeout and TTL caching."""
@@ -101,31 +115,25 @@ class TranslationService:
             parts.append("[SELECTED TEXT]")
         return "\n".join(parts)
 
-    def _translate_with_ollama(
+    def _translate_context_with_ollama(
         self,
-        selected_text: str,
+        context: TicketContext,
         *,
-        ticket_title: str = "",
-        ticket_full_text: str = "",
-        selection_start: int = 0,
-        selection_end: int = 0,
         use_context: bool = True,
     ) -> tuple[str, bool]:
-        has_context = bool(use_context and (ticket_title.strip() or ticket_full_text.strip()))
-        if has_context:
-            context_snippet = self._build_context_window(
-                ticket_title,
-                ticket_full_text,
-                selection_start,
-                selection_end,
-                radius=800,
+        window = context.to_translation_window(radius=800) if use_context else ""
+        preserved = context.preserved_tokens()
+        has_context = bool(use_context and (window.strip() or preserved))
+
+        prompt_parts: list[str] = []
+        if use_context and window.strip():
+            prompt_parts.append(f"<context>\n{window}\n</context>")
+        if use_context and preserved:
+            prompt_parts.append(
+                "<preserved_tokens>\n" + "\n".join(preserved) + "\n</preserved_tokens>"
             )
-            user_prompt = (
-                f"<context>\n{context_snippet}\n</context>\n\n"
-                f"<selection>\n{selected_text}\n</selection>"
-            )
-        else:
-            user_prompt = f"<selection>\n{selected_text}\n</selection>"
+        prompt_parts.append(f"<selection>\n{context.selection_text}\n</selection>")
+        user_prompt = "\n\n".join(prompt_parts)
 
         raw = self._ollama.chat(
             _SYSTEM_PROMPT,
@@ -133,7 +141,7 @@ class TranslationService:
             num_ctx=4096,
             temperature=0.1,
         )
-        cleaned = _THINK_BLOCK_RE.sub("", raw or "").strip()
+        cleaned = THINK_BLOCK_RE.sub("", raw or "").strip()
         if not cleaned:
             raise ValueError("Empty translation returned by Ollama")
         return cleaned, has_context
@@ -199,17 +207,48 @@ class TranslationService:
 
     def translate_fr_to_en(
         self,
-        selected_text: str,
+        context_or_text: Union[TicketContext, str, None] = None,
         ticket_title: str = "",
         ticket_full_text: str = "",
         selection_start: int = 0,
         selection_end: int = 0,
         use_context: bool = True,
+        *,
+        context: Optional[TicketContext] = None,
+        selected_text: Optional[str] = None,
     ) -> TranslationResult:
         """Translates French selected text to technical English using Ollama or Argos fallback."""
-        if not selected_text or not selected_text.strip():
+        if context is not None:
+            resolved_ctx = context
+        elif isinstance(context_or_text, TicketContext):
+            resolved_ctx = context_or_text
+        else:
+            raw_selected = (
+                selected_text
+                if selected_text is not None
+                else (context_or_text if isinstance(context_or_text, str) else "")
+            )
+            if not raw_selected or not raw_selected.strip():
+                return TranslationResult(
+                    translated_text=raw_selected,
+                    engine="none",
+                    used_context=False,
+                    elapsed_ms=0,
+                )
+            resolved_ctx = self._context_builder.build(
+                TicketContextRequest(
+                    ticket_id="",
+                    title=ticket_title,
+                    plain_text=ticket_full_text,
+                    selection_text=raw_selected,
+                    selection_start=selection_start,
+                    selection_end=selection_end,
+                )
+            )
+
+        if not resolved_ctx.selection_text or not resolved_ctx.selection_text.strip():
             return TranslationResult(
-                translated_text=selected_text,
+                translated_text=resolved_ctx.selection_text,
                 engine="none",
                 used_context=False,
                 elapsed_ms=0,
@@ -220,12 +259,8 @@ class TranslationService:
         # Tier 1: Local context-aware Ollama
         if self.is_ollama_online():
             try:
-                translated, used_ctx = self._translate_with_ollama(
-                    selected_text,
-                    ticket_title=ticket_title,
-                    ticket_full_text=ticket_full_text,
-                    selection_start=selection_start,
-                    selection_end=selection_end,
+                translated, used_ctx = self._translate_context_with_ollama(
+                    resolved_ctx,
                     use_context=use_context,
                 )
                 elapsed_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
@@ -239,7 +274,7 @@ class TranslationService:
                 self._ollama.mark_offline()
 
         # Tier 2: Offline Python Argos fallback
-        translated = self._translate_with_argos(selected_text)
+        translated = self._translate_with_argos(resolved_ctx.selection_text)
         elapsed_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
         return TranslationResult(
             translated_text=translated,

@@ -2,11 +2,13 @@
 
 import base64
 import html as html_stdlib
+import math
 import uuid
 from datetime import datetime
 from pathlib import Path
 import random
 import re
+import time
 from typing import Dict, Optional, Tuple
 from PySide6.QtCore import (
     QBuffer,
@@ -15,7 +17,9 @@ from PySide6.QtCore import (
     QIODevice,
     QMimeData,
     QPoint,
+    QPointF,
     QRect,
+    QRectF,
     QSignalBlocker,
     Qt,
     QTimer,
@@ -31,9 +35,12 @@ from PySide6.QtGui import (
     QImage,
     QKeyEvent,
     QKeySequence,
+    QLinearGradient,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPen,
+    QRadialGradient,
     QShortcut,
     QTextBlockFormat,
     QTextCharFormat,
@@ -55,9 +62,26 @@ from PySide6.QtWidgets import (
 )
 from src.core.constants import LOCAL_IMAGE_URL_PREFIX
 from src.core.editor_performance import compute_telemetry_debounce_ms
+from src.core.iridescent_fx import (
+    KeystrokePulse,
+    TypingSpark,
+    build_iridescent_gradient_stops,
+    compute_caret_opacity,
+    compute_pulse_state,
+    compute_spark_state,
+    compute_specular_position,
+    spawn_typing_sparks,
+    step_typing_sparks,
+)
 from src.core.kaomoji_bank import format_kaomoji_line, random_single_kaomoji
+from src.core.kaomoji_colorizer import colorize_kaomoji_line, normalize_kaomoji_color_mode
 from src.services.image_service import ImageService
 from src.ui.components.aurora_tooltip import hide_aurora_tooltip, show_aurora_tooltip
+from src.ui.components.neon_scrollbar import (
+    _is_offscreen_qt,
+    install_iridescent_scrollbars,
+    is_global_iridescent_fx_enabled,
+)
 from src.ui.dialogs.resize_image_dialog import ResizeImageDialog
 from src.ui.components.find_replace_bar import FindReplaceBar
 from src.ui.components.selection_mini_bar import SelectionMiniBar
@@ -89,6 +113,8 @@ class TechPadEditor(QTextEdit):
 
     MIN_ZOOM_LEVEL: int = -8
     MAX_ZOOM_LEVEL: int = 25
+    MAX_TYPING_SPARKS: int = 18
+    MAX_KEYSTROKE_PULSES: int = 4
 
     def __init__(self, scratchpad_id: int, image_service: ImageService, parent=None):
         super().__init__(parent)
@@ -108,6 +134,7 @@ class TechPadEditor(QTextEdit):
         self._is_mouse_dragging: bool = False
         self._last_hover_cursor_shape: Optional[Qt.CursorShape] = None
         self._last_hover_tooltip: str = ""
+        self._kaomoji_color_mode: Optional[str] = None
 
         # Coalesce checklist tab-badge scans off keystroke hot paths
         self._checklist_scan_timer = QTimer(self)
@@ -133,12 +160,31 @@ class TechPadEditor(QTextEdit):
         self._resize_aspect_ratio: float = 1.0
 
         self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        install_iridescent_scrollbars(
+            self,
+            vertical_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+            horizontal_policy=Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+        )
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.viewport().installEventFilter(self)
         self.textChanged.connect(self._on_text_changed)
         self.cursorPositionChanged.connect(self._on_cursor_or_focus)
+
+        # Iridescent Shining Caret state & dirty-rect animation timer
+        self._caret_phase: float = 0.0
+        self._last_caret_activity_ts: float = time.monotonic()
+        self._last_caret_dirty_rect: QRect = QRect()
+        self._typing_sparks: list[TypingSpark] = []
+        self._keystroke_pulses: list[KeystrokePulse] = []
+        self._last_spark_dirty_rect: QRect = QRect()
+        self._iridescent_caret_enabled: bool = False
+        self._caret_anim_timer = QTimer(self)
+        self._caret_anim_timer.setInterval(33)
+        self._caret_anim_timer.timeout.connect(self._on_caret_anim_tick)
+        self.set_iridescent_caret_enabled(
+            is_global_iridescent_fx_enabled() and not _is_offscreen_qt()
+        )
 
         # In-Note Floating Find & Replace Bar
         self._find_in_progress: bool = False
@@ -231,7 +277,309 @@ class TechPadEditor(QTextEdit):
         self.hide_selection_mini_bar()
         super().wheelEvent(event)
 
+    # -- Iridescent Shining Caret Lifecycle & Dirty-Rect Repaint -----------------
+    def is_iridescent_caret_enabled(self) -> bool:
+        """Returns whether the custom animated iridescent caret is enabled."""
+        return self._iridescent_caret_enabled
+
+    def set_iridescent_caret_enabled(self, enabled: bool) -> None:
+        """Toggles the custom iridescent caret and suppresses/restores native cursorWidth."""
+        self._iridescent_caret_enabled = bool(enabled)
+        self.setCursorWidth(0 if self._iridescent_caret_enabled else 2)
+        if self._iridescent_caret_enabled:
+            self._last_caret_activity_ts = time.monotonic()
+            self._sync_caret_timer_state()
+            self._request_caret_repaint()
+        else:
+            self.stop_caret_animation()
+
+    def stop_caret_animation(self) -> None:
+        """Stops the caret timer immediately, clears active sparks, and invalidates local dirty rect."""
+        if hasattr(self, "_caret_anim_timer"):
+            self._caret_anim_timer.stop()
+        self.clear_typing_sparks()
+        self._request_caret_repaint()
+
+    def clear_typing_sparks(self) -> None:
+        """Clears active typing sparks and keystroke pulses immediately."""
+        if hasattr(self, "_typing_sparks"):
+            self._typing_sparks.clear()
+        if hasattr(self, "_keystroke_pulses"):
+            self._keystroke_pulses.clear()
+        prev_spark = getattr(self, "_last_spark_dirty_rect", QRect())
+        if not prev_spark.isEmpty():
+            self.viewport().update(prev_spark)
+        self._last_spark_dirty_rect = QRect()
+
+    @staticmethod
+    def _is_spark_trigger_key(event: QKeyEvent) -> bool:
+        """True only for actual text-editing keystrokes (ignores Ctrl/Alt/Meta shortcuts and arrows)."""
+        mods = event.modifiers()
+        if mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            return False
+        if event.key() in (
+            Qt.Key_Return,
+            Qt.Key_Enter,
+            Qt.Key_Space,
+            Qt.Key_Backspace,
+            Qt.Key_Delete,
+        ):
+            return True
+        text = event.text()
+        return bool(text) and any(ch.isprintable() for ch in text)
+
+    def _emit_typing_spark(self) -> None:
+        """Spawns capped keystroke aura and prism micro-sparks around the current caret."""
+        if (
+            not getattr(self, "_iridescent_caret_enabled", False)
+            or self.isReadOnly()
+            or _is_offscreen_qt()
+        ):
+            return
+        cr = self.cursorRect()
+        if cr.isNull() or cr.height() <= 0:
+            return
+        now = time.monotonic()
+        self._typing_sparks, self._keystroke_pulses = step_typing_sparks(
+            self._typing_sparks, self._keystroke_pulses, now
+        )
+        cx = float(cr.left()) + 1.25
+        cy = float(cr.top()) + float(max(12, cr.height())) * 0.5
+        pulse, sparks = spawn_typing_sparks(cx, cy, self._caret_phase, now, count=3)
+        self._keystroke_pulses.append(pulse)
+        self._typing_sparks.extend(sparks)
+        if len(self._keystroke_pulses) > self.MAX_KEYSTROKE_PULSES:
+            self._keystroke_pulses = self._keystroke_pulses[-self.MAX_KEYSTROKE_PULSES :]
+        if len(self._typing_sparks) > self.MAX_TYPING_SPARKS:
+            self._typing_sparks = self._typing_sparks[-self.MAX_TYPING_SPARKS :]
+        self._request_caret_repaint()
+
+    def setReadOnly(self, ro: bool) -> None:
+        super().setReadOnly(ro)
+        if hasattr(self, "_caret_anim_timer"):
+            self._sync_caret_timer_state()
+
+    def _compute_caret_dirty_rect(self) -> QRect:
+        cr = self.cursorRect()
+        if cr.isNull() or cr.height() <= 0:
+            return QRect()
+        return QRect(
+            cr.left(),
+            cr.top(),
+            max(3, cr.width()),
+            max(12, cr.height()),
+        ).adjusted(-8, -8, 8, 8)
+
+    def _compute_spark_dirty_rect(self, now: Optional[float] = None) -> QRect:
+        sparks = getattr(self, "_typing_sparks", ())
+        pulses = getattr(self, "_keystroke_pulses", ())
+        if not sparks and not pulses:
+            return QRect()
+        ts = time.monotonic() if now is None else now
+        bounds = QRectF()
+        for pulse in pulses:
+            rad, alpha = compute_pulse_state(pulse, ts)
+            if alpha <= 0.0:
+                continue
+            r = QRectF(pulse.x - rad, pulse.y - rad, rad * 2.0, rad * 2.0)
+            bounds = r if bounds.isEmpty() else bounds.united(r)
+        for spark in sparks:
+            sx, sy, dr, alpha = compute_spark_state(spark, ts)
+            if alpha <= 0.0 or dr <= 0.0:
+                continue
+            pad = dr * 2.2
+            r = QRectF(sx - pad, sy - pad, pad * 2.0, pad * 2.0)
+            bounds = r if bounds.isEmpty() else bounds.united(r)
+        if bounds.isEmpty():
+            return QRect()
+        return bounds.adjusted(-20.0, -20.0, 20.0, 20.0).toAlignedRect()
+
+    def _request_caret_repaint(self) -> None:
+        now = time.monotonic()
+        cur_caret = self._compute_caret_dirty_rect()
+        prev_caret = getattr(self, "_last_caret_dirty_rect", QRect())
+        cur_spark = self._compute_spark_dirty_rect(now)
+        prev_spark = getattr(self, "_last_spark_dirty_rect", QRect())
+
+        dirty = QRect()
+        for rect in (prev_caret, cur_caret, prev_spark, cur_spark):
+            if not rect.isEmpty():
+                dirty = rect if dirty.isEmpty() else dirty.united(rect)
+
+        self._last_caret_dirty_rect = cur_caret
+        self._last_spark_dirty_rect = cur_spark
+        if not dirty.isEmpty():
+            self.viewport().update(dirty)
+
+    def _mark_caret_activity(self) -> None:
+        self._last_caret_activity_ts = time.monotonic()
+        if getattr(self, "_iridescent_caret_enabled", False):
+            self._request_caret_repaint()
+
+    def _sync_caret_timer_state(self) -> None:
+        if not hasattr(self, "_caret_anim_timer"):
+            return
+        win = self.window()
+        win_ok = win is None or (win.isVisible() and not win.isMinimized())
+        want = (
+            self._iridescent_caret_enabled
+            and not self.isReadOnly()
+            and self.hasFocus()
+            and self.isVisible()
+            and win_ok
+            and not _is_offscreen_qt()
+        )
+        if want:
+            if not self._caret_anim_timer.isActive():
+                self._caret_anim_timer.start()
+        else:
+            if self._caret_anim_timer.isActive():
+                self._caret_anim_timer.stop()
+
+    def _on_caret_anim_tick(self) -> None:
+        win = self.window()
+        win_ok = win is None or (win.isVisible() and not win.isMinimized())
+        if not (
+            self._iridescent_caret_enabled
+            and not self.isReadOnly()
+            and self.hasFocus()
+            and self.isVisible()
+            and win_ok
+            and not _is_offscreen_qt()
+        ):
+            self._caret_anim_timer.stop()
+            return
+        now = time.monotonic()
+        self._typing_sparks, self._keystroke_pulses = step_typing_sparks(
+            self._typing_sparks, self._keystroke_pulses, now
+        )
+        self._caret_phase = (self._caret_phase + 0.014) % 1.0
+        self._request_caret_repaint()
+
+    def _paint_iridescent_caret(self, event) -> None:
+        if (
+            not getattr(self, "_iridescent_caret_enabled", False)
+            or self.isReadOnly()
+            or not self.hasFocus()
+            or not self.isVisible()
+            or self.textCursor().hasSelection()
+        ):
+            return
+
+        cr = self.cursorRect()
+        if cr.isNull() or cr.height() <= 0:
+            return
+
+        now = time.monotonic()
+        self._typing_sparks, self._keystroke_pulses = step_typing_sparks(
+            self._typing_sparks, self._keystroke_pulses, now
+        )
+
+        core_rect = QRectF(
+            max(0.0, float(cr.left())),
+            float(cr.top()),
+            2.5,
+            float(max(12, cr.height())),
+        )
+        bounds_rect = core_rect.adjusted(-8.0, -8.0, 8.0, 8.0).toAlignedRect()
+        spark_rect = self._compute_spark_dirty_rect(now)
+        paint_bounds = bounds_rect if spark_rect.isEmpty() else bounds_rect.united(spark_rect)
+        if event is not None and not event.rect().isEmpty() and not event.rect().intersects(paint_bounds):
+            return
+
+        idle_s = max(0.0, now - self._last_caret_activity_ts)
+        pulse_phase = ((idle_s - 0.45) / 1.4) % 1.0 if idle_s >= 0.45 else 0.0
+        opacity = compute_caret_opacity(idle_s, pulse_phase)
+        stops = build_iridescent_gradient_stops(self._caret_phase, stop_count=5)
+
+        def _make_vert_grad(target: QRectF, alpha_scale: float) -> QLinearGradient:
+            grad = QLinearGradient(target.topLeft(), target.bottomLeft())
+            a = max(0, min(255, int(round(alpha_scale * opacity))))
+            for pos, (r, g, b) in stops:
+                grad.setColorAt(pos, QColor(r, g, b, a))
+            return grad
+
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+
+        # Layer 0: Subtle Keystroke Aura & Prism Micro-Sparks underneath caret
+        for pulse in self._keystroke_pulses:
+            rad, p_alpha = compute_pulse_state(pulse, now)
+            if p_alpha <= 0.005:
+                continue
+            r, g, b = pulse.rgb
+            center = QPointF(pulse.x, pulse.y)
+            p_grad = QRadialGradient(center, rad)
+            p_grad.setColorAt(0.0, QColor(r, g, b, int(round(255.0 * p_alpha))))
+            p_grad.setColorAt(0.55, QColor(r, g, b, int(round(120.0 * p_alpha))))
+            p_grad.setColorAt(1.0, QColor(r, g, b, 0))
+            painter.setBrush(p_grad)
+            painter.drawEllipse(center, rad, rad)
+
+        for spark in self._typing_sparks:
+            sx, sy, dr, s_alpha = compute_spark_state(spark, now)
+            if s_alpha <= 0.005 or dr <= 0.05:
+                continue
+            r, g, b = spark.rgb
+            center = QPointF(sx, sy)
+            glow_r = dr * 2.2
+            s_grad = QRadialGradient(center, glow_r)
+            s_grad.setColorAt(0.0, QColor(r, g, b, int(round(115.0 * s_alpha))))
+            s_grad.setColorAt(1.0, QColor(r, g, b, 0))
+            painter.setBrush(s_grad)
+            painter.drawEllipse(center, glow_r, glow_r)
+
+            painter.setBrush(QColor(r, g, b, int(round(235.0 * s_alpha))))
+            painter.drawEllipse(center, dr, dr)
+
+            glint_r = max(0.5, dr * 0.45)
+            painter.setBrush(QColor(255, 255, 255, int(round(190.0 * s_alpha))))
+            painter.drawEllipse(center, glint_r, glint_r)
+
+        # Layer 1: Outer Halo
+        halo_rect = core_rect.adjusted(-3.0, -2.0, 3.0, 2.0)
+        halo_path = QPainterPath()
+        halo_path.addRoundedRect(halo_rect, halo_rect.width() / 2.0, halo_rect.width() / 2.0)
+        painter.fillPath(halo_path, _make_vert_grad(halo_rect, 42.0))
+
+        # Layer 2: Inner Glow
+        glow_rect = core_rect.adjusted(-1.0, -1.0, 1.0, 1.0)
+        glow_path = QPainterPath()
+        glow_path.addRoundedRect(glow_rect, glow_rect.width() / 2.0, glow_rect.width() / 2.0)
+        painter.fillPath(glow_path, _make_vert_grad(glow_rect, 110.0))
+
+        # Layer 3: Core Prism Beam
+        core_path = QPainterPath()
+        core_radius = core_rect.width() / 2.0
+        core_path.addRoundedRect(core_rect, core_radius, core_radius)
+        painter.fillPath(core_path, _make_vert_grad(core_rect, 255.0))
+
+        # Layer 4: Travelling Specular Shine clipped to core pill
+        painter.save()
+        painter.setClipPath(core_path)
+        spec_pos = compute_specular_position(self._caret_phase)
+        spec_grad = QLinearGradient(core_rect.topLeft(), core_rect.bottomLeft())
+        band = 0.20
+        low = max(0.0, spec_pos - band)
+        high = min(1.0, spec_pos + band)
+        shine_alpha = max(0, min(255, int(round(215.0 * opacity))))
+        spec_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
+        if low > 0.0:
+            spec_grad.setColorAt(low, QColor(255, 255, 255, 0))
+        spec_grad.setColorAt(spec_pos, QColor(255, 255, 255, shine_alpha))
+        if high < 1.0:
+            spec_grad.setColorAt(high, QColor(255, 255, 255, 0))
+        spec_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillRect(core_rect, spec_grad)
+        painter.restore()
+
+        painter.end()
+        self._last_caret_dirty_rect = self._compute_caret_dirty_rect()
+        self._last_spark_dirty_rect = self._compute_spark_dirty_rect(now)
+
     def _on_cursor_or_focus(self) -> None:
+        self._mark_caret_activity()
         if self._is_at_anchor_right_boundary(self.textCursor()):
             self._reset_anchor_format()
         if getattr(self, "_find_in_progress", False):
@@ -263,6 +611,7 @@ class TechPadEditor(QTextEdit):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.sync_document_width()
+        self._sync_caret_timer_state()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -941,6 +1290,8 @@ class TechPadEditor(QTextEdit):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         """Handles browser-style tab shortcuts and auto-formats typed URLs."""
+        self._last_caret_activity_ts = time.monotonic()
+        should_spark = self._is_spark_trigger_key(event)
         mods = event.modifiers()
         has_ctrl = bool(mods & Qt.ControlModifier)
         has_shift = bool(mods & Qt.ShiftModifier)
@@ -967,6 +1318,8 @@ class TechPadEditor(QTextEdit):
                 c.removeSelectedText()
                 self._selected_image_pos = None
                 self.viewport().update()
+                if should_spark:
+                    self._emit_typing_spark()
                 event.accept()
                 return
             elif not has_ctrl and not bool(mods & Qt.AltModifier):
@@ -1050,6 +1403,8 @@ class TechPadEditor(QTextEdit):
                 trigger_char = self._match_auto_divider_char(cur_cursor.block().text())
                 if trigger_char is not None:
                     self._insert_auto_divider(trigger_char)
+                    if should_spark:
+                        self._emit_typing_spark()
                     event.accept()
                     return
 
@@ -1066,6 +1421,8 @@ class TechPadEditor(QTextEdit):
                 cursor.removeSelectedText()
                 cursor.endEditBlock()
                 self.setTextCursor(cursor)
+                if should_spark:
+                    self._emit_typing_spark()
                 event.accept()
                 self._emit_checklist_stats()
                 return
@@ -1073,6 +1430,8 @@ class TechPadEditor(QTextEdit):
                 # Checklist line with text: continue checklist on next line
                 super().keyPressEvent(event)
                 self.insert_checklist_item()
+                if should_spark:
+                    self._emit_typing_spark()
                 event.accept()
                 return
 
@@ -1096,11 +1455,26 @@ class TechPadEditor(QTextEdit):
                 finally:
                     self._is_formatting = False
                 self._on_text_changed()
+                if should_spark:
+                    self._emit_typing_spark()
                 return
             self._auto_link_preceding_word(on_enter=False)
 
         elif event.key() in (Qt.Key_Return, Qt.Key_Enter):
             self._auto_link_preceding_word(on_enter=True)
+        elif event.key() in (Qt.Key_Backspace, Qt.Key_Delete):
+            cur = self.textCursor()
+            if cur.block().text() == "" and (
+                self.currentCharFormat().hasProperty(QTextCharFormat.ForegroundBrush)
+                or cur.charFormat().hasProperty(QTextCharFormat.ForegroundBrush)
+            ):
+                normal_fmt = self._default_body_char_format()
+                cur.setCharFormat(normal_fmt)
+                self.setTextCursor(cur)
+                self.setCurrentCharFormat(normal_fmt)
+
+        if should_spark:
+            self._emit_typing_spark()
 
     def _auto_link_preceding_word(self, *, on_enter: bool = False) -> None:
         """Links a bare URL immediately preceding Space or Enter in-place without moving the active caret."""
@@ -1171,16 +1545,34 @@ class TechPadEditor(QTextEdit):
         fmt.setFontWeight(QFont.Normal)
         fmt.setFontItalic(False)
         fmt.setFontUnderline(False)
+        fmt.clearForeground()
+        fmt.clearBackground()
         return fmt
+
+    def set_kaomoji_color_mode(self, mode: Optional[str]) -> None:
+        """Sets an explicit default Kaomoji color mode override for this editor."""
+        self._kaomoji_color_mode = None if mode is None else normalize_kaomoji_color_mode(mode)
+
+    def _resolve_kaomoji_color_mode(self, color_mode: Optional[str]) -> str:
+        if color_mode is not None:
+            return normalize_kaomoji_color_mode(color_mode)
+        if self._kaomoji_color_mode is not None:
+            return normalize_kaomoji_color_mode(self._kaomoji_color_mode)
+        if (win := self.window()) is not None and hasattr(win, "get_kaomoji_color_mode"):
+            return normalize_kaomoji_color_mode(win.get_kaomoji_color_mode())
+        return normalize_kaomoji_color_mode(None)
 
     def insert_random_kaomoji_line(
         self,
         *,
         single: bool = False,
+        color_mode: Optional[str] = None,
         rng: Optional[random.Random] = None,
     ) -> str:
-        """Inserts a random kaomoji line (or single kaomoji) safely in one undo step."""
+        """Inserts a colorized random kaomoji line (or single kaomoji) safely in one undo step."""
         text = random_single_kaomoji(rng=rng) if single else format_kaomoji_line(rng=rng)
+        resolved_mode = self._resolve_kaomoji_color_mode(color_mode)
+        colored_html = colorize_kaomoji_line(text, mode=resolved_mode, rng=rng)
         normal_fmt = self._default_body_char_format()
         cursor = self.textCursor()
 
@@ -1193,9 +1585,10 @@ class TechPadEditor(QTextEdit):
                 if not single and cursor.block().text().strip():
                     cursor.insertBlock(QTextBlockFormat(), normal_fmt)
                 cursor.setCharFormat(normal_fmt)
-                cursor.insertText(text, normal_fmt)
+                cursor.insertHtml(colored_html)
                 if not single and cursor.atBlockEnd():
                     cursor.insertBlock(QTextBlockFormat(), normal_fmt)
+                cursor.setCharFormat(normal_fmt)
                 cursor.endEditBlock()
             self.setTextCursor(cursor)
             self.setCurrentCharFormat(normal_fmt)
@@ -1633,6 +2026,7 @@ class TechPadEditor(QTextEdit):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self.setFocus()
+        self._mark_caret_activity()
         self.editor_focused.emit(self.scratchpad_id)
         if event.button() == Qt.LeftButton:
             # 1. Check if clicking on the resize handle of an already selected image
@@ -1786,27 +2180,36 @@ class TechPadEditor(QTextEdit):
 
                 painter.end()
 
+        self._paint_iridescent_caret(event)
+
     def focusInEvent(self, event) -> None:
         """Notifies main window when this editor receives focus for active tracking."""
         super().focusInEvent(event)
         self.setFocus()
+        self._last_caret_activity_ts = time.monotonic()
+        self._sync_caret_timer_state()
+        self._request_caret_repaint()
         self.editor_focused.emit(self.scratchpad_id)
 
     def focusOutEvent(self, event) -> None:
         self.hide_selection_mini_bar()
+        self.stop_caret_animation()
         super().focusOutEvent(event)
 
     def hideEvent(self, event) -> None:
         self.hide_selection_mini_bar()
+        self.stop_caret_animation()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
         self.hide_selection_mini_bar()
+        self.stop_caret_animation()
         super().closeEvent(event)
 
     def scrollContentsBy(self, dx: int, dy: int) -> None:
         self.hide_selection_mini_bar()
         super().scrollContentsBy(dx, dy)
+        self._request_caret_repaint()
 
     @property
     def selection_mini_bar(self) -> SelectionMiniBar:

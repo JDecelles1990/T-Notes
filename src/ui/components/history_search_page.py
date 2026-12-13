@@ -6,16 +6,14 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 import html
 import re
-import sqlite3
 import sys
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 import unicodedata
 
 from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout,
     QColor,
-    QFont,
     QGuiApplication,
     QKeySequence,
     QShortcut,
@@ -24,21 +22,17 @@ from PySide6.QtGui import (
     QTextDocument,
 )
 from PySide6.QtWidgets import (
-    QApplication,
-    QColorDialog,
     QComboBox,
     QDialog,
-    QFileDialog,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMenu,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStyle,
     QStyledItemDelegate,
@@ -49,11 +43,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.constants import LOG_BADGES, TICKET_SKELETONS
 from src.database.history_fts import (
     HistorySearchResult,
     _get_main_db_file,
-    _table_exists,
     get_history_ticket,
     get_ticket_taxonomy,
     list_history_clients,
@@ -62,14 +54,20 @@ from src.database.history_fts import (
     search_history,
 )
 from src.database.semantic_search import (
+    DatabaseError,
     EmbeddingIndexWorker,
     EmbeddingProvider,
     OllamaEmbeddingProvider,
     QueryEmbeddingWorker,
     get_semantic_settings,
+    has_indexed_embeddings,
     search_history_hybrid,
 )
+from src.services.snippet_sanitizer import sanitize_snippet_html
+from src.ui.components.active_ticket_sidebar import ActiveTicketSidebar
+from src.ui.components.auto_width_combo import AutoWidthComboBox
 from src.ui.components.editor import TechPadEditor
+from src.ui.components.flow_layout import FlowLayout
 from src.ui.components.neon_scrollbar import install_neon_scrollbars
 from src.ui.components.panel_transition import PanelWidthTransition
 from src.ui.dialogs.archive_taxonomy_dialog import (
@@ -77,13 +75,16 @@ from src.ui.dialogs.archive_taxonomy_dialog import (
     persist_taxonomy_assignments,
 )
 from src.ui.dialogs.semantic_settings_dialog import SemanticSettingsDialog
-from src.ui.m365.launcher_widget import HoverToolButton
 
 # Expose as top-level `history_search_page` as well so direct imports work identically.
 sys.modules.setdefault("history_search_page", sys.modules[__name__])
 
 _RESULT_ROLE = Qt.ItemDataRole.UserRole + 1
 _QUERY_TOKEN_RE = re.compile(r'"([^"]+)"|(\S+)')
+_RAW_SNIPPET_HTML_RE = re.compile(
+    r"<(?!/?b\b)(?:!DOCTYPE|head|style|script|p|div|span|img|a|br|hr|ul|ol|li|table|tr|td|th|font|html|body)\b",
+    re.IGNORECASE,
+)
 
 
 def _extract_highlight_terms(raw_query: str) -> list[str]:
@@ -146,7 +147,12 @@ class HistoryItemDelegate(QStyledItemDelegate):
             )
         header_meta = f"{html.escape(result.ticket_number)}{client_part}{match_badge}"
         title_safe = html.escape(result.title or "(Untitled)")
-        snippet_safe = result.snippet_html or ""
+        raw_snippet = result.snippet_html or ""
+        if _RAW_SNIPPET_HTML_RE.search(raw_snippet):
+            marked = raw_snippet.replace("<b>", "\x01").replace("</b>", "\x02")
+            snippet_safe = sanitize_snippet_html(marked, start_marker="\x01", end_marker="\x02", max_len=160)
+        else:
+            snippet_safe = raw_snippet
 
         tax_badges_html = ""
         if getattr(result, "taxonomy_slugs", ()):
@@ -238,7 +244,7 @@ class HistorySearchPage(QWidget):
 
     def __init__(
         self,
-        get_conn: Callable[[], sqlite3.Connection],
+        get_conn: Callable[[], Any],
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -248,12 +254,8 @@ class HistorySearchPage(QWidget):
         self._current_ticket: dict[str, str | int] | None = None
         self.scratchpad_service = None
         self.image_service = None
-        self._stopwatch = None
         self._active_editor: TechPadEditor | None = None
-        self._synced_source_editor: TechPadEditor | None = None
-        self._syncing_active_editor: bool = False
         self._current_ticket_number = ""
-        self.ticket_editor: TechPadEditor | None = None
         self._taxonomy_labels: dict[str, str] = {}
         self._embedding_provider: EmbeddingProvider | None = None
         self._index_worker: EmbeddingIndexWorker | None = None
@@ -276,78 +278,105 @@ class HistorySearchPage(QWidget):
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(8)
 
-        # --- Top Filter Bar ---
-        filter_bar = QHBoxLayout()
-        filter_bar.setSpacing(8)
+        # --- 2-Row Filter Header (Row 1: Search & Mode, Row 2: Wrapping Filter Dropdowns) ---
+        self.filter_header = QWidget(self)
+        header_layout = QVBoxLayout(self.filter_header)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(6)
+
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(8)
 
         self.back_btn = QPushButton("← Active Tickets")
+        self.back_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.back_btn.setToolTip("Return to active workspace (Esc)")
 
         self.search_input = QLineEdit()
+        self.search_input.setMinimumWidth(220)
         self.search_input.setPlaceholderText(
             'Search archived tickets (e.g. INC-40219, vpn, "blue screen")...'
         )
         self.search_input.setClearButtonEnabled(True)
         self.search_input.installEventFilter(self)
 
-        self.client_combo = QComboBox()
-        self.client_combo.setMinimumWidth(120)
-        self.client_combo.addItem("All Clients", None)
-        self.client_combo.setToolTip("Filter archived tickets by Client / Company")
+        self.mode_combo = AutoWidthComboBox()
+        self.mode_combo.setMinimumWidth(88)
+        self.mode_combo.addItem("Exact", "exact")
+        self.mode_combo.addItem("Smart", "smart")
+        self.mode_combo.setBaseToolTip("Search mode: Exact FTS5 or Smart Hybrid FTS5 + Embeddings")
 
-        self.date_combo = QComboBox()
+        self.semantic_btn = QPushButton("⚙ Semantic")
+        self.semantic_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.semantic_btn.setToolTip("Configure local Ollama semantic search & background indexing")
+
+        self.count_label = QLabel("")
+        self.count_label.setMinimumWidth(84)
+        self.count_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        search_row.addWidget(self.back_btn)
+        search_row.addWidget(self.search_input, stretch=1)
+        search_row.addWidget(self.mode_combo)
+        search_row.addWidget(self.semantic_btn)
+        search_row.addWidget(self.count_label)
+        header_layout.addLayout(search_row)
+
+        self.filter_row_widget = QWidget(self.filter_header)
+        row_policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        row_policy.setHeightForWidth(True)
+        self.filter_row_widget.setSizePolicy(row_policy)
+        filter_flow = FlowLayout(self.filter_row_widget, margin=0, h_spacing=8, v_spacing=6)
+
+        self.client_combo = AutoWidthComboBox()
+        self.client_combo.setMinimumWidth(125)
+        self.client_combo.addItem("All Clients", None)
+        self.client_combo.setBaseToolTip("Filter archived tickets by Client / Company")
+
+        self.date_combo = AutoWidthComboBox()
+        self.date_combo.setMinimumWidth(110)
         self.date_combo.addItem("All Time", None)
         self.date_combo.addItem("Last 7 Days", 7)
         self.date_combo.addItem("Last 30 Days", 30)
         self.date_combo.addItem("Last 90 Days", 90)
-        self.date_combo.setToolTip("Filter by archive date window")
+        self.date_combo.setBaseToolTip("Filter by archive date window")
 
-        self.domain_combo = QComboBox()
+        self.domain_combo = AutoWidthComboBox()
+        self.domain_combo.setMinimumWidth(130)
         self.domain_combo.addItem("All Domains", None)
-        self.domain_combo.setToolTip("Filter by Technical Domain")
+        self.domain_combo.setBaseToolTip("Filter by Technical Domain")
 
-        self.symptom_combo = QComboBox()
+        self.symptom_combo = AutoWidthComboBox()
+        self.symptom_combo.setMinimumWidth(130)
         self.symptom_combo.addItem("All Symptoms", None)
-        self.symptom_combo.setToolTip("Filter by Symptom")
+        self.symptom_combo.setBaseToolTip("Filter by Symptom")
 
-        self.resolution_combo = QComboBox()
+        self.resolution_combo = AutoWidthComboBox()
+        self.resolution_combo.setMinimumWidth(135)
         self.resolution_combo.addItem("All Resolutions", None)
-        self.resolution_combo.setToolTip("Filter by Resolution")
+        self.resolution_combo.setBaseToolTip("Filter by Resolution")
 
-        for combo in (self.client_combo, self.domain_combo, self.symptom_combo, self.resolution_combo):
-            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(11)
-            combo.setMaximumWidth(175)
-
-        self.sort_combo = QComboBox()
+        self.sort_combo = AutoWidthComboBox()
+        self.sort_combo.setMinimumWidth(135)
         self.sort_combo.addItem("Relevance", "relevance")
         self.sort_combo.addItem("Newest Archived", "date")
-        self.sort_combo.setToolTip("Sort results by BM25 relevance or newest archive date")
+        self.sort_combo.setBaseToolTip("Sort results by BM25 relevance or newest archive date")
 
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Exact", "exact")
-        self.mode_combo.addItem("Smart", "smart")
-        self.mode_combo.setToolTip("Search mode: Exact FTS5 or Smart Hybrid FTS5 + Embeddings")
+        for combo in (
+            self.client_combo,
+            self.date_combo,
+            self.domain_combo,
+            self.symptom_combo,
+            self.resolution_combo,
+            self.sort_combo,
+        ):
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(10)
+            combo.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            filter_flow.addWidget(combo)
 
-        self.semantic_btn = QPushButton("⚙ Semantic")
-        self.semantic_btn.setToolTip("Configure local Ollama semantic search & background indexing")
-
-        self.count_label = QLabel("")
-        self.count_label.setMinimumWidth(90)
-        self.count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
-        filter_bar.addWidget(self.back_btn)
-        filter_bar.addWidget(self.search_input, stretch=1)
-        filter_bar.addWidget(self.client_combo)
-        filter_bar.addWidget(self.date_combo)
-        filter_bar.addWidget(self.domain_combo)
-        filter_bar.addWidget(self.symptom_combo)
-        filter_bar.addWidget(self.resolution_combo)
-        filter_bar.addWidget(self.sort_combo)
-        filter_bar.addWidget(self.mode_combo)
-        filter_bar.addWidget(self.semantic_btn)
-        filter_bar.addWidget(self.count_label)
-        root.addLayout(filter_bar)
+        header_layout.addWidget(self.filter_row_widget)
+        root.addWidget(self.filter_header)
 
         # --- Master-Detail Splitter ---
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -417,7 +446,11 @@ class HistorySearchPage(QWidget):
         self.preview_edit = QPlainTextEdit()
         self.preview_edit.setReadOnly(True)
         self.preview_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        self.preview_edit.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        install_neon_scrollbars(
+            self.preview_edit,
+            horizontal_policy=Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+            vertical_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+        )
         self.preview_edit.setPlaceholderText("Ticket notes preview...")
 
         right_layout.addWidget(self.meta_label)
@@ -438,191 +471,49 @@ class HistorySearchPage(QWidget):
         self.ticket_panel_toggle.setChecked(False)
         self.ticket_panel_toggle.setVisible(False)
 
-        # Far-Right Pane: Active Ticket Sidebar (shared QTextDocument with live ticket)
-        self.ticket_sidebar = QGroupBox("Active Ticket Notes", self.splitter)
-        self.ticket_sidebar.setMinimumWidth(240)
-        self._sidebar_layout = QVBoxLayout(self.ticket_sidebar)
-        self._sidebar_layout.setContentsMargins(6, 10, 6, 6)
-        self._sidebar_layout.setSpacing(4)
-
-        self.ticket_header_card = QWidget(self.ticket_sidebar)
-        self.ticket_header_card.setObjectName("ticketHeaderCard")
-        self.ticket_header_card.setStyleSheet("""
-            QWidget#ticketHeaderCard {
-                background-color: rgba(18, 27, 46, 0.68);
-                border: 1px solid rgba(56, 189, 248, 0.28);
-                border-radius: 4px;
-            }
-        """)
-        header_card_layout = QVBoxLayout(self.ticket_header_card)
-        header_card_layout.setContentsMargins(6, 6, 6, 6)
-        header_card_layout.setSpacing(4)
-
-        id_client_row = QHBoxLayout()
-        id_client_row.setContentsMargins(0, 0, 0, 0)
-        id_client_row.setSpacing(4)
-
-        self.lbl_ticket_id = QLabel("#INC-000", self.ticket_header_card)
-        self.lbl_ticket_id.setStyleSheet(
-            "font-weight: bold; font-size: 11px; color: #58a6ff; "
-            "background-color: #161b22; border: 1px solid #30363d; "
-            "border-radius: 3px; padding: 1px 5px;"
+        # Far-Right Pane: Shared Active Ticket Sidebar
+        self.ticket_sidebar = ActiveTicketSidebar(
+            parent=self.splitter,
+            image_service=self.image_service,
+            scratchpad_service=self.scratchpad_service,
+            min_width=240,
+            show_close_button=True,
+            lazy_editor=True,
+            header_card_style="""
+                QWidget#ticketHeaderCard {
+                    background-color: rgba(18, 27, 46, 0.68);
+                    border: 1px solid rgba(56, 189, 248, 0.28);
+                    border-radius: 4px;
+                }
+            """,
         )
-        id_client_row.addWidget(self.lbl_ticket_id)
+        self.ticket_sidebar.close_requested.connect(lambda: self.ticket_panel_toggle.setChecked(False))
+        self.ticket_sidebar.note_modified.connect(self.note_modified.emit)
+        self.ticket_sidebar.save_requested.connect(self.save_requested.emit)
+        self.ticket_sidebar.status_message_requested.connect(self.status_message_requested.emit)
+        self.ticket_sidebar.send_default_email_requested.connect(self.send_default_email_requested.emit)
 
-        self.lbl_ticket_client = QLabel("Client: N/A", self.ticket_header_card)
-        self.lbl_ticket_client.setStyleSheet("color: #8b949e; font-size: 11px;")
-        id_client_row.addWidget(self.lbl_ticket_client)
-        id_client_row.addStretch(1)
-
-        corner_btn_style = """
-            QToolButton {
-                background-color: #161b22; border: 1px solid #30363d; border-radius: 3px;
-                color: #c9d1d9; font-family: 'Segoe UI Symbol', 'Segoe UI Emoji', Consolas, sans-serif;
-                font-size: 11px; font-weight: bold; padding: 1px 2px;
-            }
-            QToolButton:hover { background-color: #30363d; border-color: #58a6ff; color: #ffffff; }
-            QToolButton:pressed { background-color: #1f6feb; color: #ffffff; }
-            QToolButton::menu-indicator { image: none; width: 0px; }
-        """
-
-        self.btn_template = QToolButton(self.ticket_header_card)
-        self.btn_template.setText("🗒️")
-        self.btn_template.setFixedSize(26, 22)
-        self.btn_template.setPopupMode(QToolButton.InstantPopup)
-        self.btn_template.setToolTip("Insert Structured Ticket Template (Ctrl+Alt+S)")
-        self.btn_template.setStyleSheet(corner_btn_style)
-        template_menu = QMenu(self.btn_template)
-        for name in TICKET_SKELETONS.keys():
-            act = template_menu.addAction(name)
-            act.triggered.connect(lambda checked=False, n=name: self._insert_template(n))
-        self.btn_template.setMenu(template_menu)
-        id_client_row.addWidget(self.btn_template)
-
-        self.btn_copy_note = QToolButton(self.ticket_header_card)
-        self.btn_copy_note.setText("📋")
-        self.btn_copy_note.setFixedSize(26, 22)
-        self.btn_copy_note.setPopupMode(QToolButton.MenuButtonPopup)
-        self.btn_copy_note.setToolTip("Copy Note: Click to copy rich note (Ctrl+Shift+C), or open menu for clean PSA export (Ctrl+Alt+N)")
-        self.btn_copy_note.setStyleSheet(corner_btn_style)
-        copy_menu = QMenu(self.btn_copy_note)
-        act_copy_rich = copy_menu.addAction("📋 Copy Formatted Note (Rich Text & Images)")
-        act_copy_rich.triggered.connect(self._copy_formatted_note)
-        act_copy_clean = copy_menu.addAction("📤 Copy Clean Note for Ticket Tool")
-        act_copy_clean.triggered.connect(self._copy_clean_note)
-        act_export_file = copy_menu.addAction("💾 Export Note (T-Notes Folder)")
-        act_export_file.triggered.connect(self._export_active_ticket_file)
-        copy_menu.addSeparator()
-        act_send_email = copy_menu.addAction("📧 Send Active Ticket to Default Email")
-        act_send_email.triggered.connect(self.send_default_email_requested.emit)
-        self.btn_copy_note.setMenu(copy_menu)
-        self.btn_copy_note.clicked.connect(self._copy_formatted_note)
-        id_client_row.addWidget(self.btn_copy_note)
-
-        self.btn_more = HoverToolButton(self.ticket_header_card)
-        self.btn_more.setText("...")
-        self.btn_more.setFixedSize(26, 22)
-        self.btn_more.setPopupMode(QToolButton.InstantPopup)
-        self.btn_more.setToolTip("Text Features & Formatting (Click or Hover)")
-        self.btn_more.setStyleSheet(corner_btn_style)
-        self.menu_text_features = QMenu(self.btn_more)
-        self.btn_more.setMenu(self.menu_text_features)
-        id_client_row.addWidget(self.btn_more)
-
-        self.act_bold = self.menu_text_features.addAction("B  Bold (Ctrl+B)")
-        self.act_bold.setCheckable(True)
-        self.act_bold.triggered.connect(self._toggle_bold)
-
-        self.act_italic = self.menu_text_features.addAction("I   Italic (Ctrl+I)")
-        self.act_italic.setCheckable(True)
-        self.act_italic.triggered.connect(self._toggle_italic)
-
-        self.act_underline = self.menu_text_features.addAction("U  Underline (Ctrl+U)")
-        self.act_underline.setCheckable(True)
-        self.act_underline.triggered.connect(self._toggle_underline)
-
-        self.menu_text_features.addSeparator()
-
-        self.act_color = self.menu_text_features.addAction("🎨 Text Color... (Ctrl+Alt+X)")
-        self.act_color.triggered.connect(self._pick_text_color)
-
-        self.act_highlight = self.menu_text_features.addAction("🖍️ Highlight Color... (Ctrl+Alt+H)")
-        self.act_highlight.triggered.connect(self._pick_highlight_color)
-
-        self.act_code = self.menu_text_features.addAction("</> Monospace Code Block (Ctrl+Alt+C)")
-        self.act_code.triggered.connect(self._insert_code_block)
-
-        self.menu_text_features.addSeparator()
-
-        self.menu_badge = QMenu("🏷️ Log Badges", self.menu_text_features)
-        for tag_key, info in LOG_BADGES.items():
-            b_act = self.menu_badge.addAction(info["label"])
-            b_act.triggered.connect(lambda checked=False, k=tag_key: self._insert_badge(k))
-        self.menu_text_features.addMenu(self.menu_badge)
-
-        self.menu_text_features.addSeparator()
-
-        self.act_checklist = self.menu_text_features.addAction("☑ Checkbox (Ctrl+Alt+L)")
-        self.act_checklist.triggered.connect(self._insert_checklist)
-
-        self.act_timestamp = self.menu_text_features.addAction("🕒 Current Timestamp (F5)")
-        self.act_timestamp.triggered.connect(self._insert_timestamp)
-
-        self.act_image = self.menu_text_features.addAction("🖼️ Insert Image File... (Ctrl+Alt+I)")
-        self.act_image.triggered.connect(self._insert_image)
-
-        header_card_layout.addLayout(id_client_row)
-
-        self.lbl_ticket_subject = QLabel("Subject: N/A", self.ticket_header_card)
-        self.lbl_ticket_subject.setStyleSheet("color: #c9d1d9; font-size: 11px;")
-        self.lbl_ticket_subject.setWordWrap(True)
-        header_card_layout.addWidget(self.lbl_ticket_subject)
-
-        stopwatch_row = QHBoxLayout()
-        stopwatch_row.setContentsMargins(0, 0, 0, 0)
-        stopwatch_row.setSpacing(4)
-
-        self.lbl_sidebar_stopwatch = QLabel("⏱️ 00:00:00", self.ticket_header_card)
-        self.lbl_sidebar_stopwatch.setStyleSheet(
-            "font-family: Consolas, 'Courier New', monospace; font-size: 12px; "
-            "font-weight: bold; color: #58a6ff; padding: 2px 4px; "
-            "background-color: #161b22; border: 1px solid #30363d; border-radius: 3px;"
-        )
-        self.lbl_sidebar_stopwatch.setToolTip("Active ticket troubleshooting stopwatch")
-        stopwatch_row.addWidget(self.lbl_sidebar_stopwatch, 1)
-
-        self.btn_sidebar_stopwatch_toggle = QToolButton(self.ticket_header_card)
-        self.btn_sidebar_stopwatch_toggle.setText("▶")
-        self.btn_sidebar_stopwatch_toggle.setFixedSize(26, 22)
-        self.btn_sidebar_stopwatch_toggle.setToolTip("Start / Pause Stopwatch")
-        self.btn_sidebar_stopwatch_toggle.setStyleSheet("""
-            QToolButton {
-                background-color: #161b22; border: 1px solid #30363d; border-radius: 3px;
-                font-family: 'Segoe UI Symbol', 'Segoe UI Emoji', sans-serif;
-                font-size: 11px; color: #58a6ff; font-weight: bold;
-            }
-            QToolButton:hover { background-color: #30363d; border-color: #58a6ff; color: #79c0ff; }
-        """)
-        self.btn_sidebar_stopwatch_toggle.clicked.connect(self._toggle_stopwatch)
-        stopwatch_row.addWidget(self.btn_sidebar_stopwatch_toggle)
-
-        self.btn_sidebar_stopwatch_reset = QToolButton(self.ticket_header_card)
-        self.btn_sidebar_stopwatch_reset.setText("↺")
-        self.btn_sidebar_stopwatch_reset.setFixedSize(26, 22)
-        self.btn_sidebar_stopwatch_reset.setToolTip("Reset Timer to 00:00:00")
-        self.btn_sidebar_stopwatch_reset.setStyleSheet("""
-            QToolButton {
-                background-color: #161b22; border: 1px solid #30363d; border-radius: 3px;
-                font-family: 'Segoe UI Symbol', 'Segoe UI Emoji', sans-serif;
-                font-size: 12px; color: #8b949e; font-weight: bold;
-            }
-            QToolButton:hover { background-color: #30363d; border-color: #f85149; color: #f85149; }
-        """)
-        self.btn_sidebar_stopwatch_reset.clicked.connect(self._reset_stopwatch)
-        stopwatch_row.addWidget(self.btn_sidebar_stopwatch_reset)
-
-        header_card_layout.addLayout(stopwatch_row)
-        self._sidebar_layout.addWidget(self.ticket_header_card)
+        self.ticket_header_card = self.ticket_sidebar.ticket_header_card
+        self.lbl_ticket_id = self.ticket_sidebar.lbl_ticket_id
+        self.lbl_ticket_client = self.ticket_sidebar.lbl_ticket_client
+        self.lbl_ticket_subject = self.ticket_sidebar.lbl_ticket_subject
+        self.btn_template = self.ticket_sidebar.btn_template
+        self.btn_copy_note = self.ticket_sidebar.btn_copy_note
+        self.btn_more = self.ticket_sidebar.btn_more
+        self.menu_text_features = self.ticket_sidebar.menu_text_features
+        self.act_bold = self.ticket_sidebar.act_bold
+        self.act_italic = self.ticket_sidebar.act_italic
+        self.act_underline = self.ticket_sidebar.act_underline
+        self.act_color = self.ticket_sidebar.act_color
+        self.act_highlight = self.ticket_sidebar.act_highlight
+        self.act_code = self.ticket_sidebar.act_code
+        self.menu_badge = self.ticket_sidebar.menu_badge
+        self.act_checklist = self.ticket_sidebar.act_checklist
+        self.act_timestamp = self.ticket_sidebar.act_timestamp
+        self.act_image = self.ticket_sidebar.act_image
+        self.lbl_sidebar_stopwatch = self.ticket_sidebar.lbl_sidebar_stopwatch
+        self.btn_sidebar_stopwatch_toggle = self.ticket_sidebar.btn_sidebar_stopwatch_toggle
+        self.btn_sidebar_stopwatch_reset = self.ticket_sidebar.btn_sidebar_stopwatch_reset
 
         self._ticket_transition = PanelWidthTransition(self.ticket_sidebar, default_width=300)
         self.ticket_sidebar.hide()
@@ -694,6 +585,7 @@ class HistorySearchPage(QWidget):
             combo.blockSignals(True)
             combo.setCurrentIndex(0)
             combo.blockSignals(False)
+            combo._sync_tooltip()
 
         self.client_combo.blockSignals(True)
         if not clean_query and client:
@@ -702,12 +594,14 @@ class HistorySearchPage(QWidget):
         else:
             self.client_combo.setCurrentIndex(0)
         self.client_combo.blockSignals(False)
+        self.client_combo._sync_tooltip()
 
         self.sort_combo.blockSignals(True)
         sort_idx = self.sort_combo.findData("relevance" if clean_query else "date")
         if sort_idx >= 0:
             self.sort_combo.setCurrentIndex(sort_idx)
         self.sort_combo.blockSignals(False)
+        self.sort_combo._sync_tooltip()
 
         self.search_input.blockSignals(True)
         self.search_input.setText(clean_query)
@@ -734,11 +628,13 @@ class HistorySearchPage(QWidget):
         restore_idx = self.client_combo.findData(previous_client)
         self.client_combo.setCurrentIndex(restore_idx if restore_idx >= 0 else 0)
         self.client_combo.blockSignals(False)
+        self.client_combo.recalculate_popup_width()
+        self.client_combo._sync_tooltip()
 
     def _reload_taxonomy_filters(self) -> None:
         try:
             nodes = list_taxonomy_nodes(self._get_conn(), active_only=True)
-        except sqlite3.Error:
+        except DatabaseError:
             nodes = []
         self._taxonomy_labels = {str(n["slug"]): str(n["label"]) for n in nodes}
 
@@ -763,6 +659,8 @@ class HistorySearchPage(QWidget):
             restore_idx = combo.findData(previous)
             combo.setCurrentIndex(restore_idx if restore_idx >= 0 else 0)
             combo.blockSignals(False)
+            combo.recalculate_popup_width()
+            combo._sync_tooltip()
 
     def _selected_taxonomy_slugs(self) -> list[str]:
         return [
@@ -780,7 +678,7 @@ class HistorySearchPage(QWidget):
     def _init_search_mode_from_settings(self) -> None:
         try:
             settings = get_semantic_settings(self._get_conn())
-        except sqlite3.Error:
+        except DatabaseError:
             settings = {"enabled": False, "search_mode": "exact"}
         target_mode = "smart" if (settings.get("enabled") and settings.get("search_mode") == "smart") else "exact"
         idx = self.mode_combo.findData(target_mode)
@@ -788,6 +686,7 @@ class HistorySearchPage(QWidget):
             self.mode_combo.blockSignals(True)
             self.mode_combo.setCurrentIndex(idx)
             self.mode_combo.blockSignals(False)
+            self.mode_combo._sync_tooltip()
 
     def set_embedding_provider(self, provider: EmbeddingProvider | None) -> None:
         """Inject a custom or mock EmbeddingProvider (used by offline tests or configured Ollama)."""
@@ -800,7 +699,7 @@ class HistorySearchPage(QWidget):
             return self._embedding_provider
         try:
             settings = get_semantic_settings(self._get_conn())
-        except sqlite3.Error:
+        except DatabaseError:
             return None
         if not settings.get("enabled"):
             return None
@@ -809,16 +708,8 @@ class HistorySearchPage(QWidget):
             model_id=str(settings.get("model_id", "")),
         )
 
-    def _has_indexed_embeddings(self, conn: sqlite3.Connection, model_id: str) -> bool:
-        if not model_id or not _table_exists(conn, "ticket_embeddings"):
-            return False
-        return (
-            conn.execute(
-                "SELECT 1 FROM ticket_embeddings WHERE model_id = ? LIMIT 1",
-                (model_id,),
-            ).fetchone()
-            is not None
-        )
+    def _has_indexed_embeddings(self, conn: Any, model_id: str) -> bool:
+        return has_indexed_embeddings(conn, model_id)
 
     def _open_semantic_settings(self) -> bool:
         dlg = SemanticSettingsDialog(
@@ -846,7 +737,7 @@ class HistorySearchPage(QWidget):
         if not force and self._embedding_provider is None:
             try:
                 settings = get_semantic_settings(conn)
-            except sqlite3.Error:
+            except DatabaseError:
                 return False
             if not settings.get("enabled"):
                 return False
@@ -1040,7 +931,7 @@ class HistorySearchPage(QWidget):
 
         try:
             tax_nodes = get_ticket_taxonomy(self._get_conn(), res.id)
-        except sqlite3.Error:
+        except DatabaseError:
             tax_nodes = []
         self._update_meta_label(self._current_ticket, tax_nodes)
 
@@ -1228,24 +1119,15 @@ class HistorySearchPage(QWidget):
         else:
             self.back_requested.emit()
 
-    # --- Active Ticket Right Sidebar (Zero-Lag Shared Document) ---
+    # --- Active Ticket Right Sidebar (Shared Component) ---
+
+    @property
+    def ticket_editor(self) -> TechPadEditor | None:
+        return self.ticket_sidebar.ticket_editor
 
     def _ensure_ticket_editor(self) -> TechPadEditor:
-        """Lazily instantiates ticket_editor when History Search or its Active Ticket pane is opened."""
-        if self.ticket_editor is None:
-            self.ticket_editor = TechPadEditor(
-                scratchpad_id=0,
-                image_service=self.image_service,
-                parent=self.ticket_sidebar,
-            )
-            self.ticket_editor.setProperty("_is_secondary_sidebar_editor", True)
-            self.ticket_editor.setLineWrapMode(TechPadEditor.LineWrapMode.WidgetWidth)
-            self.ticket_editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.ticket_editor.setPlaceholderText("Ticket notes...")
-            self.ticket_editor.currentCharFormatChanged.connect(self._update_format_states)
-            self.ticket_editor.content_modified.connect(self._on_editor_content_modified)
-            self._sidebar_layout.addWidget(self.ticket_editor, 1)
-        return self.ticket_editor
+        """Returns the shared sidebar TechPadEditor, creating it lazily if needed."""
+        return self.ticket_sidebar.ensure_ticket_editor()
 
     def _ensure_sidebar_splitter_width(self) -> None:
         sizes = self.splitter.sizes()
@@ -1276,309 +1158,31 @@ class HistorySearchPage(QWidget):
         image_service=None,
         stopwatch=None,
     ) -> None:
-        """Binds the active ticket's shared QTextDocument and stopwatch into the right sidebar."""
+        """Binds the active ticket's content and stopwatch into the right sidebar."""
         if scratchpad_service is not None:
             self.scratchpad_service = scratchpad_service
         if image_service is not None:
             self.image_service = image_service
-
-        ticket_editor = self._ensure_ticket_editor()
-        if image_service is not None:
-            ticket_editor.image_service = image_service
-
-        if self._stopwatch is not None:
-            try:
-                self._stopwatch.time_updated.disconnect(self._on_stopwatch_tick)
-            except (RuntimeError, TypeError):
-                pass
-        self._stopwatch = stopwatch
-        if self._stopwatch is not None:
-            self._stopwatch.time_updated.connect(self._on_stopwatch_tick)
-            self._update_stopwatch_ui()
-
-        self._disconnect_active_editor_sync()
         self._active_editor = editor
-        if editor is None:
-            self.lbl_ticket_id.setText("No Ticket")
-            self.lbl_ticket_client.setText("Client: N/A")
-            self.lbl_ticket_subject.setText("Open a ticket in T-Notes to view and edit notes.")
-            self.btn_template.setEnabled(False)
-            self.btn_copy_note.setEnabled(False)
-            self.btn_more.setEnabled(False)
-            ticket_editor.setDocument(QTextDocument(ticket_editor))
-            ticket_editor.setEnabled(False)
-            ticket_editor.setPlainText("")
-            return
-
-        self.btn_template.setEnabled(True)
-        self.btn_copy_note.setEnabled(True)
-        self.btn_more.setEnabled(True)
-        ticket_editor.setEnabled(True)
-        if ticket_editor.document() is editor.document():
-            ticket_editor.setDocument(QTextDocument(ticket_editor))
-        ticket_editor.apply_synced_html(
-            editor.toHtml(),
-            scratchpad_id=editor.scratchpad_id,
-            in_memory_images=editor.in_memory_images,
+        self.ticket_sidebar.bind_ticket(
+            editor=editor,
+            ticket_data=ticket_data,
+            scratchpad_service=scratchpad_service,
+            image_service=image_service,
+            stopwatch=stopwatch,
         )
-        editor.content_modified.connect(self._sync_from_active_editor)
-        self._synced_source_editor = editor
+        self._current_ticket_number = self.ticket_sidebar._current_ticket_number
 
-        ticket = ticket_data or (self.scratchpad_service.get_ticket(editor.scratchpad_id) if self.scratchpad_service else None) or {}
-        t_num = ticket.get("ticket_number", "")
-        self._current_ticket_number = t_num
-        client = ticket.get("client_name", "") or "N/A"
-        title = ticket.get("title", "") or "N/A"
-
-        self.lbl_ticket_id.setText(f"#{t_num}" if t_num else "Ticket")
-        self.lbl_ticket_client.setText(f"Client: {client}")
-        self.lbl_ticket_subject.setText(f"Subject: {title}")
-
-    def _disconnect_active_editor_sync(self) -> None:
-        if self._synced_source_editor is not None:
-            try:
-                self._synced_source_editor.content_modified.disconnect(self._sync_from_active_editor)
-            except (RuntimeError, TypeError):
-                pass
-            self._synced_source_editor = None
-
-    def _sync_from_active_editor(self, scratchpad_id: int) -> None:
-        if self._syncing_active_editor or self._active_editor is None or self.ticket_editor is None:
-            return
-        if self._active_editor.scratchpad_id != scratchpad_id:
-            return
-        self._syncing_active_editor = True
-        try:
-            self.ticket_editor.apply_synced_html(
-                self._active_editor.toHtml(),
-                scratchpad_id=scratchpad_id,
-                in_memory_images=self._active_editor.in_memory_images,
-            )
-        finally:
-            self._syncing_active_editor = False
+    def refresh_active_ticket_metadata(self, ticket_data: dict | None) -> None:
+        """Updates sidebar header metadata without disturbing editor content."""
+        self.ticket_sidebar.refresh_metadata(ticket_data)
+        self._current_ticket_number = self.ticket_sidebar._current_ticket_number
 
     def unbind_active_ticket(self) -> None:
         """Detaches ticket_editor from any active editor sync while History Search is inactive."""
-        self._disconnect_active_editor_sync()
         self._active_editor = None
-        if self.ticket_editor is not None:
-            self.ticket_editor.blockSignals(True)
-            try:
-                self.ticket_editor.setDocument(QTextDocument(self.ticket_editor))
-                self.ticket_editor.setEnabled(False)
-            finally:
-                self.ticket_editor.blockSignals(False)
-
-    def _on_stopwatch_tick(self, _sid: int, _elapsed_seconds: int) -> None:
-        self._update_stopwatch_ui()
-
-    def _update_stopwatch_ui(self) -> None:
-        if self._stopwatch:
-            self.lbl_sidebar_stopwatch.setText(self._stopwatch.lbl_time.text())
-            self.btn_sidebar_stopwatch_toggle.setText(self._stopwatch.btn_toggle.text())
-
-    def _toggle_stopwatch(self) -> None:
-        if self._stopwatch:
-            self._stopwatch.toggle_timer()
-            self._update_stopwatch_ui()
-
-    def _reset_stopwatch(self) -> None:
-        if self._stopwatch:
-            self._stopwatch.reset_timer()
-            self._update_stopwatch_ui()
-
-    def _on_editor_content_modified(self, scratchpad_id: int) -> None:
-        if (
-            not self._syncing_active_editor
-            and self._active_editor is not None
-            and self.ticket_editor is not None
-            and self._active_editor.scratchpad_id == scratchpad_id
-        ):
-            self._syncing_active_editor = True
-            try:
-                self._active_editor.apply_synced_html(
-                    self.ticket_editor.toHtml(),
-                    scratchpad_id=scratchpad_id,
-                    in_memory_images=self.ticket_editor.in_memory_images,
-                )
-            finally:
-                self._syncing_active_editor = False
-        self.note_modified.emit(scratchpad_id)
-
-    def _update_format_states(self, fmt: QTextCharFormat) -> None:
-        self.act_bold.setChecked(fmt.fontWeight() == QFont.Bold)
-        self.act_italic.setChecked(fmt.fontItalic())
-        self.act_underline.setChecked(fmt.fontUnderline())
-
-    @staticmethod
-    def _apply_char_format(ed: TechPadEditor, cursor: QTextCursor, fmt: QTextCharFormat) -> None:
-        if cursor.hasSelection():
-            cursor.mergeCharFormat(fmt)
-            ed.setTextCursor(cursor)
-        ed.mergeCurrentCharFormat(fmt)
-        ed.setFocus()
-
-    def _toggle_bold(self) -> None:
-        ed = self._ensure_ticket_editor()
-        cursor = ed.textCursor()
-        fmt = QTextCharFormat()
-        fmt.setFontWeight(QFont.Bold if self.act_bold.isChecked() else QFont.Normal)
-        self._apply_char_format(ed, cursor, fmt)
-
-    def _toggle_italic(self) -> None:
-        ed = self._ensure_ticket_editor()
-        cursor = ed.textCursor()
-        fmt = QTextCharFormat()
-        fmt.setFontItalic(self.act_italic.isChecked())
-        self._apply_char_format(ed, cursor, fmt)
-
-    def _toggle_underline(self) -> None:
-        ed = self._ensure_ticket_editor()
-        cursor = ed.textCursor()
-        fmt = QTextCharFormat()
-        fmt.setFontUnderline(self.act_underline.isChecked())
-        self._apply_char_format(ed, cursor, fmt)
-
-    def _pick_text_color(self) -> None:
-        ed = self._ensure_ticket_editor()
-        cursor = ed.textCursor()
-        color = QColorDialog.getColor(Qt.white, self, "Select Text Color")
-        if color.isValid():
-            fmt = QTextCharFormat()
-            fmt.setForeground(color)
-            self._apply_char_format(ed, cursor, fmt)
-        else:
-            ed.setFocus()
-
-    def _pick_highlight_color(self) -> None:
-        ed = self._ensure_ticket_editor()
-        cursor = ed.textCursor()
-        color = QColorDialog.getColor(QColor("#264f78"), self, "Select Highlight Color")
-        if color.isValid():
-            fmt = QTextCharFormat()
-            fmt.setBackground(color)
-            self._apply_char_format(ed, cursor, fmt)
-        else:
-            ed.setFocus()
-
-    def _insert_code_block(self) -> None:
-        ed = self._ensure_ticket_editor()
-        cursor = ed.textCursor()
-        selected = cursor.selectedText()
-        content = selected if selected else "# CLI / PowerShell Output"
-        snippet = (
-            '<div style="background-color: #252526; border: 1px solid #3c3c3c; '
-            'border-radius: 4px; padding: 6px; font-family: Consolas, monospace; color: #9cdcfe;">'
-            f'<code>{content}</code></div><br>'
-        )
-        cursor.insertHtml(snippet)
-        ed.setFocus()
-
-    def _insert_badge(self, tag_key: str) -> None:
-        ed = self._ensure_ticket_editor()
-        info = LOG_BADGES.get(tag_key)
-        if not info:
-            return
-        badge_html = (
-            f'&nbsp;<span style="background-color: {info["bg_color"]}; color: {info["text_color"]}; '
-            f'border: 1px solid {info["border_color"]}; border-radius: 3px; padding: 2px 6px; '
-            f'font-weight: bold; font-size: 11px;">{info["label"]}</span>&nbsp;'
-        )
-        ed.textCursor().insertHtml(badge_html)
-        ed.setFocus()
-
-    def _insert_checklist(self) -> None:
-        ed = self._ensure_ticket_editor()
-        ed.insert_checklist_item()
-        ed.setFocus()
-
-    def _insert_timestamp(self) -> None:
-        ed = self._ensure_ticket_editor()
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        ed.textCursor().insertHtml(f"<strong>[{now_str}]</strong> ")
-        ed.setFocus()
-
-    def _insert_image(self) -> None:
-        ed = self._ensure_ticket_editor()
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Screenshot or Image",
-            "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.webp *.gif)",
-        )
-        if file_path:
-            with open(file_path, "rb") as f:
-                data = f.read()
-            ed.insert_embedded_image(data)
-        ed.setFocus()
-
-    def _insert_template(self, skeleton_name: str) -> None:
-        ed = self._ensure_ticket_editor()
-        if self.scratchpad_service:
-            snippet = self.scratchpad_service.get_skeleton_html(skeleton_name)
-        else:
-            snippet = TICKET_SKELETONS.get(skeleton_name, "")
-        if snippet:
-            if hasattr(ed, "insert_template_html"):
-                ed.insert_template_html(snippet)
-            else:
-                ed.textCursor().insertHtml(snippet)
-        ed.setFocus()
+        self.ticket_sidebar.unbind_ticket()
 
     def update_templates_menu(self, custom_templates: list | None = None) -> None:
         """Updates the Active Ticket sidebar template menu with built-in and custom templates."""
-        if not hasattr(self, "btn_template"):
-            return
-        template_menu = QMenu(self.btn_template)
-        for name in TICKET_SKELETONS.keys():
-            act = template_menu.addAction(name)
-            act.triggered.connect(lambda checked=False, n=name: self._insert_template(n))
-        if custom_templates:
-            template_menu.addSeparator()
-            for item in custom_templates:
-                title = item.get("title", "") if isinstance(item, dict) else str(item)
-                if title:
-                    act = template_menu.addAction(title)
-                    act.triggered.connect(lambda checked=False, t=title: self._insert_template(t))
-        self.btn_template.setMenu(template_menu)
-
-    def _copy_formatted_note(self) -> None:
-        ed = self._ensure_ticket_editor()
-        if self._active_editor:
-            self.save_requested.emit(ed.scratchpad_id)
-            ed.copy_formatted_note()
-            t_label = f"#{self._current_ticket_number}".strip() if self._current_ticket_number else ""
-            msg = f"✓ Copied formatted note ({t_label}) with rich text & images to clipboard!" if t_label else "✓ Copied formatted note with rich text & images to clipboard!"
-            self.status_message_requested.emit(msg, 3500)
-
-    def _copy_clean_note(self) -> None:
-        ed = self._ensure_ticket_editor()
-        if self._active_editor:
-            self.save_requested.emit(ed.scratchpad_id)
-            if self.scratchpad_service:
-                clean_text = self.scratchpad_service.export_as_plain_ticket_note(ed.scratchpad_id)
-            else:
-                clean_text = ed.toPlainText()
-            QApplication.clipboard().setText(clean_text)
-            t_label = f"#{self._current_ticket_number}".strip() if self._current_ticket_number else ""
-            msg = f"✓ Copied clean note ({t_label}) for ticketing system to clipboard!" if t_label else "✓ Copied clean note for ticketing system to clipboard!"
-            self.status_message_requested.emit(msg, 3500)
-
-    def _export_active_ticket_file(self) -> None:
-        ed = self._ensure_ticket_editor()
-        if self._active_editor:
-            self.save_requested.emit(ed.scratchpad_id)
-            clean_text = ed.toPlainText().replace("\uFFFC", "")
-            clean_text = re.sub(r"\n{3,}", "\n\n", clean_text).strip()
-            if self.scratchpad_service:
-                try:
-                    file_path, filename = self.scratchpad_service.export_ticket_to_file(
-                        scratchpad_id=ed.scratchpad_id,
-                        text_content=clean_text,
-                    )
-                    t_label = f"#{self._current_ticket_number}".strip() if self._current_ticket_number else ""
-                    rel_path = f"{file_path.parent.name}/{filename}"
-                    msg = f"✓ Exported note ({t_label}) to T-Notes/{rel_path}" if t_label else f"✓ Exported note to T-Notes/{rel_path}"
-                    self.status_message_requested.emit(msg, 4000)
-                except Exception as e:
-                    self.status_message_requested.emit(f"Export Failed: {e}", 4000)
+        self.ticket_sidebar.update_templates_menu(custom_templates)

@@ -2,9 +2,12 @@ from dataclasses import dataclass, field
 import re
 from typing import Optional
 
-IMAGE_URI_RE = re.compile(r"image://local/[0-9a-fA-F-]+")
+IMAGE_URI_RE = re.compile(
+    r"image://local/[0-9a-fA-F-]+(?:\.[a-zA-Z0-9]+)?",
+    re.IGNORECASE,
+)
 TASK_LINK_RE = re.compile(r"task://toggle[^\s]*")
-CHECKLIST_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?\[([ xX✓])\]\s+(.+)$", re.MULTILINE)
+CHECKLIST_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?\[([ xX✓✔])\]\s+(.+)$", re.MULTILINE)
 TRIAGE_PILL_RE = re.compile(
     r"\b(PASS|FAIL|WARN|INFO|RESOLVED|BLOCKED|WAITING|P1|VIP)\b"
 )
@@ -47,7 +50,16 @@ class TicketContext:
         """Flat deduplicated list of technical literals that must stay verbatim."""
         ordered: list[str] = []
         seen: set[str] = set()
-        for key in ("emails", "upns", "guids", "ipv4s", "ticket_ids", "urls"):
+        for key in (
+            "emails",
+            "upns",
+            "guids",
+            "ips",
+            "ipv4s",
+            "tickets",
+            "ticket_ids",
+            "urls",
+        ):
             for item in self.entities.get(key, []):
                 if item not in seen:
                     seen.add(item)
@@ -157,7 +169,9 @@ class TicketContextBuilder:
     ) -> tuple[int, int]:
         if not selection:
             return 0, 0
-        idx = clean_text.find(selection, max(0, raw_start - 100))
+        idx = clean_text.find(selection, max(0, raw_start - 200))
+        if idx == -1:
+            idx = clean_text.find(selection)
         if idx != -1:
             return idx, idx + len(selection)
         return min(raw_start, len(clean_text)), min(raw_end, len(clean_text))

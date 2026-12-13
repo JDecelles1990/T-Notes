@@ -2,21 +2,19 @@
 
 from datetime import datetime
 import json
-import re
 import threading
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal, QEvent, QPoint
-from PySide6.QtGui import QAction, QColor, QFont, QTextCharFormat, QTextDocument
+from PySide6.QtCore import Qt, Signal, QEvent
+from src.ui.components.active_ticket_sidebar import ActiveTicketSidebar, HoverToolButton
 from src.ui.components.panel_transition import PanelWidthTransition
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame,
     QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QSpinBox, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
 
-from src.core.constants import LOG_BADGES, TICKET_SKELETONS
 from src.services.m365_catalog_service import CatalogError, M365CatalogService
 from src.services.m365_company_service import synthetic_directory
 from src.services.m365_context_service import CompanyContextService
@@ -29,6 +27,7 @@ from src.services.m365_execution_service import (
 )
 from src.services.m365_preflight_service import M365PreflightService
 from src.ui.components.editor import TechPadEditor
+from src.ui.components.neon_scrollbar import install_iridescent_scrollbars
 from src.ui.dialogs.m365_help_dialog import M365HelpDialog
 from src.ui.m365.company_context_panel import CompanyContextPanel
 from src.ui.m365.live_readiness_widgets import (
@@ -162,16 +161,6 @@ WORKFLOW_DEFINITIONS: dict[str, dict[str, object]] = {
 }
 
 
-class HoverToolButton(QToolButton):
-    """QToolButton that displays its popup menu on hover or click."""
-
-    def enterEvent(self, event) -> None:
-        super().enterEvent(event)
-        menu = self.menu()
-        if menu and not menu.isVisible() and self.isEnabled():
-            menu.popup(self.mapToGlobal(QPoint(0, self.height())))
-
-
 class M365LauncherWidget(QWidget):
     """Adaptive M365 workspace shell with responsive reflow and active ticket sidebar."""
 
@@ -188,6 +177,7 @@ class M365LauncherWidget(QWidget):
         *,
         catalog_service=None,
         company_directory=None,
+        company_service=None,
         scratchpad_service=None,
         image_service=None,
         execution_service=None,
@@ -196,15 +186,15 @@ class M365LauncherWidget(QWidget):
         execution_owner: str = "main",
     ):
         super().__init__(parent)
+        self.company_service = company_service
         self.scratchpad_service = scratchpad_service
         self.image_service = image_service
         self._execution_coordinator = execution_coordinator
         self._execution_owner = execution_owner or "main"
+        self._pending_ticket_company_id: Optional[str] = None
+        self._pending_ticket_company_name: str = ""
         self._active_editor = None
-        self._synced_source_editor = None
-        self._syncing_active_editor = False
         self._current_ticket_number = ""
-        self._stopwatch = None
         self._parameter_widgets: dict[str, tuple[str, QWidget]] = {}
         self._current_outcome: Optional[ExecutionOutcome] = None
         self._showing_raw_json = False
@@ -346,12 +336,34 @@ class M365LauncherWidget(QWidget):
         control_bar.addWidget(self.ticket_panel_toggle)
         layout.addLayout(control_bar)
 
+        # Active Ticket Company Context / Live Mismatch Warning Banner
+        self.ticket_company_banner = QFrame(self)
+        self.ticket_company_banner.setObjectName("m365TicketCompanyBanner")
+        banner_row = QHBoxLayout(self.ticket_company_banner)
+        banner_row.setContentsMargins(10, 5, 10, 5)
+        banner_row.setSpacing(8)
+        self.lbl_ticket_company_notice = QLabel("", self.ticket_company_banner)
+        self.lbl_ticket_company_notice.setWordWrap(True)
+        banner_row.addWidget(self.lbl_ticket_company_notice, 1)
+        self.btn_switch_company_context = QToolButton(self.ticket_company_banner)
+        self.btn_switch_company_context.setText("Switch Context")
+        self.btn_switch_company_context.setVisible(False)
+        self.btn_switch_company_context.clicked.connect(self._on_switch_company_context_clicked)
+        banner_row.addWidget(self.btn_switch_company_context)
+        self.ticket_company_banner.setVisible(False)
+        layout.addWidget(self.ticket_company_banner)
+
         # 3-Pane Splitter
         self.workspace_splitter = QSplitter(Qt.Horizontal, self)
         self.workspace_splitter.setChildrenCollapsible(True)
 
         # Pane 0: Category Navigation List
         self.navigation = QListWidget(self.workspace_splitter)
+        install_iridescent_scrollbars(
+            self.navigation,
+            horizontal_policy=Qt.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarAsNeeded,
+        )
         for category in self.catalog_service.categories:
             item = QListWidgetItem(f"{category.icon} {category.label}")
             item.setData(Qt.UserRole, category.id)
@@ -367,8 +379,11 @@ class M365LauncherWidget(QWidget):
         # Pane 1: Center Scroll Area with Groupboxes
         scroll = QScrollArea(self.workspace_splitter)
         scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        install_iridescent_scrollbars(
+            scroll,
+            horizontal_policy=Qt.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarAsNeeded,
+        )
         self.scroll_area = scroll
 
         content = QWidget(scroll)
@@ -535,11 +550,21 @@ class M365LauncherWidget(QWidget):
         self.operation_list = QListWidget(catalog_group)
         self.operation_list.setAccessibleName("Category operations; metadata preview only")
         self.operation_list.setMinimumHeight(140)
+        install_iridescent_scrollbars(
+            self.operation_list,
+            horizontal_policy=Qt.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarAsNeeded,
+        )
         catalog_layout.addWidget(self.operation_list, 2)
         self.operation_details = QPlainTextEdit(catalog_group)
         self.operation_details.setReadOnly(True)
         self.operation_details.setAccessibleName("Operation metadata and unavailable reasons")
         self.operation_details.setMinimumHeight(190)
+        install_iridescent_scrollbars(
+            self.operation_details,
+            horizontal_policy=Qt.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarAsNeeded,
+        )
         catalog_layout.addWidget(self.operation_details, 3)
 
         # Group 0 & 1: Company Selection & Identity Context
@@ -550,6 +575,7 @@ class M365LauncherWidget(QWidget):
         self.company_directory = company_directory if company_directory is not None else synthetic_directory()
         self.context_service = CompanyContextService(self.company_directory)
         self.company_panel = CompanyContextPanel(self.context_service, *self._content_groups[:2])
+        self.company_panel.companies_modified.connect(self._on_panel_companies_modified)
         self.execution_service = (
             execution_service
             if execution_service is not None
@@ -646,6 +672,11 @@ class M365LauncherWidget(QWidget):
         self.history_list = QListWidget(exec_group)
         self.history_list.setAccessibleName("Session execution history")
         self.history_list.setMinimumHeight(80)
+        install_iridescent_scrollbars(
+            self.history_list,
+            horizontal_policy=Qt.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarAsNeeded,
+        )
         self.history_list.currentItemChanged.connect(self._history_item_selected)
         exec_layout.addWidget(self.history_list, 1)
 
@@ -682,6 +713,11 @@ class M365LauncherWidget(QWidget):
         self.results_output.setAccessibleName("Parsed operation results and sanitized JSON")
         self.results_output.setPlaceholderText("Run a synthetic operation or select a history entry to inspect results.")
         self.results_output.setMinimumHeight(130)
+        install_iridescent_scrollbars(
+            self.results_output,
+            horizontal_policy=Qt.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarAsNeeded,
+        )
         results_layout.addWidget(self.results_output, 1)
 
         self.lbl_results_notice = QLabel("", results_group)
@@ -700,228 +736,53 @@ class M365LauncherWidget(QWidget):
         self._arrange_content_columns(2)
         scroll.setWidget(content)
 
-        # Pane 2: Active Ticket Sidebar
-        self.ticket_sidebar = QGroupBox("Active Ticket Notes", self.workspace_splitter)
-        self.ticket_sidebar.setMinimumWidth(220)
-        sidebar_layout = QVBoxLayout(self.ticket_sidebar)
-        sidebar_layout.setContentsMargins(6, 10, 6, 6)
-        sidebar_layout.setSpacing(4)
-
-        # 1. Header Card (Ticket details & stopwatch)
-        self.ticket_header_card = QWidget(self.ticket_sidebar)
-        self.ticket_header_card.setObjectName("ticketHeaderCard")
-        self.ticket_header_card.setStyleSheet("""
-            QWidget#ticketHeaderCard {
-                background-color: #21262d;
-                border: 1px solid #30363d;
-                border-radius: 4px;
-            }
-        """)
-        header_card_layout = QVBoxLayout(self.ticket_header_card)
-        header_card_layout.setContentsMargins(6, 6, 6, 6)
-        header_card_layout.setSpacing(4)
-
-        # Top row: Ticket ID Badge + Client Name + Corner Action Buttons
-        id_client_row = QHBoxLayout()
-        id_client_row.setContentsMargins(0, 0, 0, 0)
-        id_client_row.setSpacing(4)
-
-        self.lbl_ticket_id = QLabel("#INC-000", self.ticket_header_card)
-        self.lbl_ticket_id.setStyleSheet(
-            "font-weight: bold; font-size: 11px; color: #58a6ff; "
-            "background-color: #161b22; border: 1px solid #30363d; "
-            "border-radius: 3px; padding: 1px 5px;"
+        # Pane 2: Shared Active Ticket Sidebar
+        self.ticket_sidebar = ActiveTicketSidebar(
+            parent=self.workspace_splitter,
+            image_service=self.image_service,
+            scratchpad_service=self.scratchpad_service,
+            min_width=220,
+            show_close_button=False,
         )
-        id_client_row.addWidget(self.lbl_ticket_id)
+        self.workspace_splitter.addWidget(self.ticket_sidebar)
+        self.ticket_sidebar.note_modified.connect(self.note_modified.emit)
+        self.ticket_sidebar.save_requested.connect(self.save_requested.emit)
+        self.ticket_sidebar.status_message_requested.connect(self.status_message_requested.emit)
+        self.ticket_sidebar.send_default_email_requested.connect(self.send_default_email_requested.emit)
 
-        self.lbl_ticket_client = QLabel("Client: N/A", self.ticket_header_card)
-        self.lbl_ticket_client.setStyleSheet("color: #8b949e; font-size: 11px;")
-        id_client_row.addWidget(self.lbl_ticket_client)
-
-        id_client_row.addStretch(1)
-
-        corner_btn_style = """
-            QToolButton {
-                background-color: #161b22; border: 1px solid #30363d; border-radius: 3px;
-                color: #c9d1d9; font-family: 'Segoe UI Symbol', 'Segoe UI Emoji', Consolas, sans-serif;
-                font-size: 11px; font-weight: bold; padding: 1px 2px;
-            }
-            QToolButton:hover { background-color: #30363d; border-color: #58a6ff; color: #ffffff; }
-            QToolButton:pressed { background-color: #1f6feb; color: #ffffff; }
-            QToolButton::menu-indicator { image: none; width: 0px; }
-        """
-
-        self.btn_template = QToolButton(self.ticket_header_card)
-        self.btn_template.setText("🗒️")
-        self.btn_template.setFixedSize(26, 22)
-        self.btn_template.setPopupMode(QToolButton.InstantPopup)
-        self.btn_template.setToolTip("Insert Structured Ticket Template (Ctrl+Alt+S)")
-        self.btn_template.setStyleSheet(corner_btn_style)
-        template_menu = QMenu(self.btn_template)
-        for name in TICKET_SKELETONS.keys():
-            act = template_menu.addAction(name)
-            act.triggered.connect(lambda checked=False, n=name: self._insert_template(n))
-        self.btn_template.setMenu(template_menu)
-        id_client_row.addWidget(self.btn_template)
-
-        self.btn_copy_note = QToolButton(self.ticket_header_card)
-        self.btn_copy_note.setText("📋")
-        self.btn_copy_note.setFixedSize(26, 22)
-        self.btn_copy_note.setPopupMode(QToolButton.MenuButtonPopup)
-        self.btn_copy_note.setToolTip("Copy Note: Click to copy rich note (Ctrl+Shift+C), or open menu for clean PSA export (Ctrl+Alt+N)")
-        self.btn_copy_note.setStyleSheet(corner_btn_style)
-        copy_menu = QMenu(self.btn_copy_note)
-        act_copy_rich = copy_menu.addAction("📋 Copy Formatted Note (Rich Text & Images)")
-        act_copy_rich.triggered.connect(self._copy_formatted_note)
-        act_copy_clean = copy_menu.addAction("📤 Copy Clean Note for Ticket Tool")
-        act_copy_clean.triggered.connect(self._copy_clean_note)
-        act_export_file = copy_menu.addAction("💾 Export Note (T-Notes Folder)")
-        act_export_file.triggered.connect(self._export_active_ticket_file)
-        copy_menu.addSeparator()
-        act_send_email = copy_menu.addAction("📧 Send Active Ticket to Default Email")
-        act_send_email.triggered.connect(self.send_default_email_requested.emit)
-        self.btn_copy_note.setMenu(copy_menu)
-        self.btn_copy_note.clicked.connect(self._copy_formatted_note)
-        id_client_row.addWidget(self.btn_copy_note)
-
-        self.btn_more = HoverToolButton(self.ticket_header_card)
-        self.btn_more.setText("...")
-        self.btn_more.setFixedSize(26, 22)
-        self.btn_more.setPopupMode(QToolButton.InstantPopup)
-        self.btn_more.setToolTip("Text Features & Formatting (Click or Hover)")
-        self.btn_more.setStyleSheet(corner_btn_style)
-
-        self.menu_text_features = QMenu(self.btn_more)
-        self.btn_more.setMenu(self.menu_text_features)
-        id_client_row.addWidget(self.btn_more)
-
-        # Actions inside self.menu_text_features
-        self.act_bold = self.menu_text_features.addAction("B  Bold (Ctrl+B)")
-        self.act_bold.setCheckable(True)
-        self.act_bold.triggered.connect(self._toggle_bold)
-
-        self.act_italic = self.menu_text_features.addAction("I   Italic (Ctrl+I)")
-        self.act_italic.setCheckable(True)
-        self.act_italic.triggered.connect(self._toggle_italic)
-
-        self.act_underline = self.menu_text_features.addAction("U  Underline (Ctrl+U)")
-        self.act_underline.setCheckable(True)
-        self.act_underline.triggered.connect(self._toggle_underline)
-
-        self.menu_text_features.addSeparator()
-
-        self.act_color = self.menu_text_features.addAction("🎨 Text Color... (Ctrl+Alt+X)")
-        self.act_color.triggered.connect(self._pick_text_color)
-
-        self.act_highlight = self.menu_text_features.addAction("🖍️ Highlight Color... (Ctrl+Alt+H)")
-        self.act_highlight.triggered.connect(self._pick_highlight_color)
-
-        self.act_code = self.menu_text_features.addAction("</> Monospace Code Block (Ctrl+Alt+C)")
-        self.act_code.triggered.connect(self._insert_code_block)
-
-        self.menu_text_features.addSeparator()
-
-        self.menu_badge = QMenu("🏷️ Log Badges", self.menu_text_features)
-        for tag_key, info in LOG_BADGES.items():
-            b_act = self.menu_badge.addAction(info["label"])
-            b_act.triggered.connect(lambda checked=False, k=tag_key: self._insert_badge(k))
-        self.menu_text_features.addMenu(self.menu_badge)
-
-        self.menu_text_features.addSeparator()
-
-        self.act_checklist = self.menu_text_features.addAction("☑ Checkbox (Ctrl+Alt+L)")
-        self.act_checklist.triggered.connect(self._insert_checklist)
-
-        self.act_timestamp = self.menu_text_features.addAction("🕒 Current Timestamp (F5)")
-        self.act_timestamp.triggered.connect(self._insert_timestamp)
-
-        self.act_image = self.menu_text_features.addAction("🖼️ Insert Image File... (Ctrl+Alt+I)")
-        self.act_image.triggered.connect(self._insert_image)
-
-        # Backward compatibility aliases for existing tests/references
-        for act in (
-            self.act_bold, self.act_italic, self.act_underline,
-            self.act_color, self.act_highlight, self.act_code,
-            self.act_checklist, self.act_timestamp, self.act_image,
-        ):
-            act.click = act.trigger
-
-        self.btn_bold = self.act_bold
-        self.btn_italic = self.act_italic
-        self.btn_underline = self.act_underline
-        self.btn_color = self.act_color
-        self.btn_highlight = self.act_highlight
-        self.btn_code = self.act_code
-        self.btn_checklist = self.act_checklist
-        self.btn_timestamp = self.act_timestamp
-        self.btn_image = self.act_image
-        self.btn_badge = self.menu_badge
-        self.btn_badge.menu = lambda: self.menu_badge
-
-        header_card_layout.addLayout(id_client_row)
-
-        # Subject row
-        self.lbl_ticket_subject = QLabel("Subject: N/A", self.ticket_header_card)
-        self.lbl_ticket_subject.setStyleSheet("color: #c9d1d9; font-size: 11px;")
-        self.lbl_ticket_subject.setWordWrap(True)
-        header_card_layout.addWidget(self.lbl_ticket_subject)
-
-        # Stopwatch row
-        stopwatch_row = QHBoxLayout()
-        stopwatch_row.setContentsMargins(0, 0, 0, 0)
-        stopwatch_row.setSpacing(4)
-
-        self.lbl_sidebar_stopwatch = QLabel("⏱️ 00:00:00", self.ticket_header_card)
-        self.lbl_sidebar_stopwatch.setStyleSheet(
-            "font-family: Consolas, 'Courier New', monospace; font-size: 12px; "
-            "font-weight: bold; color: #58a6ff; padding: 2px 4px; "
-            "background-color: #161b22; border: 1px solid #30363d; border-radius: 3px;"
-        )
-        self.lbl_sidebar_stopwatch.setToolTip("Active ticket troubleshooting stopwatch")
-        stopwatch_row.addWidget(self.lbl_sidebar_stopwatch, 1)
-
-        self.btn_sidebar_stopwatch_toggle = QToolButton(self.ticket_header_card)
-        self.btn_sidebar_stopwatch_toggle.setText("▶")
-        self.btn_sidebar_stopwatch_toggle.setFixedSize(26, 22)
-        self.btn_sidebar_stopwatch_toggle.setToolTip("Start / Pause Stopwatch")
-        self.btn_sidebar_stopwatch_toggle.setStyleSheet("""
-            QToolButton {
-                background-color: #161b22; border: 1px solid #30363d; border-radius: 3px;
-                font-family: 'Segoe UI Symbol', 'Segoe UI Emoji', sans-serif;
-                font-size: 11px; color: #58a6ff; font-weight: bold;
-            }
-            QToolButton:hover { background-color: #30363d; border-color: #58a6ff; color: #79c0ff; }
-        """)
-        self.btn_sidebar_stopwatch_toggle.clicked.connect(self._toggle_stopwatch)
-        stopwatch_row.addWidget(self.btn_sidebar_stopwatch_toggle)
-
-        self.btn_sidebar_stopwatch_reset = QToolButton(self.ticket_header_card)
-        self.btn_sidebar_stopwatch_reset.setText("↺")
-        self.btn_sidebar_stopwatch_reset.setFixedSize(26, 22)
-        self.btn_sidebar_stopwatch_reset.setToolTip("Reset Timer to 00:00:00")
-        self.btn_sidebar_stopwatch_reset.setStyleSheet("""
-            QToolButton {
-                background-color: #161b22; border: 1px solid #30363d; border-radius: 3px;
-                font-family: 'Segoe UI Symbol', 'Segoe UI Emoji', sans-serif;
-                font-size: 12px; color: #8b949e; font-weight: bold;
-            }
-            QToolButton:hover { background-color: #30363d; border-color: #f85149; color: #f85149; }
-        """)
-        self.btn_sidebar_stopwatch_reset.clicked.connect(self._reset_stopwatch)
-        stopwatch_row.addWidget(self.btn_sidebar_stopwatch_reset)
-
-        header_card_layout.addLayout(stopwatch_row)
-        sidebar_layout.addWidget(self.ticket_header_card)
-
-        # 2. Note Editor (Reclaimed vertical space from toolbar rows)
-        self.ticket_editor = TechPadEditor(scratchpad_id=0, image_service=self.image_service, parent=self.ticket_sidebar)
-        self.ticket_editor.setProperty("_is_secondary_sidebar_editor", True)
-        self.ticket_editor.setLineWrapMode(TechPadEditor.LineWrapMode.WidgetWidth)
-        self.ticket_editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.ticket_editor.setPlaceholderText("Ticket notes...")
-        self.ticket_editor.currentCharFormatChanged.connect(self._update_format_states)
-        self.ticket_editor.content_modified.connect(self._on_editor_content_modified)
-        sidebar_layout.addWidget(self.ticket_editor, 1)
+        # Mirror sidebar widgets/actions on M365LauncherWidget for backward-compatible callers/tests
+        self.ticket_header_card = self.ticket_sidebar.ticket_header_card
+        self.lbl_ticket_id = self.ticket_sidebar.lbl_ticket_id
+        self.lbl_ticket_client = self.ticket_sidebar.lbl_ticket_client
+        self.lbl_ticket_subject = self.ticket_sidebar.lbl_ticket_subject
+        self.btn_template = self.ticket_sidebar.btn_template
+        self.btn_copy_note = self.ticket_sidebar.btn_copy_note
+        self.btn_more = self.ticket_sidebar.btn_more
+        self.menu_text_features = self.ticket_sidebar.menu_text_features
+        self.act_bold = self.ticket_sidebar.act_bold
+        self.act_italic = self.ticket_sidebar.act_italic
+        self.act_underline = self.ticket_sidebar.act_underline
+        self.act_color = self.ticket_sidebar.act_color
+        self.act_highlight = self.ticket_sidebar.act_highlight
+        self.act_code = self.ticket_sidebar.act_code
+        self.menu_badge = self.ticket_sidebar.menu_badge
+        self.act_checklist = self.ticket_sidebar.act_checklist
+        self.act_timestamp = self.ticket_sidebar.act_timestamp
+        self.act_image = self.ticket_sidebar.act_image
+        self.btn_bold = self.ticket_sidebar.btn_bold
+        self.btn_italic = self.ticket_sidebar.btn_italic
+        self.btn_underline = self.ticket_sidebar.btn_underline
+        self.btn_color = self.ticket_sidebar.btn_color
+        self.btn_highlight = self.ticket_sidebar.btn_highlight
+        self.btn_code = self.ticket_sidebar.btn_code
+        self.btn_checklist = self.ticket_sidebar.btn_checklist
+        self.btn_timestamp = self.ticket_sidebar.btn_timestamp
+        self.btn_image = self.ticket_sidebar.btn_image
+        self.btn_badge = self.ticket_sidebar.btn_badge
+        self.lbl_sidebar_stopwatch = self.ticket_sidebar.lbl_sidebar_stopwatch
+        self.btn_sidebar_stopwatch_toggle = self.ticket_sidebar.btn_sidebar_stopwatch_toggle
+        self.btn_sidebar_stopwatch_reset = self.ticket_sidebar.btn_sidebar_stopwatch_reset
+        self.ticket_editor = self.ticket_sidebar.ticket_editor
 
         # Slide transitions for the left (Categories) and right (Active Ticket) panes
         self._nav_transition = PanelWidthTransition(self.navigation, default_width=130)
@@ -1812,282 +1673,246 @@ class M365LauncherWidget(QWidget):
         image_service=None,
         stopwatch=None,
     ) -> None:
-        """Loads and binds the active ticket from T-Notes into the sidebar."""
+        """Loads and binds the active ticket from T-Notes into the shared sidebar."""
         if scratchpad_service is not None:
             self.scratchpad_service = scratchpad_service
         if image_service is not None:
             self.image_service = image_service
-            self.ticket_editor.image_service = image_service
-
-        # Rebind stopwatch synchronization
-        if self._stopwatch is not None:
-            try:
-                self._stopwatch.time_updated.disconnect(self._on_stopwatch_tick)
-            except (RuntimeError, TypeError):
-                pass
-        self._stopwatch = stopwatch
-        if self._stopwatch is not None:
-            self._stopwatch.time_updated.connect(self._on_stopwatch_tick)
-            self._update_stopwatch_ui()
-
-        self._disconnect_active_editor_sync()
         self._active_editor = editor
+        self.ticket_sidebar.bind_ticket(
+            editor=editor,
+            ticket_data=ticket_data,
+            scratchpad_service=scratchpad_service,
+            image_service=image_service,
+            stopwatch=stopwatch,
+        )
+        self._current_ticket_number = self.ticket_sidebar._current_ticket_number
         if editor is None:
-            self.lbl_ticket_id.setText("No Ticket")
-            self.lbl_ticket_client.setText("Client: N/A")
             self.lbl_ticket_subject.setText("Open a ticket in T-Notes to view and edit notes.")
-            self.btn_template.setEnabled(False)
-            self.btn_copy_note.setEnabled(False)
-            self.btn_more.setEnabled(False)
-            self.ticket_editor.setDocument(QTextDocument(self.ticket_editor))
-            self.ticket_editor.setEnabled(False)
-            self.ticket_editor.setPlainText("")
+            if ticket_data is not None:
+                self.sync_company_from_active_ticket(ticket_data)
+            else:
+                self._hide_ticket_company_banner()
             if self._current_outcome is not None:
                 self._display_outcome(self._current_outcome)
             return
 
-        self.btn_template.setEnabled(True)
-        self.btn_copy_note.setEnabled(True)
-        self.btn_more.setEnabled(True)
-        self.ticket_editor.setEnabled(True)
-        if self.ticket_editor.document() is editor.document():
-            self.ticket_editor.setDocument(QTextDocument(self.ticket_editor))
-        self.ticket_editor.apply_synced_html(
-            editor.toHtml(),
-            scratchpad_id=editor.scratchpad_id,
-            in_memory_images=editor.in_memory_images,
-        )
-        editor.content_modified.connect(self._sync_from_active_editor)
-        self._synced_source_editor = editor
-
-        ticket = ticket_data or (self.scratchpad_service.get_ticket(editor.scratchpad_id) if self.scratchpad_service else None) or {}
-        t_num = ticket.get("ticket_number", "")
-        self._current_ticket_number = t_num
-        client = ticket.get("client_name", "") or "N/A"
-        title = ticket.get("title", "") or "N/A"
-
-        self.lbl_ticket_id.setText(f"#{t_num}" if t_num else "Ticket")
-        self.lbl_ticket_client.setText(f"Client: {client}")
-        self.lbl_ticket_subject.setText(f"Subject: {title}")
+        ticket = ticket_data or (
+            self.scratchpad_service.get_ticket(editor.scratchpad_id) if self.scratchpad_service else None
+        ) or {}
+        self.sync_company_from_active_ticket(ticket)
         if self._current_outcome is not None:
             self._display_outcome(self._current_outcome)
 
-    def _disconnect_active_editor_sync(self) -> None:
-        if self._synced_source_editor is not None:
-            try:
-                self._synced_source_editor.content_modified.disconnect(self._sync_from_active_editor)
-            except (RuntimeError, TypeError):
-                pass
-            self._synced_source_editor = None
-
-    def _sync_from_active_editor(self, scratchpad_id: int) -> None:
-        if self._syncing_active_editor or self._active_editor is None:
+    def _show_ticket_company_banner(
+        self,
+        message: str,
+        *,
+        warning: bool = False,
+        switch_label: str = "",
+    ) -> None:
+        if not hasattr(self, "ticket_company_banner"):
             return
-        if self._active_editor.scratchpad_id != scratchpad_id:
-            return
-        self._syncing_active_editor = True
-        try:
-            self.ticket_editor.apply_synced_html(
-                self._active_editor.toHtml(),
-                scratchpad_id=scratchpad_id,
-                in_memory_images=self._active_editor.in_memory_images,
+        if warning:
+            self.ticket_company_banner.setStyleSheet(
+                "QFrame#m365TicketCompanyBanner { "
+                "background-color: rgba(245, 158, 11, 0.16); "
+                "border: 1px solid rgba(251, 191, 36, 0.65); border-radius: 5px; }"
             )
-        finally:
-            self._syncing_active_editor = False
+            self.lbl_ticket_company_notice.setStyleSheet("color: #fde68a; font-weight: 600; background: transparent;")
+        else:
+            self.ticket_company_banner.setStyleSheet(
+                "QFrame#m365TicketCompanyBanner { "
+                "background-color: rgba(56, 189, 248, 0.12); "
+                "border: 1px solid rgba(56, 189, 248, 0.40); border-radius: 5px; }"
+            )
+            self.lbl_ticket_company_notice.setStyleSheet("color: #bae6fd; background: transparent;")
+        self.lbl_ticket_company_notice.setText(message)
+        if switch_label:
+            self.btn_switch_company_context.setText(switch_label)
+            self.btn_switch_company_context.setVisible(True)
+        else:
+            self.btn_switch_company_context.setVisible(False)
+        self.ticket_company_banner.setVisible(True)
+
+    def _hide_ticket_company_banner(self) -> None:
+        self._pending_ticket_company_id = None
+        self._pending_ticket_company_name = ""
+        if hasattr(self, "ticket_company_banner"):
+            self.btn_switch_company_context.setVisible(False)
+            self.ticket_company_banner.setVisible(False)
+
+    def _has_active_live_connection(self) -> tuple[bool, str, str]:
+        """Returns (is_connected, connected_company_name, connected_tenant_id) for Live mode."""
+        if not getattr(self.context_service, "is_live", False):
+            return False, "", ""
+        connections = self.context_service.connections
+        for svc in ("Graph", "ExchangeOnline"):
+            st = connections.state(svc)
+            if getattr(st, "state", "disconnected") in ("verified", "connecting"):
+                comp = self.context_service.company
+                cname = comp.display_name if comp is not None else (getattr(st, "tenant_id", "") or "Active Tenant")
+                ctid = (getattr(st, "tenant_id", None) or (comp.tenant_id if comp is not None else "") or "")
+                return True, cname, ctid
+        return False, "", ""
+
+    def _select_company_in_panel(self, company_id: str) -> None:
+        if hasattr(self.company_panel, "company_search") and self.company_panel.company_search.text():
+            self.company_panel.company_search.blockSignals(True)
+            self.company_panel.company_search.clear()
+            self.company_panel.company_search.blockSignals(False)
+        self.company_panel.refresh_companies()
+        idx = self.company_panel.company_combo.findData(company_id)
+        if idx >= 0:
+            self.company_panel.company_combo.setCurrentIndex(idx)
+        else:
+            self.context_service.select_company(company_id)
+            self.company_panel.refresh_administrators()
+            self.company_panel._sync_inputs()
+            self.company_panel.refresh_status()
+
+    def _on_switch_company_context_clicked(self) -> None:
+        target_id = self._pending_ticket_company_id
+        if not target_id:
+            return
+        self._select_company_in_panel(target_id)
+        self._hide_ticket_company_banner()
+        self._update_category_function_card()
+
+    def _on_panel_companies_modified(self) -> None:
+        if self.company_service is not None and hasattr(self.company_service, "notify_changed"):
+            self.company_service.notify_changed()
+
+    def refresh_company_directory(self) -> None:
+        """Refreshes the company dropdown without dropping an active live tenant connection."""
+        if not hasattr(self, "company_panel"):
+            return
+        live_active, _, _ = self._has_active_live_connection()
+        if live_active and self.context_service.company_id:
+            if self.company_directory.get(self.context_service.company_id) is not None:
+                self.context_service._directory_revision = self.company_directory.revision
+        self.company_panel.refresh_companies()
+        self._sync_mode_labels()
+
+    def _apply_company_selection_with_guard(
+        self,
+        target_id: str,
+        target_name: str,
+        target_tenant: str,
+        is_m365_ready: bool,
+    ) -> None:
+        if not is_m365_ready:
+            self._show_ticket_company_banner(
+                f"Company '{target_name}' has no M365 Tenant ID / Primary Domain yet — add them in 🏢 Company Directory for live runs.",
+                warning=False,
+            )
+            return
+
+        live_active, connected_name, connected_tenant = self._has_active_live_connection()
+        if live_active:
+            cur_comp_id = self.context_service.company_id
+            different_company = cur_comp_id != target_id
+            different_tenant = bool(
+                connected_tenant and target_tenant and connected_tenant.lower() != target_tenant.lower()
+            )
+            if different_company or different_tenant:
+                self._pending_ticket_company_id = target_id
+                self._pending_ticket_company_name = target_name
+                self._show_ticket_company_banner(
+                    f"Ticket client is '{target_name}', but Live M365 session is connected to '{connected_name}'. "
+                    "Switch context and reconnect before running live operations.",
+                    warning=True,
+                    switch_label=f"Switch Context to {target_name}",
+                )
+                return
+
+        self._hide_ticket_company_banner()
+        if self.context_service.company_id != target_id:
+            self._select_company_in_panel(target_id)
+            self._update_category_function_card()
+
+    def select_company_by_id(self, company_id: str, company_service: Any = None) -> None:
+        """Selects a company by ID while enforcing the Live-tenant safety guard."""
+        if not hasattr(self, "company_panel") or not hasattr(self, "context_service"):
+            return
+        cid = (company_id or "").strip()
+        if not cid:
+            return
+        svc = company_service if company_service is not None else self.company_service
+        matched = svc.get_company(cid) if svc is not None else None
+        if matched is not None:
+            self._apply_company_selection_with_guard(
+                matched["company_id"],
+                matched["display_name"],
+                matched.get("tenant_id", ""),
+                bool(matched.get("is_m365_ready")),
+            )
+            return
+        if self.company_directory is not None:
+            comp = self.company_directory.get(cid)
+            if comp is not None:
+                self._apply_company_selection_with_guard(
+                    comp.company_id,
+                    comp.display_name,
+                    comp.tenant_id,
+                    True,
+                )
+
+    def sync_company_from_active_ticket(
+        self,
+        ticket_data: Optional[dict],
+        company_service: Any = None,
+    ) -> None:
+        """Auto-preselects the active ticket's company or warns on Live tenant mismatch."""
+        if not hasattr(self, "company_panel") or not hasattr(self, "context_service"):
+            return
+        svc = company_service if company_service is not None else self.company_service
+        client_name = str((ticket_data or {}).get("client_name", "") or "").strip()
+        if not client_name:
+            self._show_ticket_company_banner(
+                "No linked company on active ticket — select manually or add via 🏢",
+                warning=False,
+            )
+            return
+
+        matched_dict = svc.get_company_by_name(client_name) if svc is not None else None
+        target_id: Optional[str] = None
+        target_name: str = client_name
+        target_tenant: str = ""
+        is_m365_ready: bool = False
+
+        if matched_dict is not None:
+            target_id = matched_dict["company_id"]
+            target_name = matched_dict["display_name"]
+            target_tenant = matched_dict.get("tenant_id", "")
+            is_m365_ready = bool(matched_dict.get("is_m365_ready"))
+        elif self.company_directory is not None:
+            for comp in self.company_directory.search():
+                if comp.display_name.casefold() == client_name.casefold():
+                    target_id = comp.company_id
+                    target_name = comp.display_name
+                    target_tenant = comp.tenant_id
+                    is_m365_ready = True
+                    break
+
+        if target_id is None:
+            self._show_ticket_company_banner(
+                "No linked company on active ticket — select manually or add via 🏢",
+                warning=False,
+            )
+            return
+
+        self._apply_company_selection_with_guard(target_id, target_name, target_tenant, is_m365_ready)
 
     def unbind_active_ticket(self) -> None:
         """Detaches ticket_editor from any active editor sync while M365 workspace is inactive."""
-        self._disconnect_active_editor_sync()
         self._active_editor = None
-        if hasattr(self, "ticket_editor") and self.ticket_editor is not None:
-            self.ticket_editor.blockSignals(True)
-            try:
-                self.ticket_editor.setDocument(QTextDocument(self.ticket_editor))
-                self.ticket_editor.setEnabled(False)
-            finally:
-                self.ticket_editor.blockSignals(False)
-
-    def _on_stopwatch_tick(self, sid: int, elapsed_seconds: int) -> None:
-        self._update_stopwatch_ui()
-
-    def _update_stopwatch_ui(self) -> None:
-        if self._stopwatch:
-            self.lbl_sidebar_stopwatch.setText(self._stopwatch.lbl_time.text())
-            self.btn_sidebar_stopwatch_toggle.setText(self._stopwatch.btn_toggle.text())
-
-    def _toggle_stopwatch(self) -> None:
-        if self._stopwatch:
-            self._stopwatch.toggle_timer()
-            self._update_stopwatch_ui()
-
-    def _reset_stopwatch(self) -> None:
-        if self._stopwatch:
-            self._stopwatch.reset_timer()
-            self._update_stopwatch_ui()
-
-    def _on_editor_content_modified(self, scratchpad_id: int) -> None:
-        if (
-            not self._syncing_active_editor
-            and self._active_editor is not None
-            and self._active_editor.scratchpad_id == scratchpad_id
-        ):
-            self._syncing_active_editor = True
-            try:
-                self._active_editor.apply_synced_html(
-                    self.ticket_editor.toHtml(),
-                    scratchpad_id=scratchpad_id,
-                    in_memory_images=self.ticket_editor.in_memory_images,
-                )
-            finally:
-                self._syncing_active_editor = False
-        self.note_modified.emit(scratchpad_id)
-
-    def _update_format_states(self, format: QTextCharFormat) -> None:
-        self.act_bold.setChecked(format.fontWeight() == QFont.Bold)
-        self.act_italic.setChecked(format.fontItalic())
-        self.act_underline.setChecked(format.fontUnderline())
-
-    def _toggle_bold(self) -> None:
-        fmt = QTextCharFormat()
-        fmt.setFontWeight(QFont.Bold if self.act_bold.isChecked() else QFont.Normal)
-        self.ticket_editor.mergeCurrentCharFormat(fmt)
-        self.ticket_editor.setFocus()
-
-    def _toggle_italic(self) -> None:
-        fmt = QTextCharFormat()
-        fmt.setFontItalic(self.act_italic.isChecked())
-        self.ticket_editor.mergeCurrentCharFormat(fmt)
-        self.ticket_editor.setFocus()
-
-    def _toggle_underline(self) -> None:
-        fmt = QTextCharFormat()
-        fmt.setFontUnderline(self.act_underline.isChecked())
-        self.ticket_editor.mergeCurrentCharFormat(fmt)
-        self.ticket_editor.setFocus()
-
-    def _pick_text_color(self) -> None:
-        color = QColorDialog.getColor(Qt.white, self, "Select Text Color")
-        if color.isValid():
-            fmt = QTextCharFormat()
-            fmt.setForeground(color)
-            self.ticket_editor.mergeCurrentCharFormat(fmt)
-        self.ticket_editor.setFocus()
-
-    def _pick_highlight_color(self) -> None:
-        color = QColorDialog.getColor(QColor("#264f78"), self, "Select Highlight Color")
-        if color.isValid():
-            fmt = QTextCharFormat()
-            fmt.setBackground(color)
-            self.ticket_editor.mergeCurrentCharFormat(fmt)
-        self.ticket_editor.setFocus()
-
-    def _insert_code_block(self) -> None:
-        cursor = self.ticket_editor.textCursor()
-        selected = cursor.selectedText()
-        content = selected if selected else "# CLI / PowerShell Output"
-        html = f'<div style="background-color: #252526; border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px; font-family: Consolas, monospace; color: #9cdcfe;"><code>{content}</code></div><br>'
-        cursor.insertHtml(html)
-        self.ticket_editor.setFocus()
-
-    def _insert_badge(self, tag_key: str) -> None:
-        info = LOG_BADGES.get(tag_key)
-        if not info:
-            return
-        badge_html = f'&nbsp;<span style="background-color: {info["bg_color"]}; color: {info["text_color"]}; border: 1px solid {info["border_color"]}; border-radius: 3px; padding: 2px 6px; font-weight: bold; font-size: 11px;">{info["label"]}</span>&nbsp;'
-        cursor = self.ticket_editor.textCursor()
-        cursor.insertHtml(badge_html)
-        self.ticket_editor.setFocus()
-
-    def _insert_checklist(self) -> None:
-        self.ticket_editor.insert_checklist_item()
-        self.ticket_editor.setFocus()
-
-    def _insert_timestamp(self) -> None:
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        tag = f'<strong>[{now_str}]</strong> '
-        cursor = self.ticket_editor.textCursor()
-        cursor.insertHtml(tag)
-        self.ticket_editor.setFocus()
-
-    def _insert_image(self) -> None:
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Screenshot or Image",
-            "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.webp *.gif)",
-        )
-        if file_path:
-            with open(file_path, "rb") as f:
-                data = f.read()
-            self.ticket_editor.insert_embedded_image(data)
-        self.ticket_editor.setFocus()
-
-    def _insert_template(self, skeleton_name: str) -> None:
-        if self.scratchpad_service:
-            html = self.scratchpad_service.get_skeleton_html(skeleton_name)
-        else:
-            html = TICKET_SKELETONS.get(skeleton_name, "")
-        if html:
-            if hasattr(self.ticket_editor, "insert_template_html"):
-                self.ticket_editor.insert_template_html(html)
-            else:
-                self.ticket_editor.textCursor().insertHtml(html)
-        self.ticket_editor.setFocus()
+        self.ticket_sidebar.unbind_ticket()
 
     def update_templates_menu(self, custom_templates: Optional[list] = None) -> None:
         """Updates the sidebar template menu with built-in and custom templates."""
-        if not hasattr(self, "btn_template"):
-            return
-        template_menu = QMenu(self.btn_template)
-        for name in TICKET_SKELETONS.keys():
-            act = template_menu.addAction(name)
-            act.triggered.connect(lambda checked=False, n=name: self._insert_template(n))
-        if custom_templates:
-            template_menu.addSeparator()
-            for item in custom_templates:
-                title = item.get("title", "") if isinstance(item, dict) else str(item)
-                if title:
-                    act = template_menu.addAction(title)
-                    act.triggered.connect(lambda checked=False, t=title: self._insert_template(t))
-        self.btn_template.setMenu(template_menu)
-
-    def _copy_formatted_note(self) -> None:
-        if self._active_editor:
-            self.save_requested.emit(self.ticket_editor.scratchpad_id)
-            self.ticket_editor.copy_formatted_note()
-            t_label = f"#{self._current_ticket_number}".strip() if self._current_ticket_number else ""
-            msg = f"✓ Copied formatted note ({t_label}) with rich text & images to clipboard!" if t_label else "✓ Copied formatted note with rich text & images to clipboard!"
-            self.status_message_requested.emit(msg, 3500)
-
-    def _copy_clean_note(self) -> None:
-        if self._active_editor:
-            self.save_requested.emit(self.ticket_editor.scratchpad_id)
-            if self.scratchpad_service:
-                clean_text = self.scratchpad_service.export_as_plain_ticket_note(self.ticket_editor.scratchpad_id)
-            else:
-                clean_text = self.ticket_editor.toPlainText()
-            QApplication.clipboard().setText(clean_text)
-            t_label = f"#{self._current_ticket_number}".strip() if self._current_ticket_number else ""
-            msg = f"✓ Copied clean note ({t_label}) for ticketing system to clipboard!" if t_label else "✓ Copied clean note for ticketing system to clipboard!"
-            self.status_message_requested.emit(msg, 3500)
-
-    def _export_active_ticket_file(self) -> None:
-        if self._active_editor:
-            self.save_requested.emit(self.ticket_editor.scratchpad_id)
-            clean_text = self.ticket_editor.toPlainText().replace('\uFFFC', '')
-            clean_text = re.sub(r'\n{3,}', '\n\n', clean_text).strip()
-            if self.scratchpad_service:
-                try:
-                    file_path, filename = self.scratchpad_service.export_ticket_to_file(
-                        scratchpad_id=self.ticket_editor.scratchpad_id,
-                        text_content=clean_text,
-                    )
-                    t_label = f"#{self._current_ticket_number}".strip() if self._current_ticket_number else ""
-                    rel_path = f"{file_path.parent.name}/{filename}"
-                    msg = f"✓ Exported note ({t_label}) to T-Notes/{rel_path}" if t_label else f"✓ Exported note to T-Notes/{rel_path}"
-                    self.status_message_requested.emit(msg, 4000)
-                except Exception as e:
-                    self.status_message_requested.emit(f"Export Failed: {e}", 4000)
+        if hasattr(self, "ticket_sidebar"):
+            self.ticket_sidebar.update_templates_menu(custom_templates)
 
     def _arrange_content_columns(self, num_columns: int) -> None:
         """Arranges existing groupboxes into 1 or 2 columns without recreation."""

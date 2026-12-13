@@ -53,7 +53,7 @@ class TechPadToolBar(QToolBar):
     quick_tools_requested = Signal()     # Emits when ⚡ quick-tools button clicked
     translate_requested = Signal(bool)   # Emits append_below flag (True on Shift+Click)
     ocr_requested = Signal()             # Emits when 📷 Screenshot OCR is clicked
-    kaomoji_requested = Signal(bool)     # Emits True for single kaomoji (Shift+Click), False for line
+    kaomoji_requested = Signal(bool)     # Emits alternate_mode flag (True on Shift+Click for opposite color mode)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__("Formatting", parent)
@@ -61,6 +61,7 @@ class TechPadToolBar(QToolBar):
         self.setFloatable(False)
         self._current_editor = None
         self._is_compact: bool = False
+        self._history_button_mode: str = "history"
 
         # Row 2 Toolbar: Ticket Workflow, Stopwatch & System Tools
         self.secondary_toolbar = QToolBar("Workflow & Tools", parent)
@@ -488,10 +489,12 @@ class TechPadToolBar(QToolBar):
         self.btn_quick_tools.clicked.connect(self.quick_tools_requested.emit)
         self.secondary_toolbar.addWidget(self.btn_quick_tools)
 
-        # 10. Random Kaomoji Line Button (🎭 / Ctrl+Enter | Shift+Click for single)
+        # 10. Colorized Kaomoji Line Button (🎭 / Ctrl+Enter | Shift+Click for alternate color mode)
         self.btn_kaomoji = QToolButton(self.secondary_toolbar)
         self.btn_kaomoji.setText("🎭")
-        self.btn_kaomoji.setToolTip("Insert Random Kaomoji Line (Ctrl+Enter) | Shift+Click for single kaomoji")
+        self.btn_kaomoji.setToolTip(
+            "Insert Colorized Kaomoji Line (Ctrl+Enter) — Shift+Click for alternate color mode"
+        )
         self.btn_kaomoji.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_kaomoji.clicked.connect(self._on_kaomoji_clicked)
         self.secondary_toolbar.addWidget(self.btn_kaomoji)
@@ -586,9 +589,39 @@ class TechPadToolBar(QToolBar):
         self.btn_pin.setChecked(active)
         self.btn_pin.blockSignals(False)
 
+    def set_history_button_mode(self, mode: str, *, checked: bool = False) -> None:
+        """Switches top-bar 🕰️ History button between 'history' and 'active_ticket' (🗒️) modes."""
+        self._history_button_mode = mode
+        self.btn_history.blockSignals(True)
+        try:
+            if mode == "active_ticket":
+                self.btn_history.setCheckable(True)
+                self.btn_history.setChecked(bool(checked))
+                self.btn_history.setText("🗒️")
+                self.btn_history.setToolTip("Toggle Active Ticket Right Pane")
+                self.btn_history.setAccessibleName("Toggle Active Ticket Right Pane")
+            else:
+                self.btn_history.setChecked(False)
+                self.btn_history.setCheckable(False)
+                self.btn_history.setText("🕰️")
+                self.btn_history.setToolTip("Ticket History & Archive (Alt+H)")
+                self.btn_history.setAccessibleName("Ticket History & Archive")
+        finally:
+            self.btn_history.blockSignals(False)
+
+    def set_active_ticket_pane_checked(self, checked: bool) -> None:
+        """Syncs the top-bar 🗒️ checked state with the sidebar visibility when in active_ticket mode."""
+        if self._history_button_mode != "active_ticket":
+            return
+        self.btn_history.blockSignals(True)
+        try:
+            self.btn_history.setChecked(bool(checked))
+        finally:
+            self.btn_history.blockSignals(False)
+
     def _on_kaomoji_clicked(self) -> None:
-        single = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
-        self.kaomoji_requested.emit(single)
+        alternate_mode = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self.kaomoji_requested.emit(alternate_mode)
 
     def _on_translate_clicked(self) -> None:
         append_below = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)

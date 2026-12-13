@@ -4,7 +4,7 @@ from dataclasses import replace
 import re
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QLabel,
     QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
@@ -139,6 +139,8 @@ class AdministratorDialog(QDialog):
 
 class CompanyContextPanel(QWidget):
     """Two group contents sharing one service, without owning Notes or a worker."""
+
+    companies_modified = Signal()
 
     def __init__(self, context, company_group, identity_group):
         super().__init__(company_group)
@@ -340,6 +342,7 @@ class CompanyContextPanel(QWidget):
             self.context.select_company(dialog.result_company.company_id)
             self.company_search.clear()
             self.refresh_companies()
+            self.companies_modified.emit()
 
     def _selected_admin(self):
         company = self.context.company

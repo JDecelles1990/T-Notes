@@ -31,7 +31,7 @@ one M365LauncherWidget as page 1 before installing the stack as central widget.
 No existing central widget is deleted after installation. Editors, documents,
 image caches, timers, services and database are not recreated or duplicated.
 
-The accessible M365 Launcher button is positioned on the left side of the bottom status bar, placed 2nd between the HUD button and the Split button in both normal workspace mode and HUD mode. While viewing the M365 Launcher module, this button transforms into a 'T-Notes' button (`btn_m365`), remaining enabled to provide seamless bidirectional workspace toggling in normal mode as well as in HUD mode. While in the M365 Launcher workspace, the bottom bar swaps `Split` / `History` for `☰ Categories` / `Active Ticket`. While in the full-page History Search workspace (`HistorySearchPage`), the bottom bar swaps `Split` for `Active Ticket` (`btn_history_active_ticket`), sliding open `HistorySearchPage.ticket_sidebar` (backed by a lazily created `TechPadEditor` sharing the active ticket's live `QTextDocument`). Navigation
+The accessible M365 Launcher button is positioned on the left side of the bottom status bar, placed 2nd between the HUD button and the Split button in both normal workspace mode and HUD mode. While viewing the M365 Launcher module, this button transforms into a 'T-Notes' button (`btn_m365`), remaining enabled to provide seamless bidirectional workspace toggling in normal mode as well as in HUD mode. While in the M365 Launcher workspace, the bottom bar swaps `Split` / `History` for `☰ Categories` / `Active Ticket`. While in the full-page History Search workspace (`HistorySearchPage`) or Company Directory (`CompanyDirectoryPage`), the top toolbar `🕰️` slot swaps to a checkable `🗒️` Active Ticket toggle (`set_history_button_mode("active_ticket")`) controlling the shared `ActiveTicketSidebar` (`src/ui/components/active_ticket_sidebar.py`, reused by M365 Launcher, History Search, and Company Directory across both `TechPadMainWindow` and `DetachedTicketWindow`), while History also swaps bottom `Split` for `Active Ticket` (`btn_history_active_ticket`) and leaves the bottom-bar `🕰️` History button untouched. Navigation
 saves pending/dirty tickets by calling the existing `_execute_save` service path
 directly: Qt signal callback exceptions cannot be relied upon to propagate through
 the existing debounce flush. Dirty IDs clear only after successful content/image
@@ -340,6 +340,12 @@ Tabs are painted by `TechPadTabBar.paintEvent()`, so they use a painted glow ins
 - **Zero-Lag Interactive Mouse-Hover Glass Effect:** An application-level non-consuming event filter tracks pointer motion and wheel scrolling `1:1` (`SPOTLIGHT_SMOOTHING = 1.0`), issuing targeted dirty-rectangle updates on `AuroraGlassOverlay` for the rainbow spotlight lens and live ancestor/scroll-viewport-clipped colorful panel border rims + top specular edge highlights.
 - **Zero Idle CPU:** The animation timer runs strictly while `window.isVisible() and not window.isMinimized()`, stopping immediately upon hide/minimize/close.
 
+### 6.6 Iridescent Shining Caret, Unified Scrollbars & Preferences Sync (`src/core/iridescent_fx.py`, `src/ui/components/neon_scrollbar.py`)
+
+- **Pure Prism Math (`src/core/iridescent_fx.py`):** Qt-free palette interpolation, specular highlight positioning, and caret breathing opacity shared by `TechPadEditor` and `IridescentScrollBar` (aliased as `NeonAnimatedScrollBar`).
+- **1:1 Main & Detached Window Parity:** Every ticket editor, `HistoryDrawer`, `HistorySearchPage`, `InlineTicketPickerPanel`, `CompanyDirectoryPage`, and `M365LauncherWidget` scroll area across both `TechPadMainWindow` and `DetachedTicketWindow` shares `IridescentScrollBar` and the dirty-rect animated iridescent caret (`cursorWidth(0)` when active, timers stopped on focus-out/hide/minimize/close/offscreen).
+- **Live Preferences Toggle (`SettingsService`):** `SettingsService` (`src/services/settings_service.py`) exposes `iridescent_fx_enabled` (default `"true"`) through `SettingsDialog`, propagating toggle updates instantaneously to both `TechPadMainWindow` and `DetachedTicketWindow`.
+
 ## 7. Side-Pane Slide Transitions (`src/ui/components/panel_transition.py`)
 
 `PanelWidthTransition` animates a pane's width (220ms, InOutCubic `QVariantAnimation` driving `setFixedWidth`) when it is toggled. It is used by:
@@ -350,6 +356,8 @@ Tabs are painted by `TechPadTabBar.paintEvent()`, so they use a painted glow ins
 | T-Notes | History drawer (right dock) | `TechPadMainWindow._history_transition` (`_toggle_history_drawer`) |
 | M365 Launcher | Categories (left, `navigation`) | `M365LauncherWidget._nav_transition` |
 | M365 Launcher | Active Ticket (right, `ticket_sidebar`) | `M365LauncherWidget._ticket_transition` |
+| History Search | Active Ticket (right, `ticket_sidebar`) | `HistorySearchPage._ticket_transition` |
+| Company Directory | Active Ticket (right, `ticket_sidebar`) | `CompanyDirectoryPage._ticket_transition` |
 
 - **Open:** the pane is shown at ~1px and slides out to its target width (remembered width, saved splitter size or default), then the original min/max width limits are restored and exact splitter/dock sizes are applied.
 - **Close:** the pane slides in and is hidden only when the animation finishes; limits are restored and the previous splitter sizes are re-applied so a later show restores the old width.

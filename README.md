@@ -209,7 +209,7 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Ctrl+Shift+Enter` | Editor / Main & Split Panes | Insert single random kaomoji inline at cursor |
 | `---` / `___` / `===` / `***` + `Enter` | Editor Typing (Standalone Line) | Auto-convert into thin solid, thick solid, double, or dotted full-width horizontal divider |
 | `F5` | T-Notes Workspace | Insert `[YYYY-MM-DD HH:MM:SS]` current timestamp |
-| `Ctrl+Alt+T` | Application-Wide (Focused Editor / Sidebar) | Translate highlighted French text to technical English (Ollama context-aware or offline Argos fallback; `Shift+Click` `🌐` appends below) |
+| `Ctrl+Alt+T` | Application-Wide (Main & Detached Focused Editor / Sidebar) | Translate highlighted French text to technical English (Ollama context-aware or offline Argos fallback; `Shift+Click` `🌐` appends below) |
 | `Ctrl+Alt+I` | Toolbar / Editor | Open file picker to insert JPEG-compressed image |
 | `Alt+1` | Toolbar / Editor | Insert **🟢 PASS** badge |
 | `Alt+2` | Toolbar / Editor | Insert **🔴 FAIL** badge |
@@ -237,7 +237,7 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Ctrl+Shift+C` | Toolbar / Editor | Copy formatted rich note + Base64 images of the active note to clipboard |
 | `Ctrl+Alt+N` | Toolbar | Copy clean plain-text / Markdown PSA ticket note to clipboard |
 | `Ctrl+Alt+E` | Toolbar | Export plain-text active ticket note to `T-Notes/<YYYY-MM-DD>/` |
-| `Ctrl+Alt+M` | Toolbar | Launch OS default email client draft pre-addressed to your configured Default Email |
+| `Ctrl+Alt+M` | Toolbar (Main & Detached) | Launch OS default email client draft pre-addressed to your configured Default Email |
 | `Ctrl+P` | Application-Wide (`TechPadMainWindow`) & Toolbar (`🖨️`) | Open native **Portrait Print Preview** for the active ticket |
 | `Ctrl+Shift+P` | Application-Wide (`TechPadMainWindow`) | Open native **Landscape Print Preview** comparing Primary and Split View panes (status toast if Split View is inactive) |
 

@@ -130,10 +130,7 @@ class HistoryDrawer(QDockWidget):
             if title:
                 header += f" ({title})"
 
-            clean_preview = self.scratchpad_service.convert_html_to_clean_text(t.get("content_html", ""))
-            first_line = clean_preview.split("\n")[0] if clean_preview else "Empty note"
-            if len(first_line) > 40:
-                first_line = first_line[:37] + "..."
+            first_line = self.scratchpad_service.format_preview_snippet(t, max_len=60) or "Empty note"
 
             item.setText(f"{header}\n{time_tag}📅 {date_str} | {first_line}")
             item.setToolTip(

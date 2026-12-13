@@ -103,6 +103,7 @@ def init_database(db_manager: DatabaseManager) -> None:
             ("semantic_search_mode", "exact"),
             ("ai_vram_profile", "gpu16k_cpu_embed"),
             ("ai_indexing_paused", "false"),
+            ("iridescent_fx_enabled", "true"),
         ]
         for key, val in default_settings:
             conn.execute(
@@ -133,6 +134,9 @@ def init_database(db_manager: DatabaseManager) -> None:
             VALUES (1, 1, datetime('now'));
         """)
 
+    # 8b. Migrate m365_companies to allow optional tenant_id/primary_domain + MSP contact/VIP fields
+    _migrate_m365_companies(conn)
+
     # 9. Apply versioned history FTS5 migration, sync triggers, and initial backfill
     migrate_history_fts(conn)
     with conn:
@@ -157,4 +161,128 @@ def init_database(db_manager: DatabaseManager) -> None:
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_scratchpad_embeddings_model ON scratchpad_embeddings(model);"
+        )
+
+
+def _migrate_m365_companies(conn: sqlite3.Connection) -> None:
+    """Rebuilds legacy m365_companies once to allow empty tenant/domain and adds MSP fields."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'm365_companies';"
+    ).fetchone()
+    if row is None:
+        return
+
+    table_sql = str(row[0] or "")
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(m365_companies);").fetchall()}
+    needs_rebuild = "tenant_id text not null unique" in table_sql.lower() or (
+        "unique" in table_sql.lower().split("tenant_id")[1].split(",")[0]
+        if "tenant_id" in table_sql.lower()
+        else False
+    )
+
+    if needs_rebuild:
+        c_shortcode = "COALESCE(shortcode, '')" if "shortcode" in cols else "''"
+        c_language = "COALESCE(language, 'FR-CA')" if "language" in cols else "'FR-CA'"
+        c_onmicrosoft = "COALESCE(onmicrosoft_domain, '')" if "onmicrosoft_domain" in cols else "''"
+        c_identity = "COALESCE(identity_mode, '')" if "identity_mode" in cols else "''"
+        c_name = "COALESCE(contact_name, '')" if "contact_name" in cols else "''"
+        c_email = "COALESCE(contact_email, '')" if "contact_email" in cols else "''"
+        c_phone = "COALESCE(contact_phone, '')" if "contact_phone" in cols else "''"
+        c_metadata = "COALESCE(metadata_json, '{}')" if "metadata_json" in cols else "'{}'"
+        c_vip = "COALESCE(is_vip, 0)" if "is_vip" in cols else "0"
+        fk_was_on = bool(conn.execute("PRAGMA foreign_keys;").fetchone()[0])
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE m365_companies_new (
+                        company_id TEXT PRIMARY KEY,
+                        display_name TEXT NOT NULL,
+                        shortcode TEXT NOT NULL DEFAULT '',
+                        language TEXT NOT NULL DEFAULT 'FR-CA',
+                        tenant_id TEXT NOT NULL DEFAULT '',
+                        primary_domain TEXT NOT NULL DEFAULT '',
+                        onmicrosoft_domain TEXT NOT NULL DEFAULT '',
+                        identity_mode TEXT NOT NULL DEFAULT '',
+                        additional_verified_domains_json TEXT NOT NULL DEFAULT '[]',
+                        preferred_administrator_id TEXT,
+                        preferred_cloud TEXT NOT NULL DEFAULT 'Global',
+                        contact_name TEXT NOT NULL DEFAULT '',
+                        contact_email TEXT NOT NULL DEFAULT '',
+                        contact_phone TEXT NOT NULL DEFAULT '',
+                        notes TEXT NOT NULL DEFAULT '',
+                        metadata_json TEXT NOT NULL DEFAULT '{}',
+                        is_vip INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    f"""
+                    INSERT INTO m365_companies_new (
+                        company_id, display_name, shortcode, language, tenant_id, primary_domain,
+                        onmicrosoft_domain, identity_mode,
+                        additional_verified_domains_json, preferred_administrator_id,
+                        preferred_cloud, contact_name, contact_email, contact_phone,
+                        notes, metadata_json, is_vip, created_at, updated_at
+                    )
+                    SELECT
+                        company_id, display_name, {c_shortcode}, {c_language}, COALESCE(tenant_id, ''), COALESCE(primary_domain, ''),
+                        {c_onmicrosoft}, {c_identity},
+                        COALESCE(additional_verified_domains_json, '[]'), preferred_administrator_id,
+                        COALESCE(preferred_cloud, 'Global'), {c_name}, {c_email}, {c_phone},
+                        COALESCE(notes, ''), {c_metadata}, {c_vip}, created_at, updated_at
+                    FROM m365_companies;
+                    """
+                )
+                conn.execute("DROP TABLE m365_companies;")
+                conn.execute("ALTER TABLE m365_companies_new RENAME TO m365_companies;")
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_m365_companies_name_ci
+                    ON m365_companies(display_name COLLATE NOCASE);
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_m365_companies_tenant_nonempty
+                    ON m365_companies(tenant_id) WHERE tenant_id != '';
+                    """
+                )
+        finally:
+            conn.execute(f"PRAGMA foreign_keys = {'ON' if fk_was_on else 'OFF'};")
+        return
+
+    with conn:
+        if "shortcode" not in cols:
+            conn.execute("ALTER TABLE m365_companies ADD COLUMN shortcode TEXT NOT NULL DEFAULT '';")
+        if "language" not in cols:
+            conn.execute("ALTER TABLE m365_companies ADD COLUMN language TEXT NOT NULL DEFAULT 'FR-CA';")
+        if "onmicrosoft_domain" not in cols:
+            conn.execute("ALTER TABLE m365_companies ADD COLUMN onmicrosoft_domain TEXT NOT NULL DEFAULT '';")
+        if "identity_mode" not in cols:
+            conn.execute("ALTER TABLE m365_companies ADD COLUMN identity_mode TEXT NOT NULL DEFAULT '';")
+        if "contact_name" not in cols:
+            conn.execute("ALTER TABLE m365_companies ADD COLUMN contact_name TEXT NOT NULL DEFAULT '';")
+        if "contact_email" not in cols:
+            conn.execute("ALTER TABLE m365_companies ADD COLUMN contact_email TEXT NOT NULL DEFAULT '';")
+        if "contact_phone" not in cols:
+            conn.execute("ALTER TABLE m365_companies ADD COLUMN contact_phone TEXT NOT NULL DEFAULT '';")
+        if "metadata_json" not in cols:
+            conn.execute("ALTER TABLE m365_companies ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';")
+        if "is_vip" not in cols:
+            conn.execute("ALTER TABLE m365_companies ADD COLUMN is_vip INTEGER NOT NULL DEFAULT 0;")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_m365_companies_name_ci
+            ON m365_companies(display_name COLLATE NOCASE);
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_m365_companies_tenant_nonempty
+            ON m365_companies(tenant_id) WHERE tenant_id != '';
+            """
         )

@@ -44,6 +44,21 @@ from src.database.history_fts import (
 
 sys.modules.setdefault("semantic_search", sys.modules[__name__])
 
+DatabaseError = sqlite3.Error
+
+
+def has_indexed_embeddings(conn: sqlite3.Connection, model_id: str) -> bool:
+    """Return True if at least one embedding row exists for the given model_id."""
+    if not model_id or not _table_exists(conn, "ticket_embeddings"):
+        return False
+    return (
+        conn.execute(
+            "SELECT 1 FROM ticket_embeddings WHERE model_id = ? LIMIT 1",
+            (model_id,),
+        ).fetchone()
+        is not None
+    )
+
 SEMANTIC_MIGRATION_VERSION = 4
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"

@@ -14,7 +14,9 @@ def match_global_shortcut(
     has_shift: bool,
     has_alt: bool,
 ) -> Optional[str]:
-    """Maps global Ctrl+P / Ctrl+Shift+P / Ctrl+Shift+N shortcuts to semantic action names."""
+    """Maps global Ctrl+P / Ctrl+Shift+P / Ctrl+Shift+N / Ctrl+Alt+T shortcuts to action names."""
+    if has_ctrl and has_alt and not has_shift and key == Qt.Key_T:
+        return "translate_selection"
     if not has_ctrl or has_alt:
         return None
     if key == Qt.Key_P:

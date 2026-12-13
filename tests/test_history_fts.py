@@ -874,18 +874,36 @@ def test_step2_main_window_history_coexistence_and_shortcuts(qapp, tmp_path):
         assert win.bottom_history_btn.isChecked() is True
         assert win.history_search_page.search_input.hasFocus() is True
 
-        # 3. Clicking top 🕰️ while HistorySearchPage is open & drawer had been open:
-        # closes HistorySearchPage and toggles drawer closed (never two history views side-by-side)
+        # 3. On HistorySearchPage, top toolbar 🕰️ swaps to checkable 🗒️ Active Ticket toggle
+        # (keeping HistoryDrawer hidden so two drawers never appear side-by-side)
+        assert win.toolbar.btn_history.text() == "🗒️"
+        assert win.toolbar.btn_history.isCheckable() is True
         win.toolbar.btn_history.click()
         qapp.processEvents()
-        assert win.is_history_search_page is False
+        assert win.is_history_search_page is True
+        assert win.history_search_page.ticket_sidebar.isVisible() is True
         assert win.history_drawer.isHidden() is True
 
-        # 4. When drawer is hidden and HistorySearchPage is open, clicking top 🕰️ closes search page & opens drawer
+        win.toolbar.btn_history.click()
+        qapp.processEvents()
+        assert win.history_search_page.ticket_sidebar.isHidden() is True
+
+        # 4. Returning to Notes via bottom T-Notes button restores top 🕰️ and previous HistoryDrawer visibility,
+        # and Alt+H (_toggle_history_drawer) from HistorySearchPage closes HistorySearchPage cleanly
+        win.bottom_history_btn.click()
+        qapp.processEvents()
+        assert win.is_history_search_page is False
+        assert win.toolbar.btn_history.text() == "🕰️"
+        assert win.history_drawer.isVisible() is True
+
+        # 5. When drawer is hidden and HistorySearchPage is open, Alt+H closes search page & opens drawer
+        win.toolbar.btn_history.click()
+        qapp.processEvents()
+        assert win.history_drawer.isHidden() is True
         win.bottom_history_btn.click()
         qapp.processEvents()
         assert win.is_history_search_page is True
-        win.toolbar.btn_history.click()
+        win._toggle_history_drawer()
         qapp.processEvents()
         assert win.is_history_search_page is False
         assert win.history_drawer.isVisible() is True

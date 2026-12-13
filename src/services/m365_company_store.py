@@ -96,6 +96,10 @@ def _company_to_record(company: Company) -> dict[str, Any]:
     }
 
 
+def _is_m365_ready_row(row: dict[str, Any]) -> bool:
+    return bool((row.get("tenant_id") or "").strip()) and bool((row.get("primary_domain") or "").strip())
+
+
 def _hydrate_company(row: dict[str, Any]) -> Company:
     admins = tuple(
         Administrator(
@@ -147,6 +151,7 @@ class PersistentCompanyDirectory(CompanyDirectory):
         self._fallback_to_synthetic = fallback_to_synthetic
         self._backup_dir = Path(backup_dir) if backup_dir else (DEFAULT_DB_PATH.parent / "backups" / "company-directory")
         self.is_synthetic_preview = False
+        self.incomplete_companies: dict[str, dict[str, Any]] = {}
         self._db_revision = 1
         super().__init__(())
         self.reload_from_repository()
@@ -156,9 +161,17 @@ class PersistentCompanyDirectory(CompanyDirectory):
         db_rev, rows = self._repository.load_all()
         self._db_revision = db_rev
         self._companies = {}
-        if rows:
+        self.incomplete_companies = {}
+        m365_rows = []
+        for row in rows:
+            if _is_m365_ready_row(row):
+                m365_rows.append(row)
+            else:
+                self.incomplete_companies[row["company_id"]] = row
+
+        if m365_rows:
             self.is_synthetic_preview = False
-            for row in rows:
+            for row in m365_rows:
                 company = _hydrate_company(row)
                 self._companies[company.company_id] = company
         elif self._fallback_to_synthetic:
@@ -174,10 +187,14 @@ class PersistentCompanyDirectory(CompanyDirectory):
         db_rev, rows = self._repository.load_all()
         self._db_revision = db_rev
         self._companies = {}
+        self.incomplete_companies = {}
         self.is_synthetic_preview = False
         for row in rows:
-            company = _hydrate_company(row)
-            self._companies[company.company_id] = company
+            if _is_m365_ready_row(row):
+                company = _hydrate_company(row)
+                self._companies[company.company_id] = company
+            else:
+                self.incomplete_companies[row["company_id"]] = row
         self.revision += 1
 
     def load_synthetic_preview(self) -> None:
@@ -189,9 +206,9 @@ class PersistentCompanyDirectory(CompanyDirectory):
         self.revision += 1
 
     def persisted_count(self) -> int:
-        """Return count of real companies persisted in SQLite."""
+        """Return count of real M365-ready companies persisted in SQLite."""
         _, rows = self._repository.load_all()
-        return len(rows)
+        return sum(1 for r in rows if _is_m365_ready_row(r))
 
     def save(self, company: Company) -> Company:
         if not isinstance(company, Company):
@@ -250,9 +267,9 @@ class PersistentCompanyDirectory(CompanyDirectory):
             raise
 
     def export_persisted_metadata(self) -> dict[str, Any]:
-        """Export only real persisted SQLite records in canonical portable JSON shape."""
+        """Export only real persisted M365-ready SQLite records in canonical portable JSON shape."""
         _, rows = self._repository.load_all()
-        real_dir = CompanyDirectory(_hydrate_company(r) for r in rows)
+        real_dir = CompanyDirectory(_hydrate_company(r) for r in rows if _is_m365_ready_row(r))
         return real_dir.export_metadata()
 
     def export_to_file(self, dest_path: Path) -> Path:
@@ -306,7 +323,8 @@ class PersistentCompanyDirectory(CompanyDirectory):
             _assert_not_synthetic_record(inc_company)
 
         db_rev, current_rows = self._repository.load_all()
-        current_companies = [_hydrate_company(r) for r in current_rows]
+        incomplete_rows = [r for r in current_rows if not _is_m365_ready_row(r)]
+        current_companies = [_hydrate_company(r) for r in current_rows if _is_m365_ready_row(r)]
         local_dir = CompanyDirectory(current_companies)
         before_snapshot = local_dir.export_metadata()
 
@@ -427,7 +445,7 @@ class PersistentCompanyDirectory(CompanyDirectory):
 
         # Validate full candidate before writing backup or DB
         validated_dir = CompanyDirectory(candidate_map.values())
-        candidate_records = [_company_to_record(c) for c in validated_dir.search()]
+        candidate_records = [_company_to_record(c) for c in validated_dir.search()] + incomplete_rows
 
         backup_path, backup_sha = self._write_verified_backup(before_snapshot)
         new_rev = self._repository.replace_all(candidate_records, expected_revision=db_rev)

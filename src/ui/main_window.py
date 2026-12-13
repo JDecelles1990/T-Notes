@@ -42,6 +42,11 @@ from src.core.editor_performance import (
 )
 from src.core.global_hotkey import GlobalHotkeyManager
 from src.core.global_shortcuts import match_global_shortcut
+from src.core.kaomoji_colorizer import (
+    KAOMOJI_COLOR_MODE_SEMANTIC,
+    normalize_kaomoji_color_mode,
+    opposite_kaomoji_color_mode,
+)
 from src.core.m365_execution_guard import M365ExecutionCoordinator, OWNER_MAIN
 from src.core.ticket_placement import (
     DETACHED_LEFT,
@@ -62,11 +67,20 @@ from src.services.ai import (
     PROFILE_GPU16K_CPU_EMBED,
     ScreenshotOcrResult,
 )
+from src.services.ollama_client import OllamaClient
+from src.services.tech_tools_service import TechToolsService
+from src.services.ticket_context_builder import (
+    TicketContextBuilder,
+    TicketContextRequest,
+)
 from src.services.translation_service import TranslationResult, TranslationService
 from src.services.m365_company_store import PersistentCompanyDirectory
+from src.services.company_service import CompanyService
 from src.repositories.m365_company_repository import M365CompanyRepository
 from src.services.scratchpad_service import ScratchpadService
 from src.services.session_service import SessionService
+from src.services.settings_service import SettingsService
+from src.ui.components.company_directory_page import CompanyDirectoryPage
 from src.ui.components.custom_title_bar import CustomTitleBar
 from src.ui.components.editor import TechPadEditor
 from src.ui.components.glow_effect import (
@@ -76,6 +90,11 @@ from src.ui.components.glow_effect import (
     pulse_widget_glow,
 )
 from src.ui.components.glass_backdrop import install_glass_backdrop
+from src.ui.components.neon_scrollbar import (
+    apply_iridescent_fx_to_window,
+    set_global_iridescent_fx_enabled,
+    stop_iridescent_fx_in_window,
+)
 from src.ui.components.panel_transition import PanelWidthTransition, fade_in_widget
 from src.ui.dialogs.command_palette_dialog import CommandPaletteDialog, PaletteEntry
 from src.ui.dialogs.quick_tools_dialog import QuickToolsDialog
@@ -118,12 +137,16 @@ class TechPadMainWindow(QMainWindow):
         session_service: SessionService,
         autostart_service: Optional[Any] = None,
         backup_service: Optional[Any] = None,
+        settings_service: Optional[SettingsService] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self.scratchpad_service = scratchpad_service
         self.image_service = image_service
         self.session_service = session_service
+        self.settings_service = settings_service or (
+            getattr(session_service, "settings_service", None) if session_service is not None else None
+        )
         self.active_export_service = ActiveExportService(scratchpad_service, image_service)
         self.html_export_service = HtmlExportService(image_service=self.image_service)
         self.autostart_service = autostart_service
@@ -209,6 +232,25 @@ class TechPadMainWindow(QMainWindow):
         self._setup_shortcuts()
         self._setup_tray_and_hotkey()
         self._restore_workspace()
+        self._iridescent_fx_enabled = (
+            self.settings_service.is_iridescent_fx_enabled()
+            if self.settings_service is not None
+            else True
+        )
+        self.apply_iridescent_fx_setting(self._iridescent_fx_enabled)
+        self._kaomoji_color_mode = (
+            self.settings_service.get_kaomoji_color_mode()
+            if self.settings_service is not None
+            else normalize_kaomoji_color_mode(
+                self.session_service.get_setting(
+                    SettingsService.KAOMOJI_COLOR_MODE_KEY,
+                    KAOMOJI_COLOR_MODE_SEMANTIC,
+                )
+            )
+        )
+        self.apply_kaomoji_color_mode_setting(self._kaomoji_color_mode)
+        if self.settings_service is not None:
+            self.settings_service.add_listener(self._on_setting_changed)
         if getattr(self, "embedding_indexer", None) is not None:
             if not self.embedding_indexer.is_paused and self.embedding_indexer.pending_count() > 0:
                 self.embedding_indexer.schedule_index()
@@ -257,6 +299,18 @@ class TechPadMainWindow(QMainWindow):
             # Alt+T remains global; it returns to Notes before entering HUD.
             if key == Qt.Key_T and has_alt and not has_ctrl and not has_shift:
                 self.toggle_mini_hud_mode()
+                return True
+
+            if (
+                match_global_shortcut(
+                    key,
+                    has_ctrl=has_ctrl,
+                    has_shift=has_shift,
+                    has_alt=has_alt,
+                )
+                == "translate_selection"
+            ):
+                self._on_translate_selection(False)
                 return True
 
             if self.is_m365_workspace:
@@ -400,11 +454,15 @@ class TechPadMainWindow(QMainWindow):
         if db_manager is not None:
             company_repo = M365CompanyRepository(db_manager)
             self.m365_company_directory = PersistentCompanyDirectory(company_repo, fallback_to_synthetic=True)
+            self.company_service = CompanyService(company_repo, m365_directory=self.m365_company_directory)
+            self.company_service.add_listener(self._on_companies_changed)
         else:
             self.m365_company_directory = None
+            self.company_service = None
         self.m365_workspace = M365LauncherWidget(
             self.workspace_stack,
             company_directory=self.m365_company_directory,
+            company_service=self.company_service,
             scratchpad_service=self.scratchpad_service,
             image_service=self.image_service,
             execution_coordinator=self.m365_execution_coordinator,
@@ -419,11 +477,17 @@ class TechPadMainWindow(QMainWindow):
         self.m365_workspace.save_requested.connect(self._execute_save)
         self.m365_workspace.send_default_email_requested.connect(self._on_send_active_ticket_to_default_email)
 
-        # Wrap existing workspace_stack + full-page HistorySearchPage inside main_stack
+        # Wrap existing workspace_stack + full-page HistorySearchPage + CompanyDirectoryPage inside main_stack
         self.main_stack = QStackedWidget(self)
         self.main_stack.addWidget(self.workspace_stack)
         self.history_search_page = HistorySearchPage(get_conn=self._get_history_db_conn, parent=self)
         self.main_stack.addWidget(self.history_search_page)
+        self.company_directory_page = CompanyDirectoryPage(
+            company_service=self.company_service,
+            scratchpad_service=self.scratchpad_service,
+            parent=self,
+        )
+        self.main_stack.addWidget(self.company_directory_page)
         self.main_stack.setCurrentWidget(self.workspace_stack)
         self.active_workspace_widget = self.workspace_stack
         self.history_search_page.back_requested.connect(self.close_history_search_page)
@@ -432,6 +496,17 @@ class TechPadMainWindow(QMainWindow):
         self.history_search_page.note_modified.connect(self._on_editor_modified)
         self.history_search_page.save_requested.connect(self._execute_save)
         self.history_search_page.send_default_email_requested.connect(self._on_send_active_ticket_to_default_email)
+        self.company_directory_page.back_requested.connect(self.close_company_directory_page)
+        self.company_directory_page.assign_active_ticket_requested.connect(self._assign_company_to_active_ticket)
+        self.company_directory_page.open_m365_company_requested.connect(self._open_m365_for_company)
+        self.company_directory_page.focus_active_ticket_requested.connect(self._focus_ticket_from_company_directory)
+        self.company_directory_page.restore_ticket_requested.connect(self._restore_ticket_from_company_directory)
+        self.company_directory_page.split_restore_ticket_requested.connect(
+            self._split_restore_ticket_from_company_directory
+        )
+        self.company_directory_page.note_modified.connect(self._on_editor_modified)
+        self.company_directory_page.save_requested.connect(self._execute_save)
+        self.company_directory_page.send_default_email_requested.connect(self._on_send_active_ticket_to_default_email)
         self.setCentralWidget(self.main_stack)
 
         # Formatting & System Toolbars (Two-Row Header)
@@ -457,7 +532,7 @@ class TechPadMainWindow(QMainWindow):
         self.toolbar.split_view_requested.connect(self._toggle_split_view)
         self.toolbar.mini_hud_requested.connect(self.toggle_mini_hud_mode)
         self.toolbar.opacity_changed.connect(self._on_opacity_changed)
-        self.toolbar.history_requested.connect(self._toggle_history_drawer)
+        self.toolbar.history_requested.connect(self._on_toolbar_history_button_clicked)
         self.toolbar.settings_requested.connect(self._open_settings_dialog)
         self.toolbar.m365_requested.connect(self.switch_workspace)
         self.toolbar.command_palette_requested.connect(self._open_command_palette)
@@ -496,6 +571,7 @@ class TechPadMainWindow(QMainWindow):
         self.toolbar.stopwatch.status_message_requested.connect(self.status_bar.showMessage)
         self.m365_workspace.status_message_requested.connect(self.status_bar.showMessage)
         self.history_search_page.status_message_requested.connect(self.status_bar.showMessage)
+        self.company_directory_page.status_message_requested.connect(self.status_bar.showMessage)
 
         # 1. Toggle Always-on-Top Mini-HUD button in status bar (down-left corner for 1-click restore in HUD mode)
         self.btn_status_hud = QPushButton("📌")
@@ -550,7 +626,9 @@ class TechPadMainWindow(QMainWindow):
         self.btn_history_active_ticket.setVisible(False)
         self.status_bar.addWidget(self.btn_history_active_ticket)
         self.history_search_page.ticket_panel_toggle.toggled.connect(self.btn_history_active_ticket.setChecked)
+        self.history_search_page.ticket_panel_toggle.toggled.connect(self._on_history_ticket_panel_toggled)
         self.history_search_page.btn_active_ticket = self.btn_history_active_ticket
+        self.company_directory_page.ticket_panel_toggle.toggled.connect(self._on_company_ticket_panel_toggled)
 
         # 4. Full-page History Search button in status bar (rewired; top 🕰️ button keeps toggling drawer)
         self.btn_toggle_drawer = QPushButton("🕰️")
@@ -563,6 +641,17 @@ class TechPadMainWindow(QMainWindow):
         self.btn_toggle_drawer.setToolTip("History Search (Ctrl+Shift+F)")
         self.btn_toggle_drawer.clicked.connect(self.toggle_history_search_page)
         self.status_bar.addWidget(self.btn_toggle_drawer)
+
+        # 4a. Company Directory button in status bar (immediately right of 🕰️)
+        self.btn_companies = QPushButton("🏢")
+        self.btn_companies.setObjectName("btnSecondary")
+        self.btn_companies.setFlat(True)
+        self.btn_companies.setStyleSheet("padding: 2px 6px;")
+        self.btn_companies.setCheckable(True)
+        self.btn_companies.setAccessibleName("Company Directory")
+        self.btn_companies.setToolTip("Company Directory")
+        self.btn_companies.clicked.connect(self.toggle_company_directory_page)
+        self.status_bar.addWidget(self.btn_companies)
 
         # 4b. Compact Detach Active Ticket to Separate Window button (↗ / Ctrl+Shift+N)
         self.btn_detach_ticket = QPushButton("↗")
@@ -636,9 +725,10 @@ class TechPadMainWindow(QMainWindow):
             self.secondary_tab_widget,
             self.m365_workspace,
             self.history_search_page,
+            self.company_directory_page,
         ]
         apply_glow_to_buttons(glow_roots)
-        apply_glow_to_inputs([self.history_drawer, self.m365_workspace, self.history_search_page])
+        apply_glow_to_inputs([self.history_drawer, self.m365_workspace, self.history_search_page, self.company_directory_page])
 
         # 8. Dynamic app gradient backdrop & interactive mouse-hover glass overlay
         self.glass_backdrop = install_glass_backdrop(self)
@@ -652,6 +742,23 @@ class TechPadMainWindow(QMainWindow):
         """Toggles the M365 active ticket sidebar."""
         if hasattr(self, "m365_workspace") and hasattr(self.m365_workspace, "ticket_panel_toggle"):
             self.m365_workspace.ticket_panel_toggle.setChecked(self.btn_m365_active_ticket.isChecked())
+
+    def _on_toolbar_history_button_clicked(self) -> None:
+        """Top-bar button: toggles 🗒️ Active Ticket pane on History/Company pages, else 🕰️ History drawer."""
+        if self.is_history_search_page:
+            self.history_search_page.ticket_panel_toggle.setChecked(self.toolbar.btn_history.isChecked())
+        elif self.is_company_directory_page:
+            self.company_directory_page.ticket_panel_toggle.setChecked(self.toolbar.btn_history.isChecked())
+        else:
+            self._toggle_history_drawer()
+
+    def _on_history_ticket_panel_toggled(self, checked: bool) -> None:
+        if self.is_history_search_page:
+            self.toolbar.set_active_ticket_pane_checked(checked)
+
+    def _on_company_ticket_panel_toggled(self, checked: bool) -> None:
+        if self.is_company_directory_page:
+            self.toolbar.set_active_ticket_pane_checked(checked)
 
     def _toggle_history_active_ticket(self) -> None:
         """Toggles the Active Ticket right pane inside the History Search workspace."""
@@ -671,6 +778,8 @@ class TechPadMainWindow(QMainWindow):
                 self.btn_history_active_ticket.setVisible(False)
             if hasattr(self, "btn_toggle_drawer"):
                 self.btn_toggle_drawer.setVisible(False)
+            if hasattr(self, "btn_companies"):
+                self.btn_companies.setVisible(False)
             if hasattr(self, "btn_detach_ticket"):
                 self.btn_detach_ticket.setVisible(False)
             if hasattr(self, "btn_m365_categories"):
@@ -691,6 +800,33 @@ class TechPadMainWindow(QMainWindow):
                 self.btn_toggle_drawer.setToolTip("Return to T-Notes workspace (Ctrl+Shift+F)")
                 self.btn_toggle_drawer.setAccessibleName("T-Notes")
                 self.btn_toggle_drawer.setVisible(True)
+            if hasattr(self, "btn_companies"):
+                self.btn_companies.setVisible(True)
+                self.btn_companies.setChecked(False)
+            if hasattr(self, "btn_detach_ticket"):
+                self.btn_detach_ticket.setVisible(False)
+            if hasattr(self, "btn_m365_categories"):
+                self.btn_m365_categories.setVisible(False)
+            if hasattr(self, "btn_m365_active_ticket"):
+                self.btn_m365_active_ticket.setVisible(False)
+            if hasattr(self, "btn_related_history"):
+                self.btn_related_history.setVisible(False)
+        elif self.is_company_directory_page:
+            if hasattr(self, "btn_toggle_split"):
+                self.btn_toggle_split.setVisible(False)
+            if hasattr(self, "btn_switch_split_pane"):
+                self.btn_switch_split_pane.setVisible(False)
+            if hasattr(self, "btn_history_active_ticket"):
+                self.btn_history_active_ticket.setVisible(False)
+            if hasattr(self, "btn_toggle_drawer"):
+                self.btn_toggle_drawer.setText("🕰️")
+                self.btn_toggle_drawer.setToolTip("History Search (Ctrl+Shift+F)")
+                self.btn_toggle_drawer.setAccessibleName("History Search")
+                self.btn_toggle_drawer.setVisible(True)
+                self.btn_toggle_drawer.setChecked(False)
+            if hasattr(self, "btn_companies"):
+                self.btn_companies.setVisible(True)
+                self.btn_companies.setChecked(True)
             if hasattr(self, "btn_detach_ticket"):
                 self.btn_detach_ticket.setVisible(False)
             if hasattr(self, "btn_m365_categories"):
@@ -711,6 +847,9 @@ class TechPadMainWindow(QMainWindow):
                 self.btn_toggle_drawer.setToolTip("History Search (Ctrl+Shift+F)")
                 self.btn_toggle_drawer.setAccessibleName("History Search")
                 self.btn_toggle_drawer.setVisible(True)
+            if hasattr(self, "btn_companies"):
+                self.btn_companies.setVisible(True)
+                self.btn_companies.setChecked(False)
             if hasattr(self, "btn_detach_ticket"):
                 self.btn_detach_ticket.setVisible(True)
             if hasattr(self, "btn_m365_categories"):
@@ -828,6 +967,8 @@ class TechPadMainWindow(QMainWindow):
         """Flush notes, then select the existing M365 page without rebuilding notes."""
         if self.is_history_search_page:
             self.close_history_search_page()
+        if self.is_company_directory_page:
+            self.close_company_directory_page()
         if self.is_m365_workspace:
             return True
         pending = {sid for sid, timer in self._debounce_timers.items() if timer.is_active()}
@@ -1403,10 +1544,12 @@ class TechPadMainWindow(QMainWindow):
         focus_w = QApplication.focusWidget()
         m365_ed = getattr(self.m365_workspace, "ticket_editor", None) if hasattr(self, "m365_workspace") else None
         hist_ed = getattr(self.history_search_page, "ticket_editor", None) if hasattr(self, "history_search_page") else None
-        if isinstance(focus_w, TechPadEditor) and focus_w not in (m365_ed, hist_ed):
+        comp_ed = getattr(self.company_directory_page, "ticket_editor", None) if hasattr(self, "company_directory_page") else None
+        sidebar_editors = (m365_ed, hist_ed, comp_ed)
+        if isinstance(focus_w, TechPadEditor) and focus_w not in sidebar_editors:
             self._logical_active_scratchpad_id = focus_w.scratchpad_id
             return focus_w
-        if focus_w and isinstance(focus_w.parent(), TechPadEditor) and focus_w.parent() not in (m365_ed, hist_ed):
+        if focus_w and isinstance(focus_w.parent(), TechPadEditor) and focus_w.parent() not in sidebar_editors:
             self._logical_active_scratchpad_id = focus_w.parent().scratchpad_id
             return focus_w.parent()
 
@@ -1430,7 +1573,7 @@ class TechPadMainWindow(QMainWindow):
         # 4. Check toolbar's current editor reference (strictly inside Main panes)
         if hasattr(self, "toolbar") and self.toolbar._current_editor:
             tb_ed = self.toolbar._current_editor
-            if tb_ed not in (m365_ed, hist_ed):
+            if tb_ed not in sidebar_editors:
                 _, tw, _ = self._find_editor_by_id(tb_ed.scratchpad_id)
                 if tw in (self.tab_widget, self.secondary_tab_widget) and (tb_ed.isVisible() or (tw and not tw.isHidden())):
                     return tb_ed
@@ -1439,11 +1582,15 @@ class TechPadMainWindow(QMainWindow):
         return prim_ed or sec_ed
 
     def _get_active_editor(self) -> Optional[TechPadEditor]:
-        """Returns the currently active editor (History Active Ticket editor when in History module, else tab pane editor)."""
+        """Returns the currently active editor (History/Company Active Ticket editor when on those pages, else tab pane editor)."""
         if self.is_history_search_page:
             hist_ed = getattr(self.history_search_page, "ticket_editor", None)
             if hist_ed is not None and getattr(self.history_search_page, "_active_editor", None) is not None:
                 return hist_ed
+        if self.is_company_directory_page:
+            comp_ed = getattr(self.company_directory_page, "ticket_editor", None)
+            if comp_ed is not None and getattr(self.company_directory_page, "_active_editor", None) is not None:
+                return comp_ed
         return self._get_underlying_tab_editor()
 
     def _find_editor_by_id(self, scratchpad_id: int):
@@ -1532,7 +1679,7 @@ class TechPadMainWindow(QMainWindow):
             "quick_tools": lambda ed: self._open_quick_tools(target_editor=ed),
             "translate": lambda ed, append_below: self._on_translate_selection(append_below, target_editor=ed),
             "ocr": lambda ed: self._on_screenshot_ocr_requested(target_editor=ed),
-            "kaomoji": lambda ed, single: self._on_insert_kaomoji(single, target_editor=ed),
+            "kaomoji": lambda ed, alternate_mode: self._on_insert_kaomoji(alternate_mode, target_editor=ed),
         }
 
     def _get_or_create_detached_window(self) -> DetachedTicketWindow:
@@ -1544,6 +1691,7 @@ class TechPadMainWindow(QMainWindow):
                 scratchpad_service=self.scratchpad_service,
                 image_service=self.image_service,
                 company_directory=getattr(self, "m365_company_directory", None),
+                company_service=getattr(self, "company_service", None),
                 execution_coordinator=self.m365_execution_coordinator,
                 get_history_conn=self._get_history_db_conn,
                 action_handlers=handlers,
@@ -1554,9 +1702,13 @@ class TechPadMainWindow(QMainWindow):
             win.move_ticket_to_detached_split_requested.connect(self.move_ticket_to_detached_split)
             win.close_detached_split_requested.connect(self.close_detached_split_pane)
             win.restore_ticket_requested.connect(self.restore_ticket_into_detached)
+            win.split_restore_ticket_requested.connect(self.split_restore_into_detached)
+            win.focus_ticket_requested.connect(self._focus_existing_tab_in_main)
             win.note_modified.connect(self._on_editor_modified)
             if self.scratchpad_service:
                 win.toolbar.update_templates_menu(self.scratchpad_service.get_custom_templates())
+            win.apply_iridescent_fx_setting(getattr(self, "_iridescent_fx_enabled", True))
+            win.apply_kaomoji_color_mode_setting(self.get_kaomoji_color_mode())
             self._detached_window = win
         else:
             self._detached_window.set_providers(
@@ -1565,6 +1717,7 @@ class TechPadMainWindow(QMainWindow):
                 scratchpad_service=self.scratchpad_service,
                 image_service=self.image_service,
                 company_directory=getattr(self, "m365_company_directory", None),
+                company_service=getattr(self, "company_service", None),
                 execution_coordinator=self.m365_execution_coordinator,
                 get_history_conn=self._get_history_db_conn,
                 action_handlers=handlers,
@@ -1632,6 +1785,41 @@ class TechPadMainWindow(QMainWindow):
             self.history_search_page._reload_clients()
             self.history_search_page._run_fresh_search()
         return True
+
+    def split_restore_into_detached(self, scratchpad_id: int) -> bool:
+        """Restores an archived ticket directly into DetachedTicketWindow's Split Pane."""
+        ticket = self.scratchpad_service.restore_ticket(scratchpad_id)
+        if not ticket:
+            return False
+        moved = self.move_ticket_to_detached_split(scratchpad_id)
+        if self._detached_window is not None:
+            self._detached_window.close_company_directory_page()
+        if hasattr(self, "history_drawer"):
+            self.history_drawer.refresh_list()
+        if hasattr(self, "history_search_page"):
+            self.history_search_page._reload_clients()
+            self.history_search_page._run_fresh_search()
+        self._update_related_history_pill()
+        return moved
+
+    def _focus_existing_tab_in_main(self, scratchpad_id: int) -> None:
+        """Focuses an active tab owned by Main T-Notes and brings Main to the foreground."""
+        if self.is_company_directory_page:
+            self.close_company_directory_page()
+        if self.is_history_search_page:
+            self.close_history_search_page()
+        if self.is_m365_workspace:
+            self.show_notes_workspace()
+        ed, tw, idx = self._find_editor_by_id(scratchpad_id)
+        if ed is not None and tw in (self.tab_widget, self.secondary_tab_widget) and idx >= 0:
+            if tw is self.secondary_tab_widget and self.secondary_tab_widget.isHidden():
+                self.open_split_view(target_scratchpad_id=scratchpad_id)
+            else:
+                tw.setCurrentIndex(idx)
+                ed.sync_document_width()
+                ed.setFocus()
+                self._on_editor_focused(scratchpad_id)
+            self._activate_and_focus(ed)
 
     def move_ticket_to_detached_split(self, scratchpad_id: int) -> bool:
         """Moves any non-archived ticket cleanly into DetachedTicketWindow's Split Pane (single-owner)."""
@@ -1804,6 +1992,8 @@ class TechPadMainWindow(QMainWindow):
             self.lbl_active_info.setText("")
             self._update_telemetry(None)
             self.toolbar.stopwatch.pause_timer()
+            if self.is_history_search_page or self.is_company_directory_page:
+                self._sync_open_page_active_ticket(None)
 
     _detach_active_tab = detach_active_ticket
 
@@ -2065,18 +2255,23 @@ class TechPadMainWindow(QMainWindow):
         )
 
         self._logical_active_scratchpad_id = scratchpad_id
-        if (
-            self.is_history_search_page
-            and getattr(self.history_search_page, "ticket_editor", None) is not None
-            and getattr(self.history_search_page, "_active_editor", None) is not None
-            and self.history_search_page.ticket_editor.scratchpad_id == scratchpad_id
-        ):
-            self.toolbar.set_active_editor(self.history_search_page.ticket_editor)
-            if not already_focused:
-                self._update_telemetry(self.history_search_page.ticket_editor)
-            self._sync_decorative_animations(getattr(self.history_search_page.ticket_editor, "_is_mouse_dragging", False))
-            if self.toolbar.stopwatch.current_scratchpad_id == scratchpad_id:
-                return
+        if self.is_history_search_page or self.is_company_directory_page:
+            active_page = self.history_search_page if self.is_history_search_page else self.company_directory_page
+            if getattr(active_page, "_active_editor", None) is not editor:
+                self._sync_open_page_active_ticket(editor)
+            page_ed = getattr(active_page, "ticket_editor", None)
+            if page_ed is not None and getattr(active_page, "_active_editor", None) is not None:
+                self.toolbar.set_active_editor(page_ed)
+                if not already_focused:
+                    self._update_telemetry(page_ed)
+                self._sync_decorative_animations(getattr(page_ed, "_is_mouse_dragging", False))
+                if self.toolbar.stopwatch.current_scratchpad_id == scratchpad_id:
+                    return
+            else:
+                self.toolbar.set_active_editor(editor)
+                if not already_focused:
+                    self._update_telemetry(editor)
+                self._sync_decorative_animations(getattr(editor, "_is_mouse_dragging", False))
         else:
             self.toolbar.set_active_editor(editor)
             if not already_focused:
@@ -2120,6 +2315,8 @@ class TechPadMainWindow(QMainWindow):
             self.lbl_active_info.setText("")
             self._update_telemetry(None)
             self.toolbar.stopwatch.pause_timer()
+            if self.is_history_search_page or self.is_company_directory_page:
+                self._sync_open_page_active_ticket(None)
 
         if getattr(self, "is_mini_hud", False):
             t_label = ""
@@ -2131,9 +2328,9 @@ class TechPadMainWindow(QMainWindow):
                     t_label = f" — #{t_num}" + (f" ({client})" if client else "")
             self.setWindowTitle(f"📌 [HUD] {APP_NAME}{t_label}")
 
-    def _on_tab_double_clicked(self, index: int) -> None:
-        """Opens modal dialog to edit ticket metadata."""
-        editor = self.tab_widget.get_editor_at(index)
+    def _edit_tab_metadata(self, tw: TechPadTabWidget, index: int) -> None:
+        """Opens EditTicketDialog for a tab in either pane and refreshes tab + status readout."""
+        editor = tw.get_editor_at(index)
         if not editor:
             return
 
@@ -2143,6 +2340,7 @@ class TechPadMainWindow(QMainWindow):
             client_name=ticket.get("client_name", ""),
             title=ticket.get("title", ""),
             parent=self,
+            company_service=getattr(self, "company_service", None),
         )
         if dlg.exec():
             data = dlg.get_data()
@@ -2153,22 +2351,35 @@ class TechPadMainWindow(QMainWindow):
                 title=data["title"],
             )
 
-            # Preserve elapsed seconds in updated tab title
-            elapsed = 0
             if self.toolbar.stopwatch.current_scratchpad_id == editor.scratchpad_id:
                 elapsed = self.toolbar.stopwatch.elapsed_seconds
             else:
                 elapsed = ticket.get("elapsed_seconds", 0) or 0
 
-            # Update tab title (preserving checklist badge and progress)
-            self.tab_widget.update_tab_title(
+            tw.update_tab_title(
                 index=index,
                 ticket_number=data["ticket_number"],
                 client_name=data["client_name"],
                 title=data["title"],
                 elapsed_seconds=elapsed,
             )
-            self._on_current_tab_changed(index)
+            updated_ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) or {
+                "ticket_number": data["ticket_number"],
+                "client_name": data["client_name"],
+                "title": data["title"],
+            }
+            if self._logical_active_scratchpad_id == editor.scratchpad_id or tw.currentIndex() == index:
+                self.lbl_active_info.setText(format_active_ticket_text(updated_ticket))
+            if tw is self.secondary_tab_widget:
+                self._on_secondary_tab_changed(index)
+            else:
+                self._on_current_tab_changed(index)
+            if self.is_history_search_page or self.is_company_directory_page:
+                self._sync_open_page_active_ticket(editor)
+
+    def _on_tab_double_clicked(self, index: int) -> None:
+        """Opens modal dialog to edit ticket metadata."""
+        self._edit_tab_metadata(self.tab_widget, index)
 
     def _close_current_tab(self) -> None:
         """Closes the current active tab in whichever pane currently has focus."""
@@ -2345,9 +2556,41 @@ class TechPadMainWindow(QMainWindow):
             if not paused:
                 self.embedding_indexer.sync_config()
 
+    def _on_setting_changed(self, key: str, value: str) -> None:
+        """Handles live setting updates pushed through SettingsService."""
+        if key == SettingsService.IRIDESCENT_FX_KEY:
+            enabled = str(value).strip().lower() in ("true", "1", "yes")
+            self.apply_iridescent_fx_setting(enabled)
+        elif key == SettingsService.KAOMOJI_COLOR_MODE_KEY:
+            self.apply_kaomoji_color_mode_setting(value)
+
+    def get_kaomoji_color_mode(self) -> str:
+        """Returns the active persisted Kaomoji color mode ('semantic' or 'gradient')."""
+        if self.settings_service is not None:
+            return self.settings_service.get_kaomoji_color_mode()
+        return normalize_kaomoji_color_mode(getattr(self, "_kaomoji_color_mode", KAOMOJI_COLOR_MODE_SEMANTIC))
+
+    def apply_kaomoji_color_mode_setting(self, mode: str) -> None:
+        """Applies Kaomoji color mode preference across Main and Detached windows."""
+        self._kaomoji_color_mode = normalize_kaomoji_color_mode(mode)
+        if getattr(self, "_detached_window", None) is not None:
+            self._detached_window.apply_kaomoji_color_mode_setting(self._kaomoji_color_mode)
+
+    def apply_iridescent_fx_setting(self, enabled: bool) -> None:
+        """Applies iridescent caret & scrollbar preference across Main and Detached windows."""
+        self._iridescent_fx_enabled = bool(enabled)
+        set_global_iridescent_fx_enabled(self._iridescent_fx_enabled)
+        apply_iridescent_fx_to_window(self, self._iridescent_fx_enabled)
+        if getattr(self, "_detached_window", None) is not None:
+            self._detached_window.apply_iridescent_fx_setting(self._iridescent_fx_enabled)
+
     def _open_settings_dialog(self) -> None:
         """Opens preferences dialog and applies updated settings."""
-        current_settings = self.session_service.get_settings()
+        current_settings = (
+            self.settings_service.get_all_settings()
+            if self.settings_service is not None
+            else self.session_service.get_settings()
+        )
         dlg = SettingsDialog(
             current_settings,
             parent=self,
@@ -2357,7 +2600,16 @@ class TechPadMainWindow(QMainWindow):
         )
         if dlg.exec():
             new_settings = dlg.get_settings()
-            self.session_service.save_settings(new_settings)
+            if self.settings_service is not None:
+                self.settings_service.save_settings(new_settings)
+            else:
+                self.session_service.save_settings(new_settings)
+                if SettingsService.IRIDESCENT_FX_KEY in new_settings:
+                    self.apply_iridescent_fx_setting(
+                        new_settings[SettingsService.IRIDESCENT_FX_KEY].strip().lower() in ("true", "1", "yes")
+                    )
+                if SettingsService.KAOMOJI_COLOR_MODE_KEY in new_settings:
+                    self.apply_kaomoji_color_mode_setting(new_settings[SettingsService.KAOMOJI_COLOR_MODE_KEY])
             if "window_opacity" in new_settings:
                 val = int(new_settings["window_opacity"])
                 self.setWindowOpacity(val / 100.0)
@@ -2462,8 +2714,14 @@ class TechPadMainWindow(QMainWindow):
             self.m365_workspace.update_templates_menu(custom_templates)
         if hasattr(self, "history_search_page") and hasattr(self.history_search_page, "update_templates_menu"):
             self.history_search_page.update_templates_menu(custom_templates)
+        if hasattr(self, "company_directory_page") and hasattr(self.company_directory_page, "update_templates_menu"):
+            self.company_directory_page.update_templates_menu(custom_templates)
         if getattr(self, "_detached_window", None) is not None:
             self._detached_window.toolbar.update_templates_menu(custom_templates)
+            if getattr(self._detached_window, "history_search_page", None) is not None:
+                self._detached_window.history_search_page.update_templates_menu(custom_templates)
+            if getattr(self._detached_window, "company_directory_page", None) is not None:
+                self._detached_window.company_directory_page.update_templates_menu(custom_templates)
 
     def _on_add_new_template(self) -> None:
         """Opens dialog to manage (create, modify, delete) custom templates with rich formatting."""
@@ -2904,6 +3162,8 @@ class TechPadMainWindow(QMainWindow):
                 editor = self.m365_workspace._active_editor
             elif self.is_history_search_page and getattr(self.history_search_page, "_active_editor", None):
                 editor = self.history_search_page._active_editor
+            elif self.is_company_directory_page and getattr(self.company_directory_page, "_active_editor", None):
+                editor = self.company_directory_page._active_editor
         if not editor:
             editor = self._get_active_editor()
         if not editor:
@@ -2989,12 +3249,16 @@ class TechPadMainWindow(QMainWindow):
             cursor.endEditBlock()
             editor.setTextCursor(cursor)
 
+        req = self.capture_active_ticket_request(target_editor=editor)
+        ticket_context = TicketContextBuilder(TechToolsService).build(req) if req is not None else None
         dlg = SummaryFormatterDialog(
             ticket=ticket,
             session_service=self.session_service,
             parent=self,
             ai_bridge=getattr(self, "ai_bridge", None),
             append_to_note_callback=_append_handoff,
+            ticket_context=ticket_context,
+            ollama_client=self._build_ollama_client(),
         )
         if auto_trigger_handoff:
             QTimer.singleShot(0, dlg.trigger_ai_handoff)
@@ -3075,18 +3339,136 @@ class TechPadMainWindow(QMainWindow):
             open_active_ticket_pane=True,
         )
 
-    def _on_insert_kaomoji(self, single: bool = False, *, target_editor: Optional[TechPadEditor] = None) -> None:
-        """Inserts a random kaomoji line (or single kaomoji) into the active editor."""
+    def _on_insert_kaomoji(self, alternate_mode: bool = False, *, target_editor: Optional[TechPadEditor] = None) -> None:
+        """Inserts a colorized random kaomoji line into the active editor (Shift+Click flips mode)."""
         editor = target_editor or self._get_active_editor()
         if editor is not None:
-            editor.insert_random_kaomoji_line(single=single)
+            saved_mode = self.get_kaomoji_color_mode()
+            mode = opposite_kaomoji_color_mode(saved_mode) if alternate_mode else saved_mode
+            editor.insert_random_kaomoji_line(single=False, color_mode=mode)
             editor.setFocus()
+
+    def _build_ollama_client(self) -> OllamaClient:
+        """Builds a configured OllamaClient from persisted app_settings."""
+        ollama_url = self.session_service.get_setting("ollama_base_url", "http://127.0.0.1:11434")
+        ollama_model = (
+            self.session_service.get_setting("ollama_chat_model", "")
+            or self.session_service.get_setting("ollama_model", "qwen3.5:4b")
+        )
+        return OllamaClient(base_url=ollama_url, model=ollama_model)
 
     def _build_translation_service(self) -> TranslationService:
         """Builds TranslationService configured from persisted app_settings."""
-        ollama_url = self.session_service.get_setting("ollama_base_url", "http://127.0.0.1:11434")
-        ollama_model = self.session_service.get_setting("ollama_model", "qwen3.5:4b")
-        return TranslationService(ollama_url=ollama_url, ollama_model=ollama_model)
+        return TranslationService(ollama=self._build_ollama_client())
+
+    def capture_active_ticket_request(
+        self,
+        target_editor: Optional[TechPadEditor] = None,
+    ) -> Optional[TicketContextRequest]:
+        """Snapshots the currently focused editor, split pane, stopwatch, and M365 output on the UI thread."""
+        editor = target_editor or self._resolve_translation_target_editor()
+        if editor is None:
+            return None
+        self.ensure_editor_loaded(editor)
+        doc = editor.document()
+        plain_text = doc.toPlainText()
+        cursor = editor.textCursor()
+        start = cursor.selectionStart()
+        end = cursor.selectionEnd()
+        selection_text = plain_text[start:end] if end > start else ""
+
+        ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) or {}
+        title = " — ".join(
+            part
+            for part in (
+                str(ticket.get("ticket_number", "") or "").strip(),
+                str(ticket.get("client_name", "") or "").strip(),
+                str(ticket.get("title", "") or "").strip(),
+            )
+            if part
+        )
+
+        elapsed_seconds = int(ticket.get("elapsed_seconds") or 0)
+        if self.toolbar.stopwatch.current_scratchpad_id == editor.scratchpad_id:
+            elapsed_seconds = max(elapsed_seconds, int(self.toolbar.stopwatch.elapsed_seconds))
+        elif (
+            self._detached_window is not None
+            and self._detached_window.toolbar.stopwatch.current_scratchpad_id == editor.scratchpad_id
+        ):
+            elapsed_seconds = max(
+                elapsed_seconds, int(self._detached_window.toolbar.stopwatch.elapsed_seconds)
+            )
+
+        split_pane_title = ""
+        split_pane_text = ""
+        split_ed: Optional[TechPadEditor] = None
+        if (
+            self._detached_window is not None
+            and editor.window() is self._detached_window
+            and self._detached_window.is_split_view_active
+        ):
+            if self._detached_window.secondary_tab_widget.indexOf(editor) != -1:
+                split_ed = self._detached_window.tab_widget.get_current_editor()
+            else:
+                split_ed = self._detached_window.secondary_tab_widget.get_current_editor()
+        elif self.is_split_view_active:
+            if self.secondary_tab_widget.indexOf(editor) != -1:
+                split_ed = self.tab_widget.get_current_editor()
+            else:
+                split_ed = self.secondary_tab_widget.get_current_editor()
+
+        if split_ed is not None and split_ed is not editor:
+            self.ensure_editor_loaded(split_ed)
+            split_ticket = self.scratchpad_service.get_ticket(split_ed.scratchpad_id) or {}
+            split_pane_title = " — ".join(
+                part
+                for part in (
+                    str(split_ticket.get("ticket_number", "") or "").strip(),
+                    str(split_ticket.get("client_name", "") or "").strip(),
+                    str(split_ticket.get("title", "") or "").strip(),
+                )
+                if part
+            )
+            split_pane_text = split_ed.document().toPlainText()
+
+        last_m365_summary = ""
+        for ws in (
+            getattr(self._detached_window, "m365_workspace", None)
+            if self._detached_window is not None
+            else None,
+            getattr(self, "m365_workspace", None),
+        ):
+            if ws is not None and getattr(ws, "results_output", None) is not None:
+                candidate = ws.results_output.toPlainText().strip()
+                if candidate:
+                    last_m365_summary = candidate
+                    break
+
+        return TicketContextRequest(
+            ticket_id=str(ticket.get("id", "") or editor.scratchpad_id),
+            title=title,
+            plain_text=plain_text,
+            selection_text=selection_text,
+            selection_start=start,
+            selection_end=end,
+            elapsed_seconds=elapsed_seconds,
+            split_pane_title=split_pane_title,
+            split_pane_text=split_pane_text,
+            last_m365_summary=last_m365_summary,
+        )
+
+    def _set_translating_ui_state(self, active: bool) -> None:
+        self.toolbar.set_translating_state(active)
+        if self._detached_window is not None:
+            self._detached_window.toolbar.set_translating_state(active)
+
+    def _show_translation_status(self, message: str, timeout_ms: int = 4000, editor: Optional[TechPadEditor] = None) -> None:
+        self.status_bar.showMessage(message, timeout_ms)
+        if self._detached_window is not None and (
+            self._detached_window.isActiveWindow()
+            or (editor is not None and editor.window() is self._detached_window)
+        ):
+            self._detached_window.status_bar.showMessage(message, timeout_ms)
 
     def _resolve_translation_target_editor(self) -> Optional[TechPadEditor]:
         """Resolves whichever editor currently holds focus (Notes, Split, HUD, M365, History, or Detached)."""
@@ -3099,6 +3481,8 @@ class TechPadMainWindow(QMainWindow):
             return self.m365_workspace.ticket_editor
         if self.is_history_search_page and getattr(self.history_search_page, "ticket_editor", None) is not None:
             return self.history_search_page.ticket_editor
+        if self.is_company_directory_page and getattr(self.company_directory_page, "ticket_editor", None) is not None:
+            return self.company_directory_page.ticket_editor
         if self._detached_window is not None and self._detached_window.isActiveWindow():
             det_ed = self._detached_window.get_active_editor()
             if det_ed is not None:
@@ -3121,46 +3505,28 @@ class TechPadMainWindow(QMainWindow):
         editor = target_editor or self._resolve_translation_target_editor()
         if editor is None:
             return
-        self.ensure_editor_loaded(editor)
-        cursor = editor.textCursor()
-        if not cursor.hasSelection() or not cursor.selectedText().strip():
-            self.status_bar.showMessage("Highlight French text to translate", 3000)
+        req = self.capture_active_ticket_request(target_editor=editor)
+        if req is None or not req.selection_text.strip():
+            self._show_translation_status("Highlight French text to translate", 3000, editor=editor)
             return
 
         doc = editor.document()
-        full_text = doc.toPlainText()
-        start = cursor.selectionStart()
-        end = cursor.selectionEnd()
-        original = full_text[start:end]
-        if not original.strip():
-            self.status_bar.showMessage("Highlight French text to translate", 3000)
-            return
-
-        ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) or {}
-        ticket_title = " - ".join(
-            part
-            for part in (
-                str(ticket.get("ticket_number", "") or "").strip(),
-                str(ticket.get("client_name", "") or "").strip(),
-                str(ticket.get("title", "") or "").strip(),
-            )
-            if part
-        )
         use_context = self.session_service.get_setting("translation_use_context", "true").lower() == "true"
+        ticket_context = TicketContextBuilder(TechToolsService).build(req)
 
         self._translation_in_flight = True
-        self.toolbar.set_translating_state(True)
+        self._set_translating_ui_state(True)
         pulse_widget_glow(self.toolbar.btn_translate, "#38bdf8", 700)
-        self.status_bar.showMessage("🌐 Translating selection (FR → EN)...", 4000)
+        if self._detached_window is not None and editor.window() is self._detached_window:
+            pulse_widget_glow(self._detached_window.toolbar.btn_translate, "#38bdf8", 700)
+        self._show_translation_status("🌐 Translating selection (FR → EN)...", 4000, editor=editor)
 
         service = self._build_translation_service()
         worker = TranslationWorker(
             service=service,
-            selected_text=original,
-            start=start,
-            end=end,
-            ticket_title=ticket_title,
-            ticket_full_text=full_text,
+            selected_text_or_context=ticket_context,
+            start=req.selection_start,
+            end=req.selection_end,
             use_context=use_context,
         )
         self._active_translation_worker = worker
@@ -3169,7 +3535,9 @@ class TechPadMainWindow(QMainWindow):
                 d, ed, app, res, s, e, orig
             )
         )
-        worker.signals.failed.connect(self._on_translation_failed)
+        worker.signals.failed.connect(
+            lambda err, ed=editor: self._on_translation_failed(err, editor=ed)
+        )
         QThreadPool.globalInstance().start(worker)
 
     def _on_translation_finished(
@@ -3184,17 +3552,19 @@ class TechPadMainWindow(QMainWindow):
     ) -> None:
         self._translation_in_flight = False
         self._active_translation_worker = None
-        self.toolbar.set_translating_state(False)
+        self._set_translating_ui_state(False)
 
         if result.engine == "none":
-            self.status_bar.showMessage("Highlight French text to translate", 3000)
+            self._show_translation_status("Highlight French text to translate", 3000, editor=editor)
             return
 
         # Stale-edit guard: never overwrite text modified while translation ran
         current_text = doc.toPlainText()
         if current_text[start:end] != original:
             QApplication.clipboard().setText(result.translated_text)
-            self.status_bar.showMessage("Selection changed; translation copied to clipboard", 5000)
+            self._show_translation_status(
+                "Selection changed; translation copied to clipboard", 5000, editor=editor
+            )
             return
 
         cursor = QTextCursor(doc)
@@ -3214,13 +3584,22 @@ class TechPadMainWindow(QMainWindow):
             label = "Ollama (context)" if result.used_context else "Ollama"
         else:
             label = "Argos (offline)"
-        self.status_bar.showMessage(f"✓ Translated via {label} • {result.elapsed_ms} ms", 5000)
+        self._show_translation_status(
+            f"✓ Translated via {label} • {result.elapsed_ms} ms", 5000, editor=editor
+        )
 
-    def _on_translation_failed(self, error_msg: str) -> None:
+    def _on_translation_failed(
+        self,
+        error_msg: str,
+        *,
+        editor: Optional[TechPadEditor] = None,
+    ) -> None:
         self._translation_in_flight = False
         self._active_translation_worker = None
-        self.toolbar.set_translating_state(False)
-        self.status_bar.showMessage(f"Translation unavailable: {error_msg}", 6000)
+        self._set_translating_ui_state(False)
+        self._show_translation_status(
+            f"Translation unavailable: {error_msg}", 6000, editor=editor
+        )
 
     def _resolve_ocr_image_bytes(self, editor: TechPadEditor) -> Optional[bytes]:
         """Reads clipboard image bytes or falls back to the active tab's most recent screenshot."""
@@ -3652,40 +4031,7 @@ class TechPadMainWindow(QMainWindow):
 
     def _on_secondary_tab_double_clicked(self, index: int) -> None:
         """Opens modal dialog to edit ticket metadata in secondary pane."""
-        editor = self.secondary_tab_widget.get_editor_at(index)
-        if not editor:
-            return
-
-        ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) or {}
-        dlg = EditTicketDialog(
-            ticket_number=ticket.get("ticket_number", ""),
-            client_name=ticket.get("client_name", ""),
-            title=ticket.get("title", ""),
-            parent=self,
-        )
-        if dlg.exec():
-            data = dlg.get_data()
-            self.scratchpad_service.update_metadata(
-                scratchpad_id=editor.scratchpad_id,
-                ticket_number=data["ticket_number"],
-                client_name=data["client_name"],
-                title=data["title"],
-            )
-
-            elapsed = 0
-            if self.toolbar.stopwatch.current_scratchpad_id == editor.scratchpad_id:
-                elapsed = self.toolbar.stopwatch.elapsed_seconds
-            else:
-                elapsed = ticket.get("elapsed_seconds", 0) or 0
-
-            self.secondary_tab_widget.update_tab_title(
-                index=index,
-                ticket_number=data["ticket_number"],
-                client_name=data["client_name"],
-                title=data["title"],
-                elapsed_seconds=elapsed,
-            )
-            self._on_secondary_tab_changed(index)
+        self._edit_tab_metadata(self.secondary_tab_widget, index)
 
     def _on_secondary_tab_changed(self, index: int) -> None:
         """Updates active editor in toolbar and synchronizes stopwatch on secondary tab change."""
@@ -4530,6 +4876,8 @@ class TechPadMainWindow(QMainWindow):
         """Open full-page History Search workspace and tuck away right drawer until closed."""
         if self.is_m365_workspace:
             self.show_notes_workspace()
+        if self.is_company_directory_page:
+            self.close_company_directory_page()
         self.flush_all_saves()
         self.m365_workspace.unbind_active_ticket()
 
@@ -4573,6 +4921,10 @@ class TechPadMainWindow(QMainWindow):
             self.toolbar.update_format_states(ticket_ed.currentCharFormat())
             self._update_telemetry(ticket_ed)
         self.bottom_history_btn.setChecked(True)
+        self.toolbar.set_history_button_mode(
+            "active_ticket",
+            checked=self.history_search_page.ticket_panel_toggle.isChecked(),
+        )
         self._update_module_status_bar_buttons(is_m365=False)
         if refresh_default:
             self.history_search_page.refresh_and_focus()
@@ -4581,11 +4933,14 @@ class TechPadMainWindow(QMainWindow):
         """Return from full-page History Search to the active workspace and restore drawer state."""
         if not self.is_history_search_page:
             self.bottom_history_btn.setChecked(False)
+            if not self.is_company_directory_page:
+                self.toolbar.set_history_button_mode("history")
             self._update_module_status_bar_buttons(is_m365=self.is_m365_workspace)
             return
         self.main_stack.setCurrentWidget(self.active_workspace_widget)
         self.history_search_page.unbind_active_ticket()
         self.bottom_history_btn.setChecked(False)
+        self.toolbar.set_history_button_mode("history")
         editor = self._get_underlying_tab_editor()
         self.toolbar.set_active_editor(editor)
         for pane_ed in (
@@ -4603,6 +4958,230 @@ class TechPadMainWindow(QMainWindow):
         if getattr(self, "_right_pane_was_visible", False):
             self.right_history_pane.show()
             self._right_pane_was_visible = False
+
+    def _on_companies_changed(self) -> None:
+        """Keeps M365 Launcher company selectors in sync across Main and Detached windows."""
+        if hasattr(self, "m365_workspace") and hasattr(self.m365_workspace, "refresh_company_directory"):
+            self.m365_workspace.refresh_company_directory()
+        det = getattr(self, "_detached_window", None)
+        if det is not None and det.m365_workspace is not None:
+            det.m365_workspace.refresh_company_directory()
+
+    @property
+    def is_company_directory_page(self) -> bool:
+        return (
+            hasattr(self, "main_stack")
+            and hasattr(self, "company_directory_page")
+            and self.main_stack.currentWidget() is self.company_directory_page
+        )
+
+    def toggle_company_directory_page(self) -> None:
+        if self.is_company_directory_page:
+            self.close_company_directory_page()
+        else:
+            self.open_company_directory_page()
+
+    def open_company_directory_page(self) -> None:
+        """Opens full-page Company Directory workspace cleanly."""
+        if self.is_m365_workspace:
+            self.show_notes_workspace()
+        if self.is_history_search_page:
+            self.close_history_search_page()
+        self.flush_all_saves()
+        self.m365_workspace.unbind_active_ticket()
+
+        editor = self._get_underlying_tab_editor()
+        self.ensure_editor_loaded(editor)
+        ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) if editor else None
+        self.company_directory_page.set_active_ticket(
+            editor=editor,
+            ticket_data=ticket,
+            scratchpad_service=self.scratchpad_service,
+            image_service=self.image_service,
+            stopwatch=self.toolbar.stopwatch,
+        )
+        ticket_ed = self.company_directory_page.ticket_editor
+        if ticket_ed is not None and not getattr(self, "_company_ticket_editor_wired", False):
+            ticket_ed.currentCharFormatChanged.connect(self._schedule_toolbar_format_sync)
+            ticket_ed.selectionChanged.connect(self._schedule_toolbar_format_sync)
+            ticket_ed.cursorPositionChanged.connect(self._schedule_toolbar_format_sync)
+            ticket_ed.editor_focused.connect(self._on_editor_focused)
+            self._company_ticket_editor_wired = True
+
+        if not self.is_company_directory_page:
+            if hasattr(self, "_history_transition") and self._history_transition.running:
+                was_open = bool(self._history_transition.is_open)
+                self._history_transition.cancel()
+            elif hasattr(self, "right_history_pane"):
+                was_open = (
+                    self.right_history_pane.isVisible()
+                    if self.isVisible()
+                    else (not self.right_history_pane.isHidden())
+                )
+            else:
+                was_open = False
+            self._right_pane_was_visible = was_open
+            if self._right_pane_was_visible or (hasattr(self, "right_history_pane") and not self.right_history_pane.isHidden()):
+                self.right_history_pane.hide()
+
+        self.main_stack.setCurrentWidget(self.company_directory_page)
+        self.toolbar.set_active_editor(ticket_ed if editor is not None else None)
+        if editor is not None and ticket_ed is not None:
+            self.toolbar.update_format_states(ticket_ed.currentCharFormat())
+            self._update_telemetry(ticket_ed)
+        self.btn_companies.setChecked(True)
+        self.toolbar.set_history_button_mode(
+            "active_ticket",
+            checked=self.company_directory_page.ticket_panel_toggle.isChecked(),
+        )
+        self._update_module_status_bar_buttons(is_m365=False)
+        self.company_directory_page.refresh_and_focus()
+
+    def close_company_directory_page(self) -> None:
+        """Returns from Company Directory to Notes and restores editor textWidth()."""
+        if not self.is_company_directory_page:
+            if hasattr(self, "btn_companies"):
+                self.btn_companies.setChecked(False)
+            if not self.is_history_search_page:
+                self.toolbar.set_history_button_mode("history")
+            self._update_module_status_bar_buttons(is_m365=self.is_m365_workspace)
+            return
+        self.main_stack.setCurrentWidget(self.active_workspace_widget)
+        self.company_directory_page.unbind_active_ticket()
+        self.btn_companies.setChecked(False)
+        self.toolbar.set_history_button_mode("history")
+        editor = self._get_underlying_tab_editor()
+        self.toolbar.set_active_editor(editor)
+        for pane_ed in (
+            self.tab_widget.get_current_editor() if hasattr(self, "tab_widget") else None,
+            self.secondary_tab_widget.get_current_editor() if hasattr(self, "secondary_tab_widget") else None,
+        ):
+            if pane_ed is not None and hasattr(pane_ed, "sync_document_width"):
+                pane_ed.sync_document_width()
+        if editor:
+            self.toolbar.update_format_states(editor.currentCharFormat())
+            self._update_telemetry(editor)
+            self._update_related_history_pill(editor)
+            editor.setFocus()
+        self._update_module_status_bar_buttons(is_m365=False)
+        if getattr(self, "_right_pane_was_visible", False):
+            self.right_history_pane.show()
+            self._right_pane_was_visible = False
+
+    def _assign_company_to_active_ticket(self, company_name: str) -> None:
+        """Assigns selected Company Directory client to Main T-Notes' active ticket."""
+        editor = self._get_underlying_tab_editor()
+        if editor is None:
+            return
+        _, tw, idx = self._find_editor_by_id(editor.scratchpad_id)
+        if tw not in (self.tab_widget, self.secondary_tab_widget) or idx < 0:
+            return
+        ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) or {}
+        t_num = ticket.get("ticket_number", "")
+        title = ticket.get("title", "")
+        self.scratchpad_service.update_metadata(
+            scratchpad_id=editor.scratchpad_id,
+            ticket_number=t_num,
+            client_name=company_name,
+            title=title,
+        )
+        elapsed = (
+            self.toolbar.stopwatch.elapsed_seconds
+            if self.toolbar.stopwatch.current_scratchpad_id == editor.scratchpad_id
+            else (ticket.get("elapsed_seconds", 0) or 0)
+        )
+        tw.update_tab_title(
+            index=idx,
+            ticket_number=t_num,
+            client_name=company_name,
+            title=title,
+            elapsed_seconds=elapsed,
+        )
+        updated_ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) or {
+            "ticket_number": t_num,
+            "client_name": company_name,
+            "title": title,
+        }
+        self.lbl_active_info.setText(format_active_ticket_text(updated_ticket))
+        if hasattr(self, "company_directory_page"):
+            self.company_directory_page.refresh_active_ticket_metadata(updated_ticket)
+            self.company_directory_page.refresh_list(preserve_selection=True)
+        if hasattr(self, "history_search_page") and self.is_history_search_page:
+            self.history_search_page.refresh_active_ticket_metadata(updated_ticket)
+        self.status_bar.showMessage(f"✓ Set active ticket client to '{company_name}'", 3500)
+
+    def _sync_open_page_active_ticket(self, editor: Optional[TechPadEditor] = None) -> None:
+        """Keeps an open History or Company Directory sidebar bound to Main T-Notes' active ticket."""
+        if not (self.is_history_search_page or self.is_company_directory_page):
+            return
+        if editor is None:
+            editor = self._get_underlying_tab_editor()
+        if editor is not None:
+            self.ensure_editor_loaded(editor)
+            ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) if self.scratchpad_service else None
+        else:
+            ticket = None
+        page = self.history_search_page if self.is_history_search_page else self.company_directory_page
+        if getattr(page, "_active_editor", None) is editor:
+            page.refresh_active_ticket_metadata(ticket)
+        else:
+            page.set_active_ticket(
+                editor=editor,
+                ticket_data=ticket,
+                scratchpad_service=self.scratchpad_service,
+                image_service=self.image_service,
+                stopwatch=self.toolbar.stopwatch,
+            )
+        ticket_ed = getattr(page, "ticket_editor", None)
+        self.toolbar.set_active_editor(ticket_ed if editor is not None else None)
+        if editor is not None and ticket_ed is not None:
+            self.toolbar.update_format_states(ticket_ed.currentCharFormat())
+            self._update_telemetry(ticket_ed)
+
+    def _open_m365_for_company(self, company_id: str) -> None:
+        """Navigates from Company Directory to M365 Launcher with the selected company pre-selected."""
+        self.close_company_directory_page()
+        if self.show_m365_workspace():
+            self.m365_workspace.select_company_by_id(company_id, self.company_service)
+
+    def _focus_ticket_from_company_directory(self, scratchpad_id: int) -> None:
+        """Closes Company Directory and focuses the chosen active tab in Main or Detached."""
+        self.close_company_directory_page()
+        ed, tw, idx = self._find_editor_by_id(scratchpad_id)
+        if ed is None or idx < 0:
+            return
+        if tw in (self.tab_widget, self.secondary_tab_widget):
+            if tw is self.secondary_tab_widget and self.secondary_tab_widget.isHidden():
+                self.open_split_view(target_scratchpad_id=scratchpad_id)
+            else:
+                tw.setCurrentIndex(idx)
+                ed.sync_document_width()
+                ed.setFocus()
+                self._on_editor_focused(scratchpad_id)
+            return
+        if self._detached_window is not None and tw in (
+            self._detached_window.tab_widget,
+            self._detached_window.secondary_tab_widget,
+        ):
+            self._detached_window._focus_ticket_from_company_directory(scratchpad_id)
+            self._detached_window.raise_()
+            self._detached_window.activateWindow()
+
+    def _restore_ticket_from_company_directory(self, scratchpad_id: int) -> None:
+        """Closes Company Directory and restores an archived ticket into Main Notes."""
+        self.close_company_directory_page()
+        self._on_restore_ticket(scratchpad_id)
+        if hasattr(self, "history_search_page"):
+            self.history_search_page._reload_clients()
+            self.history_search_page._run_fresh_search()
+
+    def _split_restore_ticket_from_company_directory(self, scratchpad_id: int) -> None:
+        """Closes Company Directory and opens an archived ticket in Main Split View."""
+        self.close_company_directory_page()
+        self._on_history_split_restore(scratchpad_id)
+        if hasattr(self, "history_search_page"):
+            self.history_search_page._reload_clients()
+            self.history_search_page._run_fresh_search()
 
     def restore_ticket_from_history(self, scratchpad_id: int) -> None:
         """Restore an archived ticket from HistorySearchPage into active tabs."""
@@ -4658,6 +5237,16 @@ class TechPadMainWindow(QMainWindow):
             self._right_pane_was_visible = False
             self.close_history_search_page()
             if was_visible_before_search:
+                self._user_history_drawer_open = False
+                self.history_auto_collapsed = False
+                self._history_transition.cancel()
+                self.history_drawer.hide()
+                return
+        if self.is_company_directory_page:
+            was_visible_before_dir = getattr(self, "_right_pane_was_visible", False)
+            self._right_pane_was_visible = False
+            self.close_company_directory_page()
+            if was_visible_before_dir:
                 self._user_history_drawer_open = False
                 self.history_auto_collapsed = False
                 self._history_transition.cancel()
@@ -4720,6 +5309,7 @@ class TechPadMainWindow(QMainWindow):
 
         # If system tray is active and not forcing quit, minimize to tray
         if getattr(self, "tray_icon", None) and self.tray_icon.isVisible() and not getattr(self, "_force_quit", False):
+            stop_iridescent_fx_in_window(self)
             if hasattr(self, "session_service") and self.session_service:
                 self.session_service.save_settings({"last_window_state": "tray"})
             event.ignore()
@@ -4733,6 +5323,7 @@ class TechPadMainWindow(QMainWindow):
                     2500,
                 )
         else:
+            stop_iridescent_fx_in_window(self)
             if getattr(self, "embedding_indexer", None) is not None:
                 self.embedding_indexer.stop()
             if getattr(self, "ai_bridge", None) is not None:
@@ -4742,6 +5333,7 @@ class TechPadMainWindow(QMainWindow):
             if getattr(self, "m365_workspace", None) is not None:
                 self.m365_workspace.shutdown()
             if getattr(self, "_detached_window", None) is not None:
+                stop_iridescent_fx_in_window(self._detached_window)
                 self._detached_window.cleanup_event_filters()
                 self._detached_window.deleteLater()
             if hasattr(self, "global_hotkey") and self.global_hotkey:
@@ -4760,8 +5352,15 @@ class TechPadMainWindow(QMainWindow):
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
-        if event.type() == QEvent.WindowStateChange and hasattr(self, "title_bar"):
-            self.title_bar.sync_window_state(self.isMaximized())
+        if event.type() == QEvent.WindowStateChange:
+            if hasattr(self, "title_bar"):
+                self.title_bar.sync_window_state(self.isMaximized())
+            if self.isMinimized():
+                stop_iridescent_fx_in_window(self)
+
+    def hideEvent(self, event) -> None:
+        stop_iridescent_fx_in_window(self)
+        super().hideEvent(event)
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)

@@ -23,10 +23,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from src.core.constants import APP_NAME
+from src.core.kaomoji_colorizer import (
+    KAOMOJI_COLOR_MODE_GRADIENT,
+    KAOMOJI_COLOR_MODE_SEMANTIC,
+    normalize_kaomoji_color_mode,
+)
 from src.services.ai.ollama_helper import (
     PROFILE_DUAL_GPU_8K,
     PROFILE_GPU16K_CPU_EMBED,
 )
+from src.services.ollama_client import OllamaClient
 from src.services.translation_service import TranslationService
 from src.ui.components.glow_effect import apply_glow_to_buttons
 from src.ui.components.translation_worker import ArgosInstallWorker
@@ -113,6 +119,24 @@ class SettingsDialog(QDialog):
         self.chk_smart_restore.setChecked(self._settings.get("smart_restore_enabled", "true") == "true")
         form.addRow("Session Recovery:", self.chk_smart_restore)
 
+        # 7b. Animated Iridescent Caret & Scrollbars
+        self.chk_iridescent_fx = QCheckBox("Animated Iridescent Caret & Scrollbars")
+        iridescent_raw = self._settings.get("iridescent_fx_enabled", "true").strip().lower()
+        self.chk_iridescent_fx.setChecked(iridescent_raw in ("true", "1", "yes"))
+        form.addRow("Visual Effects:", self.chk_iridescent_fx)
+
+        # 7c. Kaomoji Line Colors
+        self.combo_kaomoji_color_mode = QComboBox()
+        self.combo_kaomoji_color_mode.addItem("Semantic Per-Character (Default)", KAOMOJI_COLOR_MODE_SEMANTIC)
+        self.combo_kaomoji_color_mode.addItem("Random 3-Color Neon Gradient", KAOMOJI_COLOR_MODE_GRADIENT)
+        curr_kaomoji_mode = normalize_kaomoji_color_mode(
+            self._settings.get("kaomoji_color_mode", KAOMOJI_COLOR_MODE_SEMANTIC)
+        )
+        self.combo_kaomoji_color_mode.setCurrentIndex(
+            1 if curr_kaomoji_mode == KAOMOJI_COLOR_MODE_GRADIENT else 0
+        )
+        form.addRow("Kaomoji Line Colors:", self.combo_kaomoji_color_mode)
+
         # 8. Technician Name & Email (for summaries & sign-offs)
         self.txt_technician_name = QLineEdit(self._settings.get("technician_name", ""))
         self.txt_technician_name.setPlaceholderText("e.g. Jonathan Decelles")
@@ -151,13 +175,26 @@ class SettingsDialog(QDialog):
         self.txt_ollama_url.setPlaceholderText("http://127.0.0.1:11434")
         trans_form.addRow("Ollama Base URL:", self.txt_ollama_url)
 
-        self.txt_ollama_model = QLineEdit(self._settings.get("ollama_model", "qwen3.5:4b"))
+        saved_chat_model = (
+            self._settings.get("ollama_chat_model")
+            or self._settings.get("ollama_model")
+            or "qwen3.5:4b"
+        )
+        self.txt_ollama_model = QLineEdit(saved_chat_model)
         self.txt_ollama_model.setPlaceholderText("qwen3.5:4b")
-        trans_form.addRow("Ollama Model:", self.txt_ollama_model)
+        trans_form.addRow("Ollama Chat Model:", self.txt_ollama_model)
 
         self.chk_translation_context = QCheckBox("Use surrounding ticket context around selection (±800 chars)")
         self.chk_translation_context.setChecked(self._settings.get("translation_use_context", "true") == "true")
         trans_form.addRow("Context Window:", self.chk_translation_context)
+
+        self.chk_summary_prefer_ollama = QCheckBox(
+            "Enhance ticket summaries with local Ollama (auto-fallback offline)"
+        )
+        self.chk_summary_prefer_ollama.setChecked(
+            self._settings.get("summary_prefer_ollama", "true").strip().lower() == "true"
+        )
+        trans_form.addRow("Summary Formatter:", self.chk_summary_prefer_ollama)
 
         pack_row = QHBoxLayout()
         self.btn_download_argos = QPushButton("📥 Download Offline FR→EN Pack")
@@ -341,10 +378,11 @@ class SettingsDialog(QDialog):
         """Downloads/installs the offline Argos FR->EN language pack on a background worker."""
         self.btn_download_argos.setEnabled(False)
         self.lbl_argos_status.setText("Downloading FR→EN pack...")
-        svc = TranslationService(
-            ollama_url=self.txt_ollama_url.text().strip() or "http://127.0.0.1:11434",
-            ollama_model=self.txt_ollama_model.text().strip() or "qwen3.5:4b",
+        client = OllamaClient(
+            base_url=self.txt_ollama_url.text().strip() or "http://127.0.0.1:11434",
+            model=self.txt_ollama_model.text().strip() or "qwen3.5:4b",
         )
+        svc = TranslationService(ollama=client)
         worker = ArgosInstallWorker(svc)
         self._argos_worker = worker
         worker.signals.finished.connect(self._on_argos_download_finished)
@@ -381,12 +419,16 @@ class SettingsDialog(QDialog):
             "window_opacity": str(self.spin_opacity.value()),
             "autostart_enabled": "true" if self.chk_autostart.isChecked() else "false",
             "smart_restore_enabled": "true" if self.chk_smart_restore.isChecked() else "false",
+            "iridescent_fx_enabled": "true" if self.chk_iridescent_fx.isChecked() else "false",
+            "kaomoji_color_mode": normalize_kaomoji_color_mode(self.combo_kaomoji_color_mode.currentData()),
             "technician_name": self.txt_technician_name.text().strip(),
             "technician_email": self.txt_technician_email.text().strip(),
             "summary_default_language": self.combo_default_language.currentData() or "en",
             "ollama_base_url": self.txt_ollama_url.text().strip() or "http://127.0.0.1:11434",
+            "ollama_chat_model": self.txt_ollama_model.text().strip() or "qwen3.5:4b",
             "ollama_model": self.txt_ollama_model.text().strip() or "qwen3.5:4b",
             "translation_use_context": "true" if self.chk_translation_context.isChecked() else "false",
+            "summary_prefer_ollama": "true" if self.chk_summary_prefer_ollama.isChecked() else "false",
             "ai_vram_profile": (
                 PROFILE_DUAL_GPU_8K if self.rb_ai_dual8k.isChecked() else PROFILE_GPU16K_CPU_EMBED
             ),

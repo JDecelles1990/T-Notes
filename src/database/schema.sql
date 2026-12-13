@@ -105,18 +105,30 @@ CREATE TABLE IF NOT EXISTS m365_directory_meta (
 CREATE TABLE IF NOT EXISTS m365_companies (
     company_id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
-    tenant_id TEXT NOT NULL UNIQUE,
-    primary_domain TEXT NOT NULL,
+    shortcode TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT 'FR-CA',
+    tenant_id TEXT NOT NULL DEFAULT '',
+    primary_domain TEXT NOT NULL DEFAULT '',
+    onmicrosoft_domain TEXT NOT NULL DEFAULT '',
+    identity_mode TEXT NOT NULL DEFAULT '',
     additional_verified_domains_json TEXT NOT NULL DEFAULT '[]',
     preferred_administrator_id TEXT,
     preferred_cloud TEXT NOT NULL DEFAULT 'Global',
+    contact_name TEXT NOT NULL DEFAULT '',
+    contact_email TEXT NOT NULL DEFAULT '',
+    contact_phone TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    is_vip INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_m365_companies_name_ci
 ON m365_companies(display_name COLLATE NOCASE);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_m365_companies_tenant_nonempty
+ON m365_companies(tenant_id) WHERE tenant_id != '';
 
 CREATE TABLE IF NOT EXISTS m365_administrators (
     administrator_id TEXT PRIMARY KEY,

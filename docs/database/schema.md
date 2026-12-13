@@ -90,6 +90,7 @@ Stores persistent user preferences as key-value pairs.
 - `window_opacity`: Saved default opacity level (default: `100`).
 - `autostart_enabled`: Whether T-Notes registers in Windows HKCU Startup (default: `true`).
 - `smart_restore_enabled`: Whether Smart Restore restores previous window/tray state on boot (default: `true`).
+- `iridescent_fx_enabled`: Whether the animated iridescent caret and matching scrollbars are active (default: `true`).
 
 ---
 
@@ -121,18 +122,27 @@ Tracks optimistic concurrency revision and update timestamp for the persistent M
 ---
 
 ### 2.7 `m365_companies`
-Stores non-secret M365 customer tenant profile metadata (`company_id`, tenant GUID, verified domains, cloud). **Never stores credentials, passwords, or OAuth/MSAL tokens.**
+Stores shared MSP company profiles and non-secret M365 customer tenant metadata (`company_id`, shortcode, language, tenant GUID, verified domains, contact details, non-secret environment references in `metadata_json`, VIP flag). Name-only ticket clients leave `tenant_id` and `primary_domain` empty (`''`). **Never stores credentials, passwords, MFA seeds, or OAuth/MSAL tokens** (`keeper_folder_ref` stores a non-secret pointer label only).
 
 | Column | Type | Constraints | Description |
 | :--- | :--- | :--- | :--- |
 | `company_id` | `TEXT` | `PRIMARY KEY` | Stable UUIDv4 identifier for the company profile. |
 | `display_name` | `TEXT` | `NOT NULL` | Customer organization name (`idx_m365_companies_name_ci` unique `COLLATE NOCASE`). |
-| `tenant_id` | `TEXT` | `NOT NULL UNIQUE` | Customer Microsoft Entra tenant GUID. |
-| `primary_domain` | `TEXT` | `NOT NULL` | Primary verified domain (synthetic `.example`/`.invalid` domains excluded from DB). |
+| `shortcode` | `TEXT` | `NOT NULL DEFAULT ''` | Short customer mnemonic/code (e.g. `CONTOSO`). |
+| `language` | `TEXT` | `NOT NULL DEFAULT 'FR-CA'` | Primary service language (`FR-CA`, `EN-CA`, or `Bilingual`). |
+| `tenant_id` | `TEXT` | `NOT NULL DEFAULT ''` | Optional Microsoft Entra tenant GUID (`idx_m365_companies_tenant_nonempty` unique when non-empty). |
+| `primary_domain` | `TEXT` | `NOT NULL DEFAULT ''` | Optional primary verified domain (synthetic `.example`/`.invalid` domains excluded from DB). |
+| `onmicrosoft_domain` | `TEXT` | `NOT NULL DEFAULT ''` | Optional default `<tenant>.onmicrosoft.com` domain. |
+| `identity_mode` | `TEXT` | `NOT NULL DEFAULT ''` | Directory identity model (`Cloud-Only`, `Hybrid AD Sync`, or empty). |
 | `additional_verified_domains_json` | `TEXT` | `NOT NULL DEFAULT '[]'` | JSON array of secondary verified domains. |
 | `preferred_administrator_id` | `TEXT` | `NULL` | Optional default administrator record UUID. |
 | `preferred_cloud` | `TEXT` | `NOT NULL DEFAULT 'Global'` | Cloud environment name. |
-| `notes` | `TEXT` | `NOT NULL DEFAULT ''` | Non-secret operational notes. |
+| `contact_name` | `TEXT` | `NOT NULL DEFAULT ''` | Primary MSP technical or escalation contact name. |
+| `contact_email` | `TEXT` | `NOT NULL DEFAULT ''` | Primary contact email address. |
+| `contact_phone` | `TEXT` | `NOT NULL DEFAULT ''` | Primary contact phone number. |
+| `notes` | `TEXT` | `NOT NULL DEFAULT ''` | Non-secret support notes and environment gotchas. |
+| `metadata_json` | `TEXT` | `NOT NULL DEFAULT '{}'` | JSON object holding non-secret MSP overview/environment fields (`licensing_summary`, `defender_ca_notes`, `authorized_approvers`, `vip_users`, `escalation_rules`, `ninja_org`, `halopsa_id`, `cipp_ref`, `keeper_folder_ref`, `vpn_info`, `onprem_servers`, `firewall_isp`, `backup_platform`, plus mirrored contact fields). |
+| `is_vip` | `INTEGER` | `NOT NULL DEFAULT 0` | Boolean VIP priority flag (`0` or `1`). |
 | `created_at` | `TEXT` | `NOT NULL` | UTC ISO-8601 creation timestamp. |
 | `updated_at` | `TEXT` | `NOT NULL` | UTC ISO-8601 modification timestamp. |
 
@@ -140,7 +150,13 @@ Stores non-secret M365 customer tenant profile metadata (`company_id`, tenant GU
 ```sql
 CREATE UNIQUE INDEX IF NOT EXISTS idx_m365_companies_name_ci
 ON m365_companies(display_name COLLATE NOCASE);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_m365_companies_tenant_nonempty
+ON m365_companies(tenant_id) WHERE tenant_id != '';
 ```
+
+**Repository & Service Access:**
+Managed atomically via `M365CompanyRepository` (`src/repositories/m365_company_repository.py`) and exposed to Notes/UI via `CompanyService` (`src/services/company_service.py`) and to M365 tenant workflows via `PersistentCompanyDirectory` (`src/services/m365_company_store.py`).
 
 ---
 

@@ -15,6 +15,7 @@ from typing import Iterable, Sequence
 import unicodedata
 
 from src.core.paths import resource_path
+from src.services.snippet_sanitizer import sanitize_preview_snippet, sanitize_snippet_html
 
 # Expose as top-level `history_fts` as well so `from history_fts import ...` resolves seamlessly.
 sys.modules.setdefault("history_fts", sys.modules[__name__])
@@ -563,16 +564,18 @@ def _format_body_plain_text(raw_body: str) -> str:
 
 
 def _format_snippet_html(raw_snippet: str) -> str:
-    cleaned = _strip_known_html(raw_snippet or "")
-    escaped = html.escape(cleaned)
-    return escaped.replace(_SNIPPET_START, "<b>").replace(_SNIPPET_END, "</b>")
+    return sanitize_snippet_html(
+        raw_snippet or "",
+        start_marker=_SNIPPET_START,
+        end_marker=_SNIPPET_END,
+    )
 
 
-def _format_empty_preview(raw_body: str, max_len: int = 140) -> str:
-    cleaned = _strip_known_html(raw_body or "")
+def _format_empty_preview(raw_body: str, max_len: int = 160) -> str:
+    cleaned = sanitize_preview_snippet(raw_body or "", max_len=max_len)
     if not cleaned:
         return ""
-    return html.escape(cleaned[:max_len])
+    return html.escape(cleaned)
 
 
 def _fetch_taxonomy_map(conn: sqlite3.Connection, ticket_ids: Sequence[int]) -> dict[int, tuple[str, ...]]:
@@ -747,7 +750,8 @@ def search_history(
         SELECT
             {select_cols},
             snippet(history_tickets_fts, -1, ?, ?, ' ... ', 18) AS raw_snippet,
-            {rank_select}
+            {rank_select},
+            {body_col} AS fallback_body
         FROM history_tickets_fts
         JOIN {table_name} AS h ON h.id = history_tickets_fts.rowid
         {where_sql}
@@ -758,20 +762,24 @@ def search_history(
     ).fetchall()
 
     tax_map = _fetch_taxonomy_map(conn, [int(row[0]) for row in rows])
-    results = [
-        HistorySearchResult(
-            id=row[0],
-            ticket_number=row[1] or "",
-            client=row[2] or "",
-            title=row[3] or "",
-            tags=row[4] or "",
-            archived_at=row[5] or "",
-            snippet_html=_format_snippet_html(row[6]),
-            rank=row[7],
-            taxonomy_slugs=tax_map.get(int(row[0]), ()),
+    results: list[HistorySearchResult] = []
+    for row in rows:
+        formatted_snip = _format_snippet_html(row[6])
+        if not formatted_snip or formatted_snip.strip(" .…") == "":
+            formatted_snip = _format_empty_preview(row[8] or "")
+        results.append(
+            HistorySearchResult(
+                id=row[0],
+                ticket_number=row[1] or "",
+                client=row[2] or "",
+                title=row[3] or "",
+                tags=row[4] or "",
+                archived_at=row[5] or "",
+                snippet_html=formatted_snip,
+                rank=row[7],
+                taxonomy_slugs=tax_map.get(int(row[0]), ()),
+            )
         )
-        for row in rows
-    ]
     return results, total
 
 

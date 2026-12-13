@@ -12,6 +12,7 @@ from src.repositories.image_repository import ImageRepository
 from src.repositories.scratchpad_repository import ScratchpadRepository
 from src.repositories.template_repository import TemplateRepository
 from src.services.image_service import ImageService
+from src.services.snippet_sanitizer import sanitize_preview_snippet
 from src.services.stopwatch_service import StopwatchService
 
 
@@ -79,6 +80,10 @@ class ScratchpadService:
     def get_ticket(self, scratchpad_id: int) -> Optional[Dict[str, Any]]:
         """Retrieves ticket data by ID."""
         return self.repo.get_by_id(scratchpad_id)
+
+    def get_tickets_by_client(self, client_name: str) -> List[Dict[str, Any]]:
+        """Retrieves non-deleted tickets referencing the given client name."""
+        return self.repo.get_by_client_name(client_name)
 
     def get_active_tickets(self) -> List[Dict[str, Any]]:
         """Retrieves all active tickets in tab order."""
@@ -488,6 +493,15 @@ class ScratchpadService:
         # Normalize redundant empty lines
         text = re.sub(r'\n{3,}', '\n\n', text)
         return text.strip()
+
+    @staticmethod
+    def format_preview_snippet(ticket: Dict[str, Any], max_len: int = 160) -> str:
+        """Return a sanitized plain-text preview snippet for a ticket dict."""
+        if not ticket:
+            return ""
+        content_text = ticket.get("content_text")
+        raw = content_text if isinstance(content_text, str) and content_text.strip() else ticket.get("content_html", "")
+        return sanitize_preview_snippet(str(raw or ""), max_len=max_len)
 
     @staticmethod
     def sanitize_filename_part(text: str) -> str:

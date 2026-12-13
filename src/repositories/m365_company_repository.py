@@ -39,7 +39,8 @@ class M365CompanyRepository:
             """
             SELECT company_id, display_name, tenant_id, primary_domain,
                    additional_verified_domains_json, preferred_administrator_id,
-                   preferred_cloud, notes, created_at, updated_at
+                   preferred_cloud, contact_name, contact_email, contact_phone,
+                   notes, is_vip, created_at, updated_at
             FROM m365_companies
             ORDER BY display_name COLLATE NOCASE ASC, company_id ASC
             """
@@ -79,7 +80,11 @@ class M365CompanyRepository:
                     "administrators": admins_by_company.get(row["company_id"], []),
                     "preferred_administrator_id": row["preferred_administrator_id"],
                     "preferred_cloud": row["preferred_cloud"],
+                    "contact_name": row["contact_name"] or "",
+                    "contact_email": row["contact_email"] or "",
+                    "contact_phone": row["contact_phone"] or "",
                     "notes": row["notes"] or "",
+                    "is_vip": bool(row["is_vip"]),
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                 }
@@ -112,33 +117,107 @@ class M365CompanyRepository:
         admins = list(company_data.get("administrators", ()))
         with conn:
             new_rev = self._bump_revision(conn, expected_revision)
+            existing_msp = conn.execute(
+                """
+                SELECT shortcode, language, onmicrosoft_domain, identity_mode,
+                       contact_name, contact_email, contact_phone, metadata_json, is_vip
+                FROM m365_companies
+                WHERE company_id = ?
+                """,
+                (company_data["company_id"],),
+            ).fetchone()
+            shortcode = (
+                company_data["shortcode"]
+                if "shortcode" in company_data
+                else (existing_msp["shortcode"] if existing_msp else "")
+            )
+            language = (
+                company_data["language"]
+                if "language" in company_data
+                else (existing_msp["language"] if existing_msp else "FR-CA")
+            )
+            onmicrosoft_domain = (
+                company_data["onmicrosoft_domain"]
+                if "onmicrosoft_domain" in company_data
+                else (existing_msp["onmicrosoft_domain"] if existing_msp else "")
+            )
+            identity_mode = (
+                company_data["identity_mode"]
+                if "identity_mode" in company_data
+                else (existing_msp["identity_mode"] if existing_msp else "")
+            )
+            contact_name = (
+                company_data["contact_name"]
+                if "contact_name" in company_data
+                else (existing_msp["contact_name"] if existing_msp else "")
+            )
+            contact_email = (
+                company_data["contact_email"]
+                if "contact_email" in company_data
+                else (existing_msp["contact_email"] if existing_msp else "")
+            )
+            contact_phone = (
+                company_data["contact_phone"]
+                if "contact_phone" in company_data
+                else (existing_msp["contact_phone"] if existing_msp else "")
+            )
+            metadata_json = (
+                company_data["metadata_json"]
+                if "metadata_json" in company_data
+                else (existing_msp["metadata_json"] if existing_msp else "{}")
+            )
+            is_vip = (
+                (1 if company_data["is_vip"] else 0)
+                if "is_vip" in company_data
+                else (int(existing_msp["is_vip"]) if existing_msp else 0)
+            )
             conn.execute(
                 """
                 INSERT INTO m365_companies (
-                    company_id, display_name, tenant_id, primary_domain,
+                    company_id, display_name, shortcode, language, tenant_id, primary_domain,
+                    onmicrosoft_domain, identity_mode,
                     additional_verified_domains_json, preferred_administrator_id,
-                    preferred_cloud, notes, created_at, updated_at
+                    preferred_cloud, contact_name, contact_email, contact_phone,
+                    notes, metadata_json, is_vip, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(company_id) DO UPDATE SET
                     display_name = excluded.display_name,
+                    shortcode = excluded.shortcode,
+                    language = excluded.language,
                     tenant_id = excluded.tenant_id,
                     primary_domain = excluded.primary_domain,
+                    onmicrosoft_domain = excluded.onmicrosoft_domain,
+                    identity_mode = excluded.identity_mode,
                     additional_verified_domains_json = excluded.additional_verified_domains_json,
                     preferred_administrator_id = excluded.preferred_administrator_id,
                     preferred_cloud = excluded.preferred_cloud,
+                    contact_name = excluded.contact_name,
+                    contact_email = excluded.contact_email,
+                    contact_phone = excluded.contact_phone,
                     notes = excluded.notes,
+                    metadata_json = excluded.metadata_json,
+                    is_vip = excluded.is_vip,
                     updated_at = excluded.updated_at
                 """,
                 (
                     company_data["company_id"],
                     company_data["display_name"],
+                    shortcode,
+                    language,
                     company_data["tenant_id"],
                     company_data["primary_domain"],
+                    onmicrosoft_domain,
+                    identity_mode,
                     domains_json,
                     company_data.get("preferred_administrator_id"),
                     company_data.get("preferred_cloud", "Global"),
+                    contact_name,
+                    contact_email,
+                    contact_phone,
                     company_data.get("notes", ""),
+                    metadata_json,
+                    is_vip,
                     company_data["created_at"],
                     company_data["updated_at"],
                 ),
@@ -170,33 +249,246 @@ class M365CompanyRepository:
             conn.execute("DELETE FROM m365_companies WHERE company_id = ?", (company_id,))
         return new_rev
 
+    @staticmethod
+    def _parse_metadata(raw_json: Optional[str]) -> dict[str, Any]:
+        if not raw_json:
+            return {}
+        try:
+            parsed = json.loads(raw_json)
+            return parsed if isinstance(parsed, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+
+    _MSP_SELECT_COLS = """
+        company_id, display_name, shortcode, language, tenant_id, primary_domain,
+        onmicrosoft_domain, identity_mode, preferred_cloud,
+        contact_name, contact_email, contact_phone,
+        notes, metadata_json, is_vip, created_at, updated_at
+    """
+
+    @staticmethod
+    def _row_to_msp_dict(row) -> dict[str, Any]:
+        tenant_id = (row["tenant_id"] or "").strip()
+        primary_domain = (row["primary_domain"] or "").strip()
+        metadata_json = row["metadata_json"] or "{}"
+        return {
+            "company_id": row["company_id"],
+            "id": row["company_id"],
+            "name": row["display_name"],
+            "display_name": row["display_name"],
+            "shortcode": (row["shortcode"] or "").strip(),
+            "language": (row["language"] or "FR-CA").strip() or "FR-CA",
+            "tenant_id": tenant_id,
+            "primary_domain": primary_domain,
+            "onmicrosoft_domain": (row["onmicrosoft_domain"] or "").strip(),
+            "identity_mode": (row["identity_mode"] or "").strip(),
+            "contact_name": row["contact_name"] or "",
+            "contact_email": row["contact_email"] or "",
+            "contact_phone": row["contact_phone"] or "",
+            "notes": row["notes"] or "",
+            "metadata_json": metadata_json,
+            "metadata": M365CompanyRepository._parse_metadata(metadata_json),
+            "is_vip": bool(row["is_vip"]),
+            "is_m365_ready": bool(tenant_id and primary_domain),
+            "preferred_cloud": row["preferred_cloud"] or "Global",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_companies(
+        self,
+        search_query: str = "",
+        *,
+        vip_only: bool = False,
+        m365_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Lists persisted companies ordered alphabetically, filtered by query, VIP, and M365 link."""
+        conn = self.db.get_connection()
+        clauses: list[str] = []
+        params: list[Any] = []
+        q = (search_query or "").strip()
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "("
+                "display_name LIKE ? COLLATE NOCASE "
+                "OR shortcode LIKE ? COLLATE NOCASE "
+                "OR primary_domain LIKE ? COLLATE NOCASE "
+                "OR onmicrosoft_domain LIKE ? COLLATE NOCASE "
+                "OR tenant_id LIKE ? COLLATE NOCASE "
+                "OR contact_name LIKE ? COLLATE NOCASE "
+                "OR contact_email LIKE ? COLLATE NOCASE "
+                "OR notes LIKE ? COLLATE NOCASE "
+                "OR metadata_json LIKE ? COLLATE NOCASE"
+                ")"
+            )
+            params.extend([like] * 9)
+        if vip_only:
+            clauses.append("is_vip = 1")
+        if m365_only:
+            clauses.append("tenant_id != ''")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"""
+            SELECT {self._MSP_SELECT_COLS}
+            FROM m365_companies
+            {where_sql}
+            ORDER BY display_name COLLATE NOCASE ASC, company_id ASC
+            """,
+            params,
+        ).fetchall()
+        return [self._row_to_msp_dict(r) for r in rows]
+
+    def get_company(self, company_id: str) -> Optional[dict[str, Any]]:
+        """Retrieves a single company record by primary key."""
+        conn = self.db.get_connection()
+        row = conn.execute(
+            f"""
+            SELECT {self._MSP_SELECT_COLS}
+            FROM m365_companies
+            WHERE company_id = ?
+            """,
+            (company_id,),
+        ).fetchone()
+        return self._row_to_msp_dict(row) if row else None
+
+    def get_company_by_name(self, name: str) -> Optional[dict[str, Any]]:
+        """Retrieves a single company record by case-insensitive exact name."""
+        cleaned = (name or "").strip()
+        if not cleaned:
+            return None
+        conn = self.db.get_connection()
+        row = conn.execute(
+            f"""
+            SELECT {self._MSP_SELECT_COLS}
+            FROM m365_companies
+            WHERE display_name = ? COLLATE NOCASE
+            """,
+            (cleaned,),
+        ).fetchone()
+        return self._row_to_msp_dict(row) if row else None
+
+    def get_company_by_tenant_id(self, tenant_id: str) -> Optional[dict[str, Any]]:
+        """Retrieves a single company record by non-empty tenant ID."""
+        cleaned = (tenant_id or "").strip()
+        if not cleaned:
+            return None
+        conn = self.db.get_connection()
+        row = conn.execute(
+            f"""
+            SELECT {self._MSP_SELECT_COLS}
+            FROM m365_companies
+            WHERE tenant_id = ? COLLATE NOCASE AND tenant_id != ''
+            """,
+            (cleaned,),
+        ).fetchone()
+        return self._row_to_msp_dict(row) if row else None
+
+    def upsert_msp_company(self, company_data: dict[str, Any]) -> dict[str, Any]:
+        """Atomically creates or updates an MSP company row without disturbing admins."""
+        conn = self.db.get_connection()
+        cid = company_data["company_id"]
+        with conn:
+            self._bump_revision(conn, expected_revision=None)
+            conn.execute(
+                """
+                INSERT INTO m365_companies (
+                    company_id, display_name, shortcode, language, tenant_id, primary_domain,
+                    onmicrosoft_domain, identity_mode,
+                    additional_verified_domains_json, preferred_administrator_id,
+                    preferred_cloud, contact_name, contact_email, contact_phone,
+                    notes, metadata_json, is_vip, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(company_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    shortcode = excluded.shortcode,
+                    language = excluded.language,
+                    tenant_id = excluded.tenant_id,
+                    primary_domain = excluded.primary_domain,
+                    onmicrosoft_domain = excluded.onmicrosoft_domain,
+                    identity_mode = excluded.identity_mode,
+                    contact_name = excluded.contact_name,
+                    contact_email = excluded.contact_email,
+                    contact_phone = excluded.contact_phone,
+                    notes = excluded.notes,
+                    metadata_json = excluded.metadata_json,
+                    is_vip = excluded.is_vip,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    cid,
+                    company_data["display_name"],
+                    company_data.get("shortcode", ""),
+                    company_data.get("language", "FR-CA"),
+                    company_data.get("tenant_id", ""),
+                    company_data.get("primary_domain", ""),
+                    company_data.get("onmicrosoft_domain", ""),
+                    company_data.get("identity_mode", ""),
+                    company_data.get("preferred_cloud", "Global"),
+                    company_data.get("contact_name", ""),
+                    company_data.get("contact_email", ""),
+                    company_data.get("contact_phone", ""),
+                    company_data.get("notes", ""),
+                    company_data.get("metadata_json", "{}"),
+                    1 if company_data.get("is_vip") else 0,
+                    company_data["created_at"],
+                    company_data["updated_at"],
+                ),
+            )
+        saved = self.get_company(cid)
+        assert saved is not None
+        return saved
+
     def replace_all(self, companies_data: list[dict[str, Any]], *, expected_revision: Optional[int] = None) -> int:
         """Atomically replace stored directory rows (used for validated merge/restore commits)."""
         conn = self.db.get_connection()
         with conn:
             new_rev = self._bump_revision(conn, expected_revision)
+            existing_rows = conn.execute(
+                """
+                SELECT company_id, shortcode, language, onmicrosoft_domain, identity_mode,
+                       contact_name, contact_email, contact_phone, metadata_json, is_vip
+                FROM m365_companies
+                """
+            ).fetchall()
+            preserved = {r["company_id"]: r for r in existing_rows}
             conn.execute("DELETE FROM m365_administrators")
             conn.execute("DELETE FROM m365_companies")
             for company_data in companies_data:
                 domains_json = json.dumps(list(company_data.get("additional_verified_domains", ())), ensure_ascii=False)
+                prev = preserved.get(company_data["company_id"])
                 conn.execute(
                     """
                     INSERT INTO m365_companies (
-                        company_id, display_name, tenant_id, primary_domain,
+                        company_id, display_name, shortcode, language, tenant_id, primary_domain,
+                        onmicrosoft_domain, identity_mode,
                         additional_verified_domains_json, preferred_administrator_id,
-                        preferred_cloud, notes, created_at, updated_at
+                        preferred_cloud, contact_name, contact_email, contact_phone,
+                        notes, metadata_json, is_vip, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         company_data["company_id"],
                         company_data["display_name"],
+                        company_data.get("shortcode", prev["shortcode"] if prev else ""),
+                        company_data.get("language", prev["language"] if prev else "FR-CA"),
                         company_data["tenant_id"],
                         company_data["primary_domain"],
+                        company_data.get("onmicrosoft_domain", prev["onmicrosoft_domain"] if prev else ""),
+                        company_data.get("identity_mode", prev["identity_mode"] if prev else ""),
                         domains_json,
                         company_data.get("preferred_administrator_id"),
                         company_data.get("preferred_cloud", "Global"),
+                        company_data.get("contact_name", prev["contact_name"] if prev else ""),
+                        company_data.get("contact_email", prev["contact_email"] if prev else ""),
+                        company_data.get("contact_phone", prev["contact_phone"] if prev else ""),
                         company_data.get("notes", ""),
+                        company_data.get("metadata_json", prev["metadata_json"] if prev else "{}"),
+                        (1 if company_data["is_vip"] else 0)
+                        if "is_vip" in company_data
+                        else (int(prev["is_vip"]) if prev else 0),
                         company_data["created_at"],
                         company_data["updated_at"],
                     ),

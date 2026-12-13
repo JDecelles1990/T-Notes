@@ -7,10 +7,93 @@ and escalation handovers with billable time calculations.
 
 from dataclasses import dataclass, field
 import html
+import json
 import math
 import re
-from typing import Optional
+import time
+from typing import Any, Optional
+import urllib.error
 import urllib.parse
+
+from src.services.ollama_client import OllamaClient
+from src.services.ticket_context_builder import TicketContext
+
+SUMMARY_AUDIENCES = (
+    "internal_psa",
+    "escalation_l2",
+    "client_en",
+    "client_fr",
+    "client_bilingual",
+)
+
+SUMMARY_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["subject", "body_en", "body_fr", "next_steps"],
+    "properties": {
+        "subject": {"type": "string"},
+        "body_en": {"type": "string"},
+        "body_fr": {"type": "string"},
+        "next_steps": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+    },
+}
+
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class FormattedSummary:
+    """Structured EN/FR ticket summary returned by SummaryFormatterService."""
+
+    subject: str
+    body_en: str
+    body_fr: str
+    next_steps: tuple[str, ...]
+    engine: str
+    elapsed_ms: int
+
+    @staticmethod
+    def _append_steps(body: str, heading: str, steps: tuple[str, ...]) -> str:
+        clean_body = (body or "").strip()
+        if not steps:
+            return clean_body
+        bullets = "\n".join(f"- {step}" for step in steps if step.strip())
+        if not bullets:
+            return clean_body
+        if clean_body:
+            return f"{clean_body}\n\n{heading}\n{bullets}"
+        return f"{heading}\n{bullets}"
+
+    def combined_text(self, audience: str) -> str:
+        """Renders formatted plain-text summary tailored to the target audience."""
+        aud = (audience or "internal_psa").strip().lower()
+        if aud == "client_en":
+            primary = self.body_en.strip() or self.body_fr.strip()
+            return self._append_steps(primary, "Next Steps:", self.next_steps)
+        if aud == "client_fr":
+            primary = self.body_fr.strip() or self.body_en.strip()
+            return self._append_steps(primary, "Prochaines étapes :", self.next_steps)
+        if aud == "client_bilingual":
+            parts: list[str] = []
+            if self.body_en.strip():
+                parts.append(f"--- ENGLISH ---\n{self.body_en.strip()}")
+            if self.body_fr.strip():
+                parts.append(f"--- FRANÇAIS ---\n{self.body_fr.strip()}")
+            if self.next_steps:
+                bullets = "\n".join(f"- {s}" for s in self.next_steps if s.strip())
+                if bullets:
+                    parts.append(f"Next Steps / Prochaines étapes:\n{bullets}")
+            return "\n\n".join(parts).strip()
+
+        # internal_psa or escalation_l2
+        primary = self.body_en.strip() or self.body_fr.strip()
+        body = self._append_steps(primary, "Next Steps:", self.next_steps)
+        if self.subject.strip():
+            return f"Subject: {self.subject.strip()}\n\n{body}".strip()
+        return body
 
 
 @dataclass
@@ -31,6 +114,217 @@ class ParsedTicketSections:
 
 class SummaryFormatterService:
     """Service providing smart bilingual section parsing and formatting for ticket summaries."""
+
+    def __init__(self, ollama: Optional[OllamaClient] = None) -> None:
+        self._ollama = ollama
+
+    def format_summary(
+        self,
+        context: TicketContext,
+        audience: str = "internal_psa",
+        *,
+        prefer_ollama: bool = True,
+        technician_name: str = "",
+        technician_email: str = "",
+    ) -> FormattedSummary:
+        """Generates a structured EN/FR summary for the given TicketContext and audience."""
+        return self.format_with_context(
+            context,
+            audience=audience,
+            ollama=self._ollama,
+            prefer_ollama=prefer_ollama,
+            technician_name=technician_name,
+            technician_email=technician_email,
+        )
+
+    @classmethod
+    def format_with_context(
+        cls,
+        context: TicketContext,
+        audience: str = "internal_psa",
+        *,
+        ollama: Optional[OllamaClient] = None,
+        prefer_ollama: bool = True,
+        technician_name: str = "",
+        technician_email: str = "",
+    ) -> FormattedSummary:
+        """Formats a TicketContext via local Ollama (structured JSON) or offline template."""
+        aud = (audience or "internal_psa").strip().lower()
+        if aud not in SUMMARY_AUDIENCES:
+            raise ValueError(f"Unsupported summary audience: {audience!r}")
+
+        t0 = time.monotonic()
+        if prefer_ollama and ollama is not None and ollama.is_online():
+            try:
+                return cls._format_with_ollama(context, aud, ollama, t0)
+            except (urllib.error.URLError, TimeoutError, OSError):
+                ollama.mark_offline()
+            except (ValueError, TypeError, json.JSONDecodeError, KeyError):
+                pass
+
+        return cls._format_with_template(
+            context,
+            aud,
+            t0,
+            technician_name=technician_name,
+            technician_email=technician_email,
+        )
+
+    @classmethod
+    def _format_with_ollama(
+        cls,
+        context: TicketContext,
+        audience: str,
+        ollama: OllamaClient,
+        t0: float,
+    ) -> FormattedSummary:
+        audience_guidance = {
+            "internal_psa": (
+                "Write a concise, factual internal PSA worklog note summarizing reported issue, "
+                "actions completed, diagnostics, root cause if known, and time context."
+            ),
+            "escalation_l2": (
+                "Write a technical L2/L3 escalation handover highlighting current impact, "
+                "verified checks and ruled-out causes, M365 diagnostic findings, and clear next actions."
+            ),
+            "client_en": (
+                "Write a clear, polite client-facing resolution/status update in English suitable for email."
+            ),
+            "client_fr": (
+                "Write a clear, polite client-facing resolution/status update in natural Canadian French (Quebec)."
+            ),
+            "client_bilingual": (
+                "Write natural, parallel client-facing updates in English (body_en) and Canadian French "
+                "(Quebec) (body_fr) suitable for a bilingual client email."
+            ),
+        }[audience]
+
+        system_prompt = (
+            "You are a bilingual IT helpdesk and Microsoft 365 technical writer. "
+            f"Target audience: {audience}. {audience_guidance} "
+            "Strictly base every statement ONLY on the provided ticket context. "
+            "NEVER invent, fabricate, or assume troubleshooting steps, root causes, commands, "
+            "or diagnostic results that are not explicitly in the ticket notes. "
+            "Preserve all UPNs, email addresses, GUIDs, IPv4 addresses, ticket IDs, URLs, "
+            "PowerShell cmdlets, and error codes verbatim. "
+            "Return strictly valid JSON matching the schema with subject, body_en (clear technical English), "
+            "body_fr (natural Canadian French / Quebec), and next_steps (array of concrete strings)."
+        )
+
+        preserved = context.preserved_tokens()
+        user_parts = [context.to_summary_block(max_body_chars=4500)]
+        if preserved:
+            user_parts.append("Verbatim Technical Literals:\n" + "\n".join(preserved))
+        user_prompt = "\n\n".join(user_parts)
+
+        raw = ollama.chat(
+            system_prompt,
+            user_prompt,
+            json_schema=SUMMARY_JSON_SCHEMA,
+            num_ctx=8192,
+            temperature=0.2,
+            timeout=30.0,
+        )
+        cleaned_raw = _JSON_FENCE_RE.sub("", raw.strip()).strip()
+        payload = json.loads(cleaned_raw)
+        if not isinstance(payload, dict):
+            raise ValueError("Ollama summary response must be a JSON object")
+
+        subject = str(payload.get("subject") or "").strip()
+        body_en = str(payload.get("body_en") or "").strip()
+        body_fr = str(payload.get("body_fr") or "").strip()
+        raw_steps = payload.get("next_steps")
+        if not isinstance(raw_steps, list):
+            raise ValueError("Ollama summary 'next_steps' must be an array")
+        next_steps = tuple(str(s).strip() for s in raw_steps if str(s).strip())
+
+        if not subject:
+            subject = context.title or (f"Ticket {context.ticket_id}" if context.ticket_id else "Ticket Summary")
+        if not body_en and not body_fr:
+            raise ValueError("Ollama summary returned empty body_en and body_fr")
+
+        elapsed_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
+        return FormattedSummary(
+            subject=subject,
+            body_en=body_en or body_fr,
+            body_fr=body_fr or body_en,
+            next_steps=next_steps,
+            engine="ollama",
+            elapsed_ms=elapsed_ms,
+        )
+
+    @classmethod
+    def _format_with_template(
+        cls,
+        context: TicketContext,
+        audience: str,
+        t0: float,
+        *,
+        technician_name: str = "",
+        technician_email: str = "",
+    ) -> FormattedSummary:
+        title = context.title or "Untitled Ticket"
+        t_ref = f"#{context.ticket_id}" if context.ticket_id else ""
+        subject = f"[{t_ref}] {title}".strip() if t_ref else title
+
+        pills_str = ", ".join(context.triage_pills) if context.triage_pills else ""
+        body_excerpt = context.clean_text.strip()
+        if len(body_excerpt) > 1800:
+            body_excerpt = body_excerpt[:1800].rstrip() + "\n..."
+
+        done_en = "\n".join(f"- [x] {item}" for item in context.checklist_done)
+        open_en = "\n".join(f"- [ ] {item}" for item in context.checklist_open)
+
+        en_lines = [f"Ticket: {subject}"]
+        if context.elapsed_minutes > 0:
+            en_lines.append(f"Time Logged: {context.elapsed_minutes} min")
+        if pills_str:
+            en_lines.append(f"Status Tags: {pills_str}")
+        if audience == "escalation_l2":
+            en_lines.append("Handover Tier: L2/L3 Escalation")
+        if done_en:
+            en_lines.extend(["", "Completed Actions:", done_en])
+        if context.last_m365_summary:
+            en_lines.extend(["", "M365 Diagnostics:", context.last_m365_summary[:800]])
+        if body_excerpt:
+            en_lines.extend(["", "Notes Summary:", body_excerpt])
+        if context.split_pane_clean_text:
+            split_hdr = context.split_pane_title or "Split Reference"
+            en_lines.extend(["", f"Reference ({split_hdr}):", context.split_pane_clean_text[:600]])
+        if technician_name or technician_email:
+            sig = " ".join(p for p in (technician_name.strip(), f"<{technician_email.strip()}>" if technician_email.strip() else "") if p)
+            en_lines.extend(["", f"Technician: {sig}"])
+
+        fr_lines = [f"Billet : {subject}"]
+        if context.elapsed_minutes > 0:
+            fr_lines.append(f"Temps consigné : {context.elapsed_minutes} min")
+        if pills_str:
+            fr_lines.append(f"Étiquettes : {pills_str}")
+        if audience == "escalation_l2":
+            fr_lines.append("Niveau de transfert : Escalade N2/N3")
+        if done_en:
+            fr_lines.extend(["", "Actions effectuées :", done_en])
+        if context.last_m365_summary:
+            fr_lines.extend(["", "Diagnostics M365 :", context.last_m365_summary[:800]])
+        if body_excerpt:
+            fr_lines.extend(["", "Résumé des notes :", body_excerpt])
+        if context.split_pane_clean_text:
+            split_hdr = context.split_pane_title or "Référence scindée"
+            fr_lines.extend(["", f"Référence ({split_hdr}) :", context.split_pane_clean_text[:600]])
+        if technician_name or technician_email:
+            sig = " ".join(p for p in (technician_name.strip(), f"<{technician_email.strip()}>" if technician_email.strip() else "") if p)
+            fr_lines.extend(["", f"Technicien : {sig}"])
+
+        next_steps = tuple(context.checklist_open)
+        elapsed_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
+        return FormattedSummary(
+            subject=subject,
+            body_en="\n".join(en_lines).strip(),
+            body_fr="\n".join(fr_lines).strip(),
+            next_steps=next_steps,
+            engine="template",
+            elapsed_ms=elapsed_ms,
+        )
 
     # Bilingual heading regex patterns
     RE_ISSUE = re.compile(

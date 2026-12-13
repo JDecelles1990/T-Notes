@@ -135,25 +135,34 @@ def test_kaomoji_toolbar_button_normal_and_shift_click(editor, qapp):
     toolbar.set_active_editor(editor)
     emitted = []
     toolbar.kaomoji_requested.connect(
-        lambda single: (emitted.append(single), editor.insert_random_kaomoji_line(single=single))
+        lambda alternate_mode: (
+            emitted.append(alternate_mode),
+            editor.insert_random_kaomoji_line(
+                single=False,
+                color_mode="gradient" if alternate_mode else "semantic",
+            ),
+        )
     )
 
     assert "🎭" == toolbar.btn_kaomoji.text()
-    assert "Ctrl+Enter" in toolbar.btn_kaomoji.toolTip()
+    assert toolbar.btn_kaomoji.toolTip() == (
+        "Insert Colorized Kaomoji Line (Ctrl+Enter) — Shift+Click for alternate color mode"
+    )
 
-    # Normal click -> full line (single=False)
+    # Normal click -> default mode (alternate_mode=False)
     QTest.mouseClick(toolbar.btn_kaomoji, Qt.LeftButton)
     qapp.processEvents()
     assert emitted == [False]
     line_len = len(editor.toPlainText().strip())
     assert line_len >= 12
 
-    # Shift+Click -> single kaomoji (single=True)
+    # Shift+Click -> alternate color mode (alternate_mode=True) full kaomoji line
     editor.clear()
     QTest.mouseClick(toolbar.btn_kaomoji, Qt.LeftButton, Qt.ShiftModifier)
     qapp.processEvents()
     assert emitted == [False, True]
-    assert editor.toPlainText().strip() in KAOMOJI_ITEMS
+    assert len(editor.toPlainText().strip()) >= 12
+    assert any(item in editor.toPlainText() for item in KAOMOJI_ITEMS)
     toolbar.deleteLater()
 
 

@@ -3,6 +3,7 @@
 from typing import Any, Dict, List, Optional, Tuple
 from src.repositories.session_repository import SessionRepository
 from src.services.scratchpad_service import ScratchpadService
+from src.services.settings_service import SettingsService
 
 
 class SessionService:
@@ -11,6 +12,7 @@ class SessionService:
     def __init__(self, session_repo: SessionRepository, scratchpad_service: ScratchpadService):
         self.session_repo = session_repo
         self.scratchpad_service = scratchpad_service
+        self.settings_service = SettingsService(session_repo)
 
     def restore_workspace(self) -> Tuple[List[Dict[str, Any]], Optional[int], str, int, bool]:
         """

@@ -1,7 +1,7 @@
 """Bilingual Summary Formatter Dialog for Ticket Resolution & PSA Export."""
 
 from typing import Any, Callable, Dict, Optional
-from PySide6.QtCore import Qt, QMimeData, QUrl
+from PySide6.QtCore import Qt, QMimeData, QThreadPool, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -24,11 +24,20 @@ from PySide6.QtWidgets import (
 from src.core.constants import APP_NAME
 from src.repositories.embedding_repository import html_to_plain_text
 from src.services.ai.schemas import TicketHandoff
+from src.services.ollama_client import OllamaClient
 from src.services.summary_formatter_service import (
+    FormattedSummary,
     SummaryFormatterService,
     ParsedTicketSections,
 )
+from src.services.tech_tools_service import TechToolsService
+from src.services.ticket_context_builder import (
+    TicketContext,
+    TicketContextBuilder,
+    TicketContextRequest,
+)
 from src.ui.components.glow_effect import apply_glow_to_buttons
+from src.ui.components.translation_worker import SummaryWorker
 
 
 class SummaryFormatterDialog(QDialog):
@@ -46,14 +55,19 @@ class SummaryFormatterDialog(QDialog):
         parent: Optional[QWidget] = None,
         ai_bridge: Optional[Any] = None,
         append_to_note_callback: Optional[Callable[[str], None]] = None,
+        ticket_context: Optional[TicketContext] = None,
+        ollama_client: Optional[OllamaClient] = None,
     ):
         super().__init__(parent)
         self.ticket = ticket
         self.session_service = session_service
         self.ai_bridge = ai_bridge
         self._append_to_note_callback = append_to_note_callback
+        self._ticket_context = ticket_context
         self._ai_task_seq = 0
         self._active_ai_task_id: Optional[str] = None
+        self._active_summary_worker: Optional[SummaryWorker] = None
+        self._current_subject: str = ""
         if self.ai_bridge is not None:
             self.ai_bridge.result_ready.connect(self._on_ai_result_ready)
             self.ai_bridge.error_occurred.connect(self._on_ai_error)
@@ -63,6 +77,22 @@ class SummaryFormatterDialog(QDialog):
         self.current_lang = default_lang or saved_settings.get("summary_default_language", "en")
         self.technician_name = saved_settings.get("technician_name", "")
         self.technician_email = saved_settings.get("technician_email", "")
+        self._prefer_ollama = (
+            saved_settings.get("summary_prefer_ollama", "true").strip().lower() == "true"
+        )
+        if ollama_client is not None:
+            self._ollama_client: Optional[OllamaClient] = ollama_client
+        elif self.session_service is not None:
+            self._ollama_client = OllamaClient(
+                base_url=saved_settings.get("ollama_base_url", "http://127.0.0.1:11434"),
+                model=(
+                    saved_settings.get("ollama_chat_model")
+                    or saved_settings.get("ollama_model")
+                    or "qwen3.5:4b"
+                ),
+            )
+        else:
+            self._ollama_client = None
 
         # Parse sections from ticket
         self.sections: ParsedTicketSections = SummaryFormatterService.parse_ticket(
@@ -130,6 +160,51 @@ class SummaryFormatterDialog(QDialog):
         header_layout.addLayout(lang_layout)
 
         main_layout.addLayout(header_layout)
+
+        # Audience & Ollama Enhancement Bar
+        ai_bar_layout = QHBoxLayout()
+        ai_bar_layout.setSpacing(10)
+
+        self.lbl_audience = QLabel("Audience:")
+        self.lbl_audience.setStyleSheet("font-weight: bold; color: #c084fc;")
+        ai_bar_layout.addWidget(self.lbl_audience)
+
+        self.combo_audience = QComboBox()
+        self.combo_audience.setMinimumWidth(190)
+        self.combo_audience.addItem("🏢 Internal PSA", "internal_psa")
+        self.combo_audience.addItem("🚀 L2/L3 Escalation", "escalation_l2")
+        self.combo_audience.addItem("✉️ Client EN", "client_en")
+        self.combo_audience.addItem("✉️ Client FR", "client_fr")
+        self.combo_audience.addItem("🌐 Client Bilingual", "client_bilingual")
+        self.combo_audience.currentIndexChanged.connect(self._on_audience_changed)
+        ai_bar_layout.addWidget(self.combo_audience)
+
+        self.chk_prefer_ollama = QCheckBox("Enhance with Ollama")
+        self.chk_prefer_ollama.setChecked(self._prefer_ollama)
+        self.chk_prefer_ollama.setToolTip(
+            "Use local Ollama model to synthesize structured EN/FR summaries (auto-falls back offline)"
+        )
+        self.chk_prefer_ollama.toggled.connect(self._on_prefer_ollama_toggled)
+        ai_bar_layout.addWidget(self.chk_prefer_ollama)
+
+        self.btn_generate_summary = QPushButton("✨ Generate Summary")
+        self.btn_generate_summary.setObjectName("btnSecondary")
+        self.btn_generate_summary.setToolTip(
+            "Generate an audience-tailored summary using Ollama or offline template fallback"
+        )
+        self.btn_generate_summary.clicked.connect(self.generate_context_summary)
+        ai_bar_layout.addWidget(self.btn_generate_summary)
+
+        ai_bar_layout.addStretch()
+
+        self.lbl_engine_badge = QLabel("📄 Template (ready)")
+        self.lbl_engine_badge.setStyleSheet(
+            "color: #9cdcfe; background-color: #1b2436; border: 1px solid #2e3d59; "
+            "border-radius: 4px; padding: 2px 8px; font-size: 9pt;"
+        )
+        ai_bar_layout.addWidget(self.lbl_engine_badge)
+
+        main_layout.addLayout(ai_bar_layout)
 
         # Splitter: Left (Inputs) | Right (Preview)
         splitter = QSplitter(Qt.Horizontal)
@@ -428,7 +503,77 @@ class SummaryFormatterDialog(QDialog):
 
         self._current_plain = plain
         self._current_rich = rich_html
+        self._current_subject = ""
         self.preview_edit.setPlainText(plain)
+
+    def _build_ticket_context(self) -> TicketContext:
+        """Returns injected TicketContext or builds one from the current ticket dictionary."""
+        if self._ticket_context is not None:
+            return self._ticket_context
+        t_num = str(self.ticket.get("ticket_number", "") or "").strip()
+        c_name = str(self.ticket.get("client_name", "") or "").strip()
+        t_title = str(self.ticket.get("title", "") or "").strip()
+        full_title = " — ".join(p for p in (t_num, c_name, t_title) if p)
+        plain_body = html_to_plain_text(self.ticket.get("content_html", "") or "")
+        req = TicketContextRequest(
+            ticket_id=str(self.ticket.get("id", "") or t_num),
+            title=full_title,
+            plain_text=plain_body,
+            elapsed_seconds=int(self.ticket.get("elapsed_seconds") or 0),
+        )
+        return TicketContextBuilder(TechToolsService).build(req)
+
+    def _on_audience_changed(self) -> None:
+        self.generate_context_summary()
+
+    def _on_prefer_ollama_toggled(self, checked: bool) -> None:
+        self._prefer_ollama = bool(checked)
+        if self.session_service:
+            self.session_service.save_settings(
+                {"summary_prefer_ollama": "true" if self._prefer_ollama else "false"}
+            )
+
+    def generate_context_summary(self) -> None:
+        """Generates an audience-tailored summary asynchronously on QThreadPool."""
+        context = self._build_ticket_context()
+        audience = self.combo_audience.currentData() or "internal_psa"
+        prefer_ollama = self.chk_prefer_ollama.isChecked()
+        self.btn_generate_summary.setEnabled(False)
+        self.lbl_engine_badge.setText("⏳ Ollama..." if prefer_ollama else "📄 Template...")
+        worker = SummaryWorker(
+            context,
+            audience=audience,
+            ollama=self._ollama_client,
+            prefer_ollama=prefer_ollama,
+            technician_name=self.technician_name,
+            technician_email=self.technician_email,
+        )
+        self._active_summary_worker = worker
+        worker.signals.finished.connect(self._on_context_summary_ready)
+        worker.signals.failed.connect(self._on_context_summary_failed)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_context_summary_ready(self, summary: FormattedSummary) -> None:
+        self._active_summary_worker = None
+        self.btn_generate_summary.setEnabled(True)
+        audience = self.combo_audience.currentData() or "internal_psa"
+        plain = summary.combined_text(audience)
+        self._current_plain = plain
+        self._current_rich = SummaryFormatterService._text_to_rich_html(plain, title=summary.subject)
+        self._current_subject = summary.subject
+        self.preview_edit.setPlainText(plain)
+        if summary.engine == "ollama":
+            self.lbl_engine_badge.setText(f"⚡ Ollama • {summary.elapsed_ms} ms")
+        else:
+            self.lbl_engine_badge.setText(f"📄 Template (offline) • {summary.elapsed_ms} ms")
+        self.lbl_status.setText("✓ Summary ready")
+
+    def _on_context_summary_failed(self, err: str) -> None:
+        self._active_summary_worker = None
+        self.btn_generate_summary.setEnabled(True)
+        self._refresh_preview()
+        self.lbl_engine_badge.setText("📄 Template (fallback)")
+        self.lbl_status.setText(f"Summary fallback: {err[:45]}")
 
     def _copy_plain_text(self) -> None:
         """Copies generated plain text summary to clipboard."""
@@ -466,7 +611,9 @@ class SummaryFormatterDialog(QDialog):
             self.txt_email.setText(recipient)
 
         self._copy_rich_text()
-        subject = SummaryFormatterService.build_email_subject(self.sections, lang=self.current_lang)
+        subject = self._current_subject or SummaryFormatterService.build_email_subject(
+            self.sections, lang=self.current_lang
+        )
         mailto_url = SummaryFormatterService.build_mailto_url(recipient, subject, self._current_plain)
         opener = open_url_fn or QDesktopServices.openUrl
         opened = opener(QUrl(mailto_url))

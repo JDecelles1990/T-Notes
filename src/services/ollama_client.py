@@ -5,7 +5,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Optional
 
-THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 
 
 class OllamaClient:
@@ -15,15 +15,19 @@ class OllamaClient:
         model: str = "qwen3.5:4b",
         health_ttl_sec: float = 10.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.model = model
+        self.base_url = (base_url or "http://127.0.0.1:11434").rstrip("/")
+        self.model = model or "qwen3.5:4b"
         self._health_ttl_sec = health_ttl_sec
-        self._last_check = 0.0
+        self._last_check: Optional[float] = None
         self._online = False
 
     def is_online(self, force: bool = False) -> bool:
         now = time.monotonic()
-        if not force and (now - self._last_check) < self._health_ttl_sec:
+        if (
+            not force
+            and self._last_check is not None
+            and (now - self._last_check) < self._health_ttl_sec
+        ):
             return self._online
         req = urllib.request.Request(f"{self.base_url}/api/tags", method="GET")
         try:

@@ -64,6 +64,23 @@ class ScratchpadRepository:
         ).fetchone()
         return dict(row) if row else None
 
+    def get_by_client_name(self, client_name: str) -> List[Dict[str, Any]]:
+        """Returns active and archived tickets matching client_name (case-insensitive)."""
+        cleaned = (client_name or "").strip()
+        if not cleaned:
+            return []
+        conn = self.db.get_connection()
+        rows = conn.execute(
+            """
+            SELECT id, ticket_number, client_name, title, status, updated_at
+            FROM scratchpads
+            WHERE client_name = ? COLLATE NOCASE AND status != 'deleted'
+            ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC, id DESC
+            """,
+            (cleaned,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_active(self) -> List[Dict[str, Any]]:
         """Returns all active scratchpads ordered by tab_order ASC."""
         conn = self.db.get_connection()

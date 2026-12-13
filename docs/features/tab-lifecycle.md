@@ -187,11 +187,16 @@ Right-clicking any tab header (or empty space on the tab bar) triggers `TechPadT
 3. A new `TechPadEditor` is instantiated, bound to the `scratchpad_id`, and added to `TechPadTabWidget`.
 4. The newly created tab receives immediate focus.
 
-### 4.2 Renaming (Double-Click or Right-Click Context Menu)
-1. Double-clicking any tab header or selecting **✏️ Rename Ticket** from the right-click menu opens `EditTicketDialog`.
-2. The dialog loads the current Ticket Number, Client / Team, and Subject / Summary.
-3. A live preview demonstrates the formatted tab header as the technician types.
-4. On `Save Details`, `ScratchpadService.update_metadata()` updates SQLite and modifies the tab header text and tooltip.
+### 4.2 Renaming & Searchable Company Assignment (Double-Click or Right-Click Context Menu)
+1. Double-clicking any tab header (in Main or Detached windows) or selecting **✏️ Rename Ticket** from the right-click menu opens `EditTicketDialog`.
+2. The dialog loads the current Ticket Number, Client / Company (via an editable `QComboBox` backed by `CompanyService` and a `Qt.MatchContains` case-insensitive `QCompleter`), and Subject / Summary. Legacy free-text client names remain preserved cleanly.
+3. Clicking the compact `+` button next to the Company dropdown opens `QuickAddCompanyDialog` (with required Name plus optional Shortcode, Language, Primary Domain, Tenant ID, Contact Email, and Notes) to create a company inline via `CompanyService.create_company(...)`, reloads and auto-selects the new company, and notifies the M365 Launcher and Company Directory.
+4. A live preview demonstrates the formatted tab header as the technician types.
+5. On `Save Details`, `ScratchpadService.update_metadata()` updates SQLite and immediately updates the tab header text, tooltip, and bottom `Active Ticket:` readout.
+
+### 4.2b Company Directory Page (`🏢`) & M365 Active-Ticket Auto-Preselect
+- **Bottom-Left `🏢` Button (`Company Directory`):** Placed immediately to the right of `🕰️` in both `TechPadMainWindow` (`📌`, `◫`, `🪟`, `🕰️`, `🏢`, `↗`) and `DetachedTicketWindow` (`📌`, `◫`, `🪟`, `🕰️`, `🏢`, `↩`). Toggles the full-page Cyber Neon `CompanyDirectoryPage` (4-tab workspace: `Overview`, `Environment`, `Notes`, and `Tickets` grouped into Active Tabs and Archived History, with `All` / `⭐ VIP` / `☁️ M365 Linked` filter chips, right-click row context menu, collapsible list below `750 px`, direct `Open M365 ⚡` launch, safe delete without removing tickets, and double-click navigation to Active Tabs or Archived History restore/split-view), restoring `editor.sync_document_width()` on return.
+- **M365 Launcher Auto-Preselect (`Alt+F8`):** Opening `M365LauncherWidget` in either window resolves the active ticket's `client_name` through `CompanyService.get_company_by_name(...)` and pre-selects that company in `CompanyContextPanel`. In Live mode, if a live PowerShell session is already connected to a different tenant, M365 Launcher keeps the existing connection intact, displays an amber tenant-mismatch warning banner (`"Switch context and reconnect before running live operations."`), and offers an explicit 1-click **Switch Context** button instead of silently disconnecting or running PowerShell.
 
 ### 4.3 Closing & Archiving (`Ctrl+W` or `✕`)
 When a tab is closed:

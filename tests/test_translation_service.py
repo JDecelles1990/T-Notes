@@ -363,3 +363,82 @@ def test_main_window_translation_replace_append_and_stale_guard(qapp, tmp_path: 
         win.quit_application()
         qapp.removeEventFilter(win)
         win.deleteLater()
+
+
+def test_translation_service_accepts_injected_ollama_client_and_ticket_context(tmp_path: Path, fake_argos):
+    from src.services.ollama_client import OllamaClient
+    from src.services.tech_tools_service import TechToolsService
+    from src.services.ticket_context_builder import (
+        TicketContextBuilder,
+        TicketContextRequest,
+    )
+
+    ollama = OllamaClient(base_url="http://127.0.0.1:11434", model="qwen3.5:4b")
+    svc = TranslationService(ollama=ollama, models_dir=tmp_path)
+
+    full_text = (
+        "PASS Verified UPN alice@contoso.com\n"
+        "Screenshot: image://local/123e4567-e89b-12d3-a456-426614174000\n"
+        "L'utilisateur ne peut pas accéder à sa boîte partagée."
+    )
+    sel = "L'utilisateur ne peut pas accéder à sa boîte partagée."
+    start = full_text.index(sel)
+    ctx = TicketContextBuilder(TechToolsService).build(
+        TicketContextRequest(
+            ticket_id="55",
+            title="INC-5555 — Exchange Online",
+            plain_text=full_text,
+            selection_text=sel,
+            selection_start=start,
+            selection_end=start + len(sel),
+        )
+    )
+
+    captured = []
+
+    def _fake_urlopen(req, timeout=None):
+        if req.full_url.endswith("/api/tags"):
+            return _FakeHTTPResponse({"models": [{"name": "qwen3.5:4b"}]})
+        captured.append(json.loads(req.data.decode("utf-8")))
+        return _FakeHTTPResponse({"message": {"content": "The user cannot access their shared mailbox."}})
+
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        res = svc.translate_fr_to_en(ctx, use_context=True)
+
+    assert res.engine == "ollama"
+    assert res.used_context is True
+    assert res.translated_text == "The user cannot access their shared mailbox."
+    prompt = captured[0]["messages"][1]["content"]
+    assert "<preserved_tokens>" in prompt
+    assert "alice@contoso.com" in prompt
+    assert "INC-5555" in prompt
+    assert "<context>" in prompt
+    assert "[image]" in prompt
+    assert "image://local/" not in prompt
+
+
+def test_ensure_argos_fr_en_installed_raises_when_missing(tmp_path: Path, monkeypatch):
+    pkg_mod = types.ModuleType("argostranslate")
+    pkg_sub = types.ModuleType("argostranslate.package")
+    pkg_sub.get_installed_packages = lambda: []
+    pkg_sub.update_package_index = lambda: None
+    pkg_sub.get_available_packages = lambda: []
+    pkg_mod.package = pkg_sub
+    monkeypatch.setitem(sys.modules, "argostranslate", pkg_mod)
+    monkeypatch.setitem(sys.modules, "argostranslate.package", pkg_sub)
+
+    svc = TranslationService(models_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="fr->en"):
+        svc.ensure_argos_fr_en_installed()
+
+
+def test_global_shortcut_matcher_ctrl_alt_t_no_clash():
+    from PySide6.QtCore import Qt
+    from src.core.global_shortcuts import match_global_shortcut
+
+    assert match_global_shortcut(Qt.Key_T, has_ctrl=True, has_shift=False, has_alt=True) == "translate_selection"
+    assert match_global_shortcut(Qt.Key_T, has_ctrl=False, has_shift=False, has_alt=True) is None
+    assert match_global_shortcut(Qt.Key_T, has_ctrl=True, has_shift=True, has_alt=False) is None
+    assert match_global_shortcut(Qt.Key_P, has_ctrl=True, has_shift=False, has_alt=False) == "print_active"
+    assert match_global_shortcut(Qt.Key_P, has_ctrl=True, has_shift=True, has_alt=False) == "print_split"
+    assert match_global_shortcut(Qt.Key_N, has_ctrl=True, has_shift=True, has_alt=False) == "detach_active_ticket"
