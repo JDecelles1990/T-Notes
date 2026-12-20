@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.core.constants import STATUS_ACTIVE, STATUS_ARCHIVED, TICKET_SKELETONS
 from src.database.history_fts import HistorySearchResult, find_related_history as _find_related_history
 from src.repositories.image_repository import ImageRepository
-from src.repositories.scratchpad_repository import ScratchpadRepository
+from src.repositories.scratchpad_repository import ScratchpadRepository, _UNSET
 from src.repositories.template_repository import TemplateRepository
 from src.services.image_service import ImageService
 from src.services.snippet_sanitizer import sanitize_preview_snippet
@@ -52,6 +52,7 @@ class ScratchpadService:
         content_html: str = "",
         tab_order: Optional[int] = None,
         elapsed_seconds: int = 0,
+        company_id: Any = _UNSET,
     ) -> Dict[str, Any]:
         """Creates a new active ticket scratchpad."""
         active = self.repo.get_active()
@@ -70,6 +71,7 @@ class ScratchpadService:
             status=STATUS_ACTIVE,
             tab_order=tab_order,
             elapsed_seconds=elapsed_seconds,
+            company_id=company_id,
         )
         return self.repo.get_by_id(scratchpad_id) or {}
 
@@ -84,6 +86,10 @@ class ScratchpadService:
     def get_tickets_by_client(self, client_name: str) -> List[Dict[str, Any]]:
         """Retrieves non-deleted tickets referencing the given client name."""
         return self.repo.get_by_client_name(client_name)
+
+    def get_tickets_for_company(self, company_id: str = "", client_name: str = "") -> List[Dict[str, Any]]:
+        """Retrieves non-deleted tickets linked by company_id or unlinked matching client_name."""
+        return self.repo.get_by_company(company_id=company_id, client_name=client_name)
 
     def get_active_tickets(self) -> List[Dict[str, Any]]:
         """Retrieves all active tickets in tab order."""
@@ -111,9 +117,16 @@ class ScratchpadService:
         ticket_number: str,
         client_name: str,
         title: str,
+        company_id: Any = _UNSET,
     ) -> None:
-        """Updates ticket metadata."""
-        self.repo.update_metadata(scratchpad_id, ticket_number, client_name, title)
+        """Updates ticket metadata and optional linked company_id."""
+        self.repo.update_metadata(
+            scratchpad_id,
+            ticket_number,
+            client_name,
+            title,
+            company_id=company_id,
+        )
 
     def update_tab_orders(self, orders: List[Tuple[int, int]]) -> None:
         """Updates tab ordering for active scratchpads."""
@@ -270,6 +283,58 @@ class ScratchpadService:
             title=title,
             body=body,
             max_per_axis=max_per_axis,
+        )
+
+    def get_image_ocr(
+        self,
+        image_uuid: str,
+        scratchpad_id: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Reads stored Vision OCR caption/text metadata for an embedded image."""
+        return self.image_service.get_image_ocr(image_uuid, scratchpad_id=scratchpad_id)
+
+    def save_image_ocr(
+        self,
+        image_uuid: str,
+        ocr_summary: str,
+        ocr_text: str,
+        ocr_model: str,
+        ocr_updated_at: Optional[str] = None,
+        *,
+        scratchpad_id: Optional[int] = None,
+    ) -> bool:
+        """Persists Vision OCR metadata via ImageService."""
+        return self.image_service.save_image_ocr(
+            image_uuid,
+            ocr_summary,
+            ocr_text,
+            ocr_model,
+            ocr_updated_at,
+            scratchpad_id=scratchpad_id,
+        )
+
+    def index_screenshot_ocr(
+        self,
+        image_uuid: str,
+        base_url: str = "http://127.0.0.1:11434",
+        model: str = "qwen3.5:4b",
+        *,
+        scratchpad_id: Optional[int] = None,
+        fallback_bytes: Optional[bytes] = None,
+        timeout_s: float = 45.0,
+        transport: Any = None,
+        client: Any = None,
+    ) -> Dict[str, Any]:
+        """Runs on-demand Vision OCR via ImageService and persists into FTS5."""
+        return self.image_service.index_screenshot_ocr(
+            image_uuid,
+            base_url=base_url,
+            model=model,
+            scratchpad_id=scratchpad_id,
+            fallback_bytes=fallback_bytes,
+            timeout_s=timeout_s,
+            transport=transport,
+            client=client,
         )
 
     def find_related_history(

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -31,6 +32,8 @@ from src.database.semantic_search import (
     get_semantic_settings,
     save_semantic_settings,
 )
+
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
 
 sys.modules.setdefault("semantic_settings_dialog", sys.modules[__name__])
 
@@ -78,36 +81,47 @@ class SemanticSettingsDialog(QDialog):
 
         current = get_semantic_settings(self._get_conn())
         self._build_ui(current)
+        install_cyber_popup_chrome(self, title="🧠 Semantic Search Settings (Local Ollama)")
 
     def _build_ui(self, current: dict) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
-        self.chk_enabled = QCheckBox("Enable local Smart Search (Hybrid FTS5 + Embeddings)", self)
+        hdr = QLabel("🧠 Semantic Search Settings (Local Ollama)", self)
+        hdr.setObjectName("HeaderTitle")
+        hdr.setStyleSheet("font-size: 12pt; font-weight: 800; color: #67e8f9;")
+        root.addWidget(hdr)
+
+        engine_box = QGroupBox("Local Ollama Embedding Engine", self)
+        box_layout = QVBoxLayout(engine_box)
+        box_layout.setSpacing(9)
+
+        self.chk_enabled = QCheckBox("Enable local Smart Search (Hybrid FTS5 + Embeddings)", engine_box)
         self.chk_enabled.setChecked(bool(current.get("enabled", False)))
-        root.addWidget(self.chk_enabled)
+        box_layout.addWidget(self.chk_enabled)
 
         form = QFormLayout()
         form.setSpacing(8)
 
-        self.url_input = QLineEdit(str(current.get("ollama_url", DEFAULT_OLLAMA_URL)), self)
+        self.url_input = QLineEdit(str(current.get("ollama_url", DEFAULT_OLLAMA_URL)), engine_box)
         self.url_input.setPlaceholderText(DEFAULT_OLLAMA_URL)
         form.addRow("Ollama URL:", self.url_input)
 
-        self.model_input = QLineEdit(str(current.get("model_id", DEFAULT_EMBEDDING_MODEL)), self)
+        self.model_input = QLineEdit(str(current.get("model_id", DEFAULT_EMBEDDING_MODEL)), engine_box)
         self.model_input.setPlaceholderText(DEFAULT_EMBEDDING_MODEL)
         form.addRow("Embedding Model:", self.model_input)
-        root.addLayout(form)
+        box_layout.addLayout(form)
 
         helper = QLabel(
             "Default: bge-m3 (strong EN/FR bilingual retrieval). "
             "Lighter alternative: nomic-embed-text. Ticket text never leaves 127.0.0.1.",
-            self,
+            engine_box,
         )
         helper.setWordWrap(True)
         helper.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        root.addWidget(helper)
+        box_layout.addWidget(helper)
+        root.addWidget(engine_box)
 
         # Test & Re-index action strip
         tools_row = QHBoxLayout()

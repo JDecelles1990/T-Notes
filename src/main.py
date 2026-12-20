@@ -217,13 +217,7 @@ def main() -> int:
     font = QFont("Segoe UI", 10)
     app.setFont(font)
 
-    # Apply Dark Theme QSS
-    if DEFAULT_QSS_PATH.exists():
-        with open(DEFAULT_QSS_PATH, "r", encoding="utf-8") as f:
-            app.setStyleSheet(f.read())
-
-    # Install global Neon Aurora hover tooltips (does not modify any buttons)
-    install_aurora_tooltips(app)
+    # Default theme stylesheet is applied after SettingsService loads below to avoid dark-flash in Light Mode.
 
     _sandbox_db_override = bool(os.environ.get("TNOTES_DB_PATH", "").strip())
 
@@ -250,6 +244,18 @@ def main() -> int:
     session_service = SessionService(session_repo, scratchpad_service)
     autostart_service = AutostartService()
     backup_service = BackupService(db_manager, scratchpad_repo, image_repo)
+
+    # Apply persisted Theme (Dark or Prism Glass Light) & VisualEffectsConfig BEFORE creating MainWindow
+    from src.ui.components.neon_scrollbar import set_global_visual_effects_config
+    from src.ui.styles.theme_qss import build_app_stylesheet
+
+    startup_fx = session_service.settings_service.get_visual_effects_config()
+    set_global_visual_effects_config(startup_fx)
+    app.setStyleSheet(build_app_stylesheet(startup_fx.theme_mode))
+    app.setProperty("_tnotes_theme_mode", startup_fx.theme_mode)
+
+    # Install global Neon Aurora hover tooltips (does not modify any buttons)
+    install_aurora_tooltips(app)
 
     # Ensure Windows Startup registry entry matches user preference (enabled by default)
     autostart_pref = session_service.get_setting("autostart_enabled", "true").lower() == "true"

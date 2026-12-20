@@ -181,7 +181,11 @@ def test_active_secondary_ticket_split_and_history_state_survive(main_window, qa
     main_window.show_m365_workspace()
     assert main_window.history_drawer.isHidden()
     assert not main_window.btn_toggle_split.isEnabled()
-    assert not main_window.btn_toggle_drawer.isEnabled()
+    assert main_window.btn_toggle_drawer.isEnabled()
+    assert main_window.btn_toggle_drawer.isVisible()
+    assert main_window.btn_companies.isVisible()
+    assert main_window.btn_detach_ticket.isEnabled()
+    assert main_window.btn_detach_ticket.isVisible()
     main_window.show_notes_workspace()
     qapp.processEvents()
     assert main_window._get_active_editor() is editor

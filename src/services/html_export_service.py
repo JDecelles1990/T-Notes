@@ -23,6 +23,7 @@ _TASK_ANCHOR_RE = re.compile(
 )
 _BODY_EXTRACT_RE = re.compile(r'<body\b[^>]*>(.*)</body>', re.IGNORECASE | re.DOTALL)
 _STYLE_ATTR_RE = re.compile(r'(\sstyle=["\'])([^"\']*)(["\'])', re.IGNORECASE)
+_BGCOLOR_ATTR_RE = re.compile(r'(\sbgcolor=["\'])([^"\']+)(["\'])', re.IGNORECASE)
 _FONT_COLOR_ATTR_RE = re.compile(r'(<font\b[^>]*\bcolor=["\'])([^"\']+)(["\'])', re.IGNORECASE)
 _TAG_STRIP_RE = re.compile(r'<[^>]+>')
 _CSS_HEX_RE = re.compile(r'^#([0-9a-f]{3}|[0-9a-f]{6})$', re.IGNORECASE)
@@ -99,6 +100,8 @@ def _is_badge_color(value: str) -> bool:
 
 def _should_remap_text_to_dark(value: str) -> bool:
     raw = value.strip().lower()
+    if raw == "#38f9ff":
+        return True
     if _is_badge_color(raw):
         return False
     if raw in _NAMED_LIGHT_NEUTRALS:
@@ -242,6 +245,18 @@ class HtmlExportService:
         fragment = cls._unwrap_task_toggles(fragment)
         fragment = _STYLE_ATTR_RE.sub(
             lambda m: f"{m.group(1)}{cls._sanitize_inline_style(m.group(2))}{m.group(3)}",
+            fragment,
+        )
+        fragment = _BGCOLOR_ATTR_RE.sub(
+            lambda m: (
+                f"{m.group(1)}#ffffff{m.group(3)}"
+                if m.group(2).strip().lower() == "#111827"
+                else (
+                    f"{m.group(1)}{_LIGHT_SURFACE_TARGET}{m.group(3)}"
+                    if _should_remap_bg_to_light(m.group(2))
+                    else m.group(0)
+                )
+            ),
             fragment,
         )
         fragment = _FONT_COLOR_ATTR_RE.sub(

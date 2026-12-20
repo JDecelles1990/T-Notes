@@ -33,6 +33,18 @@ class TicketStopwatchWidget(QWidget):
 
         self._build_ui()
 
+    def apply_theme(self, theme_mode: str) -> None:
+        """Restyles TicketStopwatchWidget for 'dark' or 'light' mode."""
+        from src.ui.styles.theme_qss import build_stopwatch_stylesheets
+
+        styles = build_stopwatch_stylesheets(theme_mode)
+        if not self.is_running and hasattr(self, "lbl_time"):
+            self.lbl_time.setStyleSheet(styles["time_idle"])
+        if hasattr(self, "btn_toggle"):
+            self.btn_toggle.setStyleSheet(styles["btn_toggle"])
+        if hasattr(self, "btn_reset"):
+            self.btn_reset.setStyleSheet(styles["btn_reset"])
+
     def _build_ui(self) -> None:
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 1, 4, 1)

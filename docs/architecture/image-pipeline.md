@@ -171,3 +171,12 @@ or its pending cache; another ticket's image never satisfies it. The independent
 `sync_scratchpad_images` helper is retained for existing callers but is not used
 by `ScratchpadService.save_content`. Failure preserves the original cache and
 document. Only a committed receipt for the current editor revision clears them.
+
+---
+
+## 8. On-Demand Screenshot Vision OCR (`qwen3.5:4b` → `scratchpad_images_ocr_fts`)
+
+- **Instant Paste & 85% JPEG Storage Preserved:** Clipboard screenshot capture (`Win+Shift+S` / `Ctrl+V`) and 85% JPEG compression/BLOB storage remain 100% free of LLM calls and untouched on paste.
+- **Right-Click Context Trigger (`TechPadEditor`):** Right-clicking any embedded `image://local/` image in either Main T-Notes or `DetachedTicketWindow` offers **`🔎 Index Screenshot Text (Ollama OCR)`** (or **`🔎 View / Re-Index Screenshot OCR`** when already indexed) with zero HTTP calls during menu construction.
+- **In-Memory Downscaling & Native Ollama Runtime:** `ollama_action_service.extract_screenshot_ocr()` (`screenshot_vision_ocr` action spec in `src/core/ollama_actions.py`) resizes images larger than `1600 px` on the longest edge in memory via Pillow (`LANCZOS`) without altering the stored database JPEG BLOB, and calls native `http://127.0.0.1:11434/api/chat` (`model="qwen3.5:4b"`, `think=False`, `stream=False`, `options={"num_ctx": 16384, "temperature": 0.0}`, static `system` prompt, `ScreenshotOcrResult` JSON schema).
+- **Non-Destructive Preview & Undoable Caption (`ScreenshotOcrDialog`):** Displays saved/scanned caption and verbatim extracted text without mutating editor HTML. Users can manually **📋 Copy OCR Text**, **📥 Insert Caption Below Image** (inserted directly after the image inside a single `beginEditBlock()` / `endEditBlock()` for 1-step `Ctrl+Z` undo with reset `QTextCharFormat`), or **🔄 Re-Scan with Ollama**. When indexed, optional background `EmbeddingRepository` hashing includes the stored OCR text so `qwen3-embedding:0.6b` (CPU) can refresh similarity vectors cleanly.

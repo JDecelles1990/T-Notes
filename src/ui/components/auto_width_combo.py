@@ -6,6 +6,8 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QComboBox, QStyle, QWidget
 
+from src.ui.components.iridescent_glass_menu import install_glass_combobox_popup
+
 
 class AutoWidthComboBox(QComboBox):
     """Combo box whose popup list width decouples from the closed control width."""
@@ -22,6 +24,7 @@ class AutoWidthComboBox(QComboBox):
         view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
         self.currentIndexChanged.connect(self._sync_tooltip)
+        install_glass_combobox_popup(self)
 
     def setBaseToolTip(self, tooltip: str) -> None:
         """Store descriptive context tooltip and keep it synchronized with the selected label."""

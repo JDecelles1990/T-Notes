@@ -16,6 +16,13 @@ from PySide6.QtCore import QEasingCurve, QEvent, QObject, QVariantAnimation, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QAbstractButton, QGraphicsDropShadowEffect, QPushButton, QToolButton, QWidget
 
+from src.core.iridescent_fx import (
+    LIGHT_IRIDESCENT_STOPS,
+    VisualEffectsConfig,
+    get_fx_multipliers,
+    sanitize_visual_effects_config,
+)
+
 # Vibrant accent palette (matches the technician tab palette).
 GLOW_PALETTE: tuple[str, ...] = (
     "#38bdf8", "#34d399", "#a855f7", "#fbbf24", "#f43f5e", "#06b6d4",
@@ -40,6 +47,10 @@ class GlowAnimator(QObject):
         self._target = 0.0
         self._pressed = False
         self._hue_offset = 0.0
+        self._enabled = True
+        self._alpha_scale = 1.0
+        self._halo_scale = 1.0
+        self._speed_scale = 1.0
 
         self._effect = QGraphicsDropShadowEffect(button)
         self._effect.setOffset(0, 0)
@@ -104,18 +115,33 @@ class GlowAnimator(QObject):
         hue = (max(h, 0.0) + self._hue_offset) % 1.0
         boost = max(0.0, self._level - HOVER_LEVEL) / (PRESS_LEVEL - HOVER_LEVEL)
         color = QColor.fromHsvF(hue, max(0.35, s - 0.45 * boost), min(1.0, max(v, 0.9) + 0.1 * boost))
-        color.setAlpha(int(min(255, 120 + 90 * min(self._level, PRESS_LEVEL))))
+        base_alpha = 120 + 90 * min(self._level, PRESS_LEVEL)
+        color.setAlpha(max(0, min(255, int(round(base_alpha * self._alpha_scale)))))
         return color
 
     def _apply(self) -> None:
-        if self._level <= 0.01:
+        if not self._enabled or self._level <= 0.01:
             self._effect.setEnabled(False)
             return
         hover_part = min(self._level, HOVER_LEVEL)
         press_part = max(0.0, self._level - HOVER_LEVEL)
-        self._effect.setBlurRadius(6.0 + 20.0 * hover_part + 22.0 * press_part)
+        self._effect.setBlurRadius((6.0 + 20.0 * hover_part + 22.0 * press_part) * self._halo_scale)
         self._effect.setColor(self._current_color())
         self._effect.setEnabled(True)
+
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies granular aurora glow settings (enable, intensity, speed) to this button."""
+        sanitized = sanitize_visual_effects_config(config)
+        mult = get_fx_multipliers(sanitized)
+        self._enabled = bool(sanitized.aurora_glow_enabled)
+        self._alpha_scale = mult["alpha_scale"]
+        self._halo_scale = mult["halo_scale"]
+        self._speed_scale = max(0.1, mult["phase_speed_scale"])
+        self._hue.setDuration(max(600, int(round(HUE_CYCLE_MS / self._speed_scale))))
+        if not self._enabled:
+            self.reset()
+        elif self._level > 0.01:
+            self._apply()
 
     def reset(self) -> None:
         """Immediately clear any glow (hidden / disabled / destroyed states)."""
@@ -132,6 +158,10 @@ class GlowAnimator(QObject):
         if not button:
             return False
         etype = event.type()
+        if not getattr(self, "_enabled", True):
+            if etype in (QEvent.Hide, QEvent.EnabledChange):
+                self.reset()
+            return False
         if etype == QEvent.Enter:
             if button.isEnabled():
                 if self._hue.state() != QVariantAnimation.Running:
@@ -231,6 +261,10 @@ class InputGlowAnimator(QObject):
         self._level = INPUT_FOCUS_LEVEL if self._focused else 0.0
         self._phase = 0.0
         self._last_paint_phase = -1.0
+        self._enabled = True
+        self._alpha_scale = 1.0
+        self._halo_scale = 1.0
+        self._speed_scale = 1.0
 
         self._effect = QGraphicsDropShadowEffect(widget)
         self._effect.setOffset(0.0, 0.0)
@@ -303,11 +337,31 @@ class InputGlowAnimator(QObject):
             self._hue_timer.stop()
             self._apply_effect()
 
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies granular aurora glow settings to this input halo."""
+        sanitized = sanitize_visual_effects_config(config)
+        mult = get_fx_multipliers(sanitized)
+        self._enabled = bool(sanitized.aurora_glow_enabled)
+        self._alpha_scale = mult["alpha_scale"]
+        self._halo_scale = mult["halo_scale"]
+        self._speed_scale = max(0.1, mult["phase_speed_scale"])
+        if not self._enabled:
+            self._fade_anim.stop()
+            self._hue_timer.stop()
+            self._level = 0.0
+            self._effect.setEnabled(False)
+            self._effect.setColor(QColor(0, 0, 0, 0))
+        elif self._focused:
+            self._level = INPUT_FOCUS_LEVEL
+            self._apply_effect()
+            if self._widget.isVisible() and not self._hue_timer.isActive():
+                self._hue_timer.start()
+
     def _on_hue_tick(self) -> None:
-        if not self._widget.isVisible():
+        if not self._enabled or not self._widget.isVisible():
             self._hue_timer.stop()
             return
-        self._phase = (self._phase + 45.0 / HUE_CYCLE_MS) % 1.0
+        self._phase = (self._phase + (45.0 / HUE_CYCLE_MS) * self._speed_scale) % 1.0
         if self._level > 0.01:
             self._apply_effect()
         else:
@@ -332,27 +386,44 @@ class InputGlowAnimator(QObject):
             self._hue_timer.stop()
             return
 
-        if not active:
+        if not self._enabled or not active:
             self._effect.setEnabled(False)
             self._effect.setColor(QColor(0, 0, 0, 0))
             return
 
         color = self._sample_color()
-        alpha = min(225, int(130 + 65 * self._level))
+        alpha = max(0, min(255, int(round((130 + 65 * self._level) * self._alpha_scale))))
         color.setAlpha(alpha)
-        blur = min(INPUT_MAX_BLUR, INPUT_BASE_BLUR + 6.0 * self._level)
+        blur = min(INPUT_MAX_BLUR * max(1.0, self._halo_scale), (INPUT_BASE_BLUR + 6.0 * self._level) * self._halo_scale)
         if not self._effect.isEnabled():
             self._effect.setEnabled(True)
         self._effect.setBlurRadius(blur)
         self._effect.setColor(color)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        widget = getattr(self, "_widget", None)
+        if widget is None:
+            return False
         etype = event.type()
+        if not getattr(self, "_enabled", True):
+            if etype == QEvent.Hide:
+                self._hovered = False
+                hue_timer = getattr(self, "_hue_timer", None)
+                if hue_timer is not None:
+                    hue_timer.stop()
+            elif etype == QEvent.FocusIn:
+                self._focused = True
+            elif etype == QEvent.FocusOut:
+                self._focused = False
+            try:
+                return super().eventFilter(watched, event)
+            except RuntimeError:
+                return False
         if etype in (QEvent.Enter, QEvent.HoverEnter):
             self._hovered = True
             self._animate_to_target()
         elif etype in (QEvent.Leave, QEvent.HoverLeave):
-            if watched is self._widget:
+            if watched is widget:
                 self._hovered = False
                 self._animate_to_target()
         elif etype == QEvent.FocusIn:
@@ -361,9 +432,9 @@ class InputGlowAnimator(QObject):
         elif etype == QEvent.FocusOut:
             # Stay glowing if focus moved between outer wrapper and inner lineEdit
             try:
-                still_focused = self._widget.hasFocus()
-                if not still_focused and hasattr(self._widget, "lineEdit") and self._widget.lineEdit():
-                    still_focused = self._widget.lineEdit().hasFocus()
+                still_focused = widget.hasFocus()
+                if not still_focused and hasattr(widget, "lineEdit") and widget.lineEdit():
+                    still_focused = widget.lineEdit().hasFocus()
             except RuntimeError:
                 still_focused = False
             self._focused = bool(still_focused)
@@ -373,7 +444,10 @@ class InputGlowAnimator(QObject):
         elif etype == QEvent.Hide:
             self._hovered = False
             self._hue_timer.stop()
-        return super().eventFilter(watched, event)
+        try:
+            return super().eventFilter(watched, event)
+        except RuntimeError:
+            return False
 
 
 def install_input_glow(widget: QWidget) -> InputGlowAnimator:
@@ -435,9 +509,13 @@ class AuroraAccentBar(QWidget):
         self._height = max(1, int(height))
         self._edge = edge
         self._phase = 0.0
-        self._step = interval_ms / float(HUE_CYCLE_MS * 1.4)
+        self._base_step = interval_ms / float(HUE_CYCLE_MS * 1.4)
+        self._step = self._base_step
         self._attached_target: _Union[QWidget, None] = None
         self._paused: bool = False
+        self._aurora_enabled: bool = True
+        self._alpha_scale: float = 1.0
+        self._theme_mode: str = "dark"
 
         self.setFixedHeight(self._height)
         self.setAttribute(_Qt.WA_TransparentForMouseEvents, True)
@@ -446,7 +524,7 @@ class AuroraAccentBar(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(interval_ms)
         self._timer.timeout.connect(self._tick)
-        if parent is None or parent.isVisible():
+        if self._aurora_enabled and (parent is None or parent.isVisible()):
             self._timer.start()
 
     @property
@@ -457,13 +535,35 @@ class AuroraAccentBar(QWidget):
     def is_paused(self) -> bool:
         return self._paused
 
+    @property
+    def is_aurora_enabled(self) -> bool:
+        return self._aurora_enabled
+
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies granular aurora glow settings (enable, intensity, speed, theme) cleanly."""
+        sanitized = sanitize_visual_effects_config(config)
+        mult = get_fx_multipliers(sanitized)
+        self._theme_mode = sanitized.theme_mode
+        self._aurora_enabled = bool(sanitized.aurora_glow_enabled)
+        self._alpha_scale = mult["alpha_scale"]
+        self._step = self._base_step * mult["phase_speed_scale"]
+        if not self._aurora_enabled:
+            self._timer.stop()
+            self.hide()
+        else:
+            self.show()
+            self.raise_()
+            if not self._paused and self.isVisible() and not self._timer.isActive():
+                self._timer.start()
+        self.update()
+
     def set_paused(self, paused: bool) -> None:
         """Pauses or resumes the decorative aurora shimmer timer cleanly."""
         target_state = bool(paused)
         if self._paused == target_state:
             return
         self._paused = target_state
-        if target_state:
+        if target_state or not self._aurora_enabled:
             self._timer.stop()
         elif self.isVisible() and not self._timer.isActive():
             self._timer.start()
@@ -475,10 +575,14 @@ class AuroraAccentBar(QWidget):
         self.setParent(target)
         target.installEventFilter(self)
         self._sync_geometry()
-        self.show()
-        self.raise_()
-        if target.isVisible():
-            self._timer.start()
+        if self._aurora_enabled:
+            self.show()
+            self.raise_()
+            if target.isVisible() and not self._paused:
+                self._timer.start()
+        else:
+            self.hide()
+            self._timer.stop()
         return self
 
     def _sync_geometry(self) -> None:
@@ -489,7 +593,7 @@ class AuroraAccentBar(QWidget):
         self.setGeometry(0, y, w, self._height)
 
     def _tick(self) -> None:
-        if self._paused or not self.isVisible():
+        if not self._aurora_enabled or self._paused or not self.isVisible():
             self._timer.stop()
             return
         self._phase = (self._phase + self._step) % 1.0
@@ -497,7 +601,7 @@ class AuroraAccentBar(QWidget):
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
-        if not self._paused and not self._timer.isActive():
+        if self._aurora_enabled and not self._paused and not self._timer.isActive():
             self._timer.start()
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
@@ -509,12 +613,15 @@ class AuroraAccentBar(QWidget):
             etype = event.type()
             if etype in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest):
                 self._sync_geometry()
-                self.raise_()
+                if self._aurora_enabled:
+                    self.raise_()
             elif etype == QEvent.Hide:
                 self._timer.stop()
         return super().eventFilter(watched, event)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
+        if not self._aurora_enabled:
+            return
         w = self.width()
         h = self.height()
         if w <= 0 or h <= 0:
@@ -524,19 +631,21 @@ class AuroraAccentBar(QWidget):
 
         grad = _QLinearGradient(_QPointF(0.0, 0.0), _QPointF(float(w), 0.0))
         stops = 5
-        n = len(GLOW_PALETTE)
+        palette = LIGHT_IRIDESCENT_STOPS if getattr(self, "_theme_mode", "dark") == "light" else GLOW_PALETTE
+        n = len(palette)
+        alpha = max(0, min(255, int(round(215 * self._alpha_scale))))
         for i in range(stops + 1):
             t = i / float(stops)
             palette_pos = ((self._phase + t * 0.65) * n) % n
             idx = int(palette_pos)
             frac = palette_pos - idx
-            c1 = QColor(GLOW_PALETTE[idx])
-            c2 = QColor(GLOW_PALETTE[(idx + 1) % n])
+            c1 = QColor(palette[idx])
+            c2 = QColor(palette[(idx + 1) % n])
             col = QColor(
                 int(c1.red() + (c2.red() - c1.red()) * frac),
                 int(c1.green() + (c2.green() - c1.green()) * frac),
                 int(c1.blue() + (c2.blue() - c1.blue()) * frac),
-                215,
+                alpha,
             )
             grad.setColorAt(t, col)
         painter.fillRect(0, 0, w, h, _QBrush(grad))
@@ -555,6 +664,13 @@ def pulse_widget_glow(
     """
     if widget is None:
         return
+    try:
+        from src.ui.components.neon_scrollbar import get_global_visual_effects_config
+
+        if not get_global_visual_effects_config().aurora_glow_enabled:
+            return
+    except Exception:
+        pass
     if getattr(widget, "_glow_animator", None) is not None or getattr(
         widget, "_input_glow_animator", None
     ) is not None:

@@ -43,6 +43,13 @@ def load_dark_theme_stylesheet() -> str:
     return _FALLBACK_DARK_QSS
 
 
+def load_theme_stylesheet(theme_mode: str = "dark") -> str:
+    """Loads the active application stylesheet for 'dark' or 'light' mode."""
+    from src.ui.styles.theme_qss import build_app_stylesheet
+
+    return build_app_stylesheet(theme_mode)
+
+
 class FramelessResizeFilter(QObject):
     """Edge hit-testing and native system resize helper for frameless QMainWindow instances."""
 
@@ -143,34 +150,78 @@ def apply_save_status_pill_style(
     is_saved: bool = True,
     *,
     pulse: bool = True,
+    theme_mode: Optional[str] = None,
 ) -> None:
-    """Applies Neon Aurora Dark styling to a status bar save-state pill."""
+    """Applies theme-aware styling to a status bar save-state pill."""
+    from src.core.theme_tokens import get_theme_tokens
+
+    if theme_mode is None:
+        try:
+            from src.ui.components.neon_scrollbar import get_global_visual_effects_config
+
+            theme_mode = get_global_visual_effects_config().theme_mode
+        except Exception:
+            theme_mode = "dark"
+    t = get_theme_tokens(theme_mode)
     prev_text = label.text()
     if is_saved:
         label.setText("● Saved")
         label.setStyleSheet(
-            "color: #4ade80; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
-            "background-color: rgba(16, 185, 129, 0.12); "
-            "border: 1px solid rgba(74, 222, 128, 0.45); border-radius: 9px;"
+            f"color: {t.success_text}; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
+            f"background-color: {t.success_bg}; "
+            f"border: 1px solid {t.success_border}; border-radius: 9px;"
         )
         if pulse and prev_text != "● Saved":
-            pulse_widget_glow(label, "#22c55e", 650)
+            pulse_widget_glow(label, t.success_text, 650)
     elif "fail" in text.lower():
         label.setText(f"● {text}")
         label.setStyleSheet(
-            "color: #fca5a5; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
-            "background-color: rgba(239, 68, 68, 0.16); "
-            "border: 1px solid rgba(239, 68, 68, 0.65); border-radius: 9px;"
+            f"color: {t.error_text}; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
+            f"background-color: {t.error_bg}; "
+            f"border: 1px solid {t.error_border}; border-radius: 9px;"
         )
         if pulse:
-            pulse_widget_glow(label, "#ef4444", 750)
+            pulse_widget_glow(label, t.error_text, 750)
     else:
         label.setText("↻ Saving...")
         label.setStyleSheet(
-            "color: #fde047; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
-            "background-color: rgba(234, 179, 8, 0.14); "
-            "border: 1px solid rgba(250, 204, 21, 0.55); border-radius: 9px;"
+            f"color: {t.warning_text}; font-weight: bold; padding: 2px 9px; margin-left: 6px; "
+            f"background-color: {t.warning_bg}; "
+            f"border: 1px solid {t.warning_border}; border-radius: 9px;"
         )
+
+
+def apply_status_bar_pills_theme(
+    lbl_save_status: QLabel,
+    lbl_telemetry: QLabel,
+    btn_related_history: QPushButton,
+    lbl_active_info: QLabel,
+    theme_mode: str = "dark",
+) -> None:
+    """Restyles all bottom status bar pills for the active theme mode."""
+    from src.core.theme_tokens import get_theme_tokens
+
+    t = get_theme_tokens(theme_mode)
+    save_txt = lbl_save_status.text()
+    is_saved = "Saved" in save_txt
+    apply_save_status_pill_style(
+        lbl_save_status,
+        save_txt.lstrip("● ").strip(),
+        is_saved=is_saved,
+        pulse=False,
+        theme_mode=theme_mode,
+    )
+    lbl_telemetry.setStyleSheet(
+        f"color: {t.info_text}; font-weight: 600; padding: 2px 9px; margin-left: 6px; "
+        f"background-color: {t.info_bg}; "
+        f"border: 1px solid {t.info_border}; border-radius: 9px;"
+    )
+    btn_related_history.setStyleSheet(
+        f"color: {t.warning_text}; font-weight: 600; padding: 2px 9px; margin-left: 6px; "
+        f"background-color: {t.warning_bg}; "
+        f"border: 1px solid {t.warning_border}; border-radius: 9px;"
+    )
+    lbl_active_info.setStyleSheet(f"color: {t.text_heading}; padding-left: 14px;")
 
 
 def format_telemetry_text(editor: Optional[object]) -> str:
@@ -228,7 +279,13 @@ def build_status_bar_pills(
     status_bar.addWidget(btn_related_history)
 
     lbl_active_info = CompactLabel("")
-    lbl_active_info.setStyleSheet("color: #9cdcfe; padding-left: 14px;")
     status_bar.addWidget(lbl_active_info)
+    try:
+        from src.ui.components.neon_scrollbar import get_global_visual_effects_config
+
+        theme_mode = get_global_visual_effects_config().theme_mode
+    except Exception:
+        theme_mode = "dark"
+    apply_status_bar_pills_theme(lbl_save_status, lbl_telemetry, btn_related_history, lbl_active_info, theme_mode)
 
     return lbl_save_status, lbl_telemetry, btn_related_history, lbl_active_info

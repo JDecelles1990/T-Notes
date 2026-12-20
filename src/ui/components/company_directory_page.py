@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import Qt, Signal
@@ -11,6 +13,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -18,7 +21,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -29,10 +31,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.config import DEFAULT_EXPORT_DIR
+from src.core.company_csv_importer import export_companies_to_csv
 from src.ui.components.active_ticket_sidebar import ActiveTicketSidebar
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
 from src.ui.components.glow_effect import apply_glow_to_buttons, apply_glow_to_inputs
+from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
 from src.ui.components.neon_scrollbar import install_neon_scrollbars
 from src.ui.components.panel_transition import PanelWidthTransition
+from src.ui.dialogs.company_csv_import_dialog import CompanyCsvImportDialog
 
 
 class CompanyDirectoryPage(QWidget):
@@ -65,129 +72,35 @@ class CompanyDirectoryPage(QWidget):
         self._active_ticket_client: str = ""
         self._filter_mode: str = "all"
         self._compact_mode: bool = False
+        self._visible_companies: list[dict[str, Any]] = []
 
         self.setObjectName("companyDirectoryPage")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setStyleSheet(
-            """
-            QWidget#companyDirectoryPage {
-                background-color: #0b101b;
-                color: #e2e8f0;
-            }
-            QFrame#companyDirHeader, QFrame#companyDirPane, QFrame#companyIdentityHeader {
-                background-color: #0e1422;
-                border: 1px solid #24324d;
-                border-radius: 6px;
-            }
-            QLabel#lblCompanyDirTitle {
-                color: #7dd3fc;
-                font-size: 11.5pt;
-                font-weight: 700;
-                background: transparent;
-            }
-            QLabel#lblCompanyDetailsTitle {
-                color: #38bdf8;
-                font-size: 11pt;
-                font-weight: 700;
-                background: transparent;
-            }
-            QPushButton#btnFilterChip {
-                background-color: #111a2d;
-                color: #94a3b8;
-                border: 1px solid #24324d;
-                border-radius: 11px;
-                padding: 3px 10px;
-                font-size: 8.5pt;
-                font-weight: 600;
-            }
-            QPushButton#btnFilterChip:hover {
-                border-color: #38bdf8;
-                color: #e2e8f0;
-            }
-            QPushButton#btnFilterChip:checked {
-                background-color: rgba(56, 189, 248, 0.20);
-                border-color: #38bdf8;
-                color: #7dd3fc;
-            }
-            QListWidget#lstCompanies, QListWidget#lstCompanyActiveTickets, QListWidget#lstCompanyArchivedTickets {
-                background-color: #0b101b;
-                color: #e2e8f0;
-                border: 1px solid #1e293b;
-                border-radius: 5px;
-                outline: none;
-            }
-            QListWidget#lstCompanies::item,
-            QListWidget#lstCompanyActiveTickets::item,
-            QListWidget#lstCompanyArchivedTickets::item {
-                padding: 7px 9px;
-                border-radius: 4px;
-                margin: 1px 2px;
-            }
-            QListWidget#lstCompanies::item:hover,
-            QListWidget#lstCompanyActiveTickets::item:hover,
-            QListWidget#lstCompanyArchivedTickets::item:hover {
-                background-color: rgba(56, 189, 248, 0.14);
-            }
-            QListWidget#lstCompanies::item:selected,
-            QListWidget#lstCompanyActiveTickets::item:selected,
-            QListWidget#lstCompanyArchivedTickets::item:selected {
-                background-color: rgba(56, 189, 248, 0.28);
-                color: #ffffff;
-            }
-            QTabWidget#companyDetailTabs::pane {
-                border: 1px solid #1e293b;
-                border-radius: 6px;
-                background-color: #0b101b;
-                top: -1px;
-            }
-            QTabWidget#companyDetailTabs QTabBar::tab {
-                background-color: #111a2d;
-                color: #94a3b8;
-                border: 1px solid #24324d;
-                border-bottom: none;
-                border-top-left-radius: 5px;
-                border-top-right-radius: 5px;
-                padding: 6px 14px;
-                margin-right: 3px;
-                font-weight: 600;
-            }
-            QTabWidget#companyDetailTabs QTabBar::tab:selected {
-                background-color: #0b101b;
-                color: #7dd3fc;
-                border-color: #38bdf8;
-            }
-            QScrollArea#companyTabScroll {
-                background-color: #0b101b;
-                border: none;
-            }
-            QWidget#companyTabScrollContent {
-                background-color: #0b101b;
-            }
-            QLineEdit, QPlainTextEdit, QComboBox {
-                background-color: #111a2d;
-                color: #e2e8f0;
-                border: 1px solid #24324d;
-                border-radius: 5px;
-                padding: 5px 8px;
-            }
-            QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {
-                border-color: #38bdf8;
-            }
-            QLabel#lblSectionHeading {
-                color: #7dd3fc;
-                font-size: 9.5pt;
-                font-weight: 700;
-                margin-top: 6px;
-                margin-bottom: 2px;
-                background: transparent;
-            }
-            """
-        )
+        from src.ui.components.neon_scrollbar import get_global_visual_effects_config
+
+        self.apply_theme(get_global_visual_effects_config().theme_mode)
 
         self._setup_ui()
         self._bind_service_listener()
         self.refresh_list()
         self._apply_responsive_layout(self.width())
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Restyles CompanyDirectoryPage and its ActiveTicketSidebar for 'dark' or 'light'."""
+        from src.core.theme_tokens import get_theme_tokens
+        from src.ui.styles.theme_qss import build_company_directory_stylesheet
+
+        mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        t = get_theme_tokens(mode)
+        self.setStyleSheet(build_company_directory_stylesheet(mode))
+        if hasattr(self, "lbl_count"):
+            self.lbl_count.setStyleSheet(f"color: {t.text_secondary}; font-weight: 600;")
+        if hasattr(self, "lbl_error"):
+            self.lbl_error.setStyleSheet(f"color: {t.error_text}; font-weight: 600;")
+        if hasattr(self, "lbl_tickets_header"):
+            self.lbl_tickets_header.setStyleSheet(f"color: {t.text_heading}; font-weight: 700;")
+        if hasattr(self, "ticket_sidebar") and self.ticket_sidebar is not None and hasattr(self.ticket_sidebar, "apply_theme"):
+            self.ticket_sidebar.apply_theme(mode)
 
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -226,6 +139,24 @@ class CompanyDirectoryPage(QWidget):
         self.txt_search.setClearButtonEnabled(True)
         self.txt_search.textChanged.connect(lambda _t: self.refresh_list())
         header_row.addWidget(self.txt_search, 1)
+
+        self.btn_import_csv = QPushButton("📥 Import CSV", header_card)
+        self.btn_import_csv.setObjectName("btnImportCompaniesCsv")
+        self.btn_import_csv.setToolTip("Bulk import MSP companies from CSV with dry-run preview")
+        self.btn_import_csv.clicked.connect(self.open_csv_import_dialog)
+        header_row.addWidget(self.btn_import_csv)
+
+        self.btn_export_csv = QPushButton("📤 Export CSV", header_card)
+        self.btn_export_csv.setObjectName("btnExportCompaniesCsv")
+        self.btn_export_csv.setToolTip("Export all or currently filtered companies to Excel-safe CSV")
+        self.export_csv_menu = IridescentGlassMenu(parent=self)
+        self.act_export_all = self.export_csv_menu.addAction("Export All Companies (0)")
+        self.act_export_all.triggered.connect(lambda: self.export_all_companies_csv())
+        self.act_export_filtered = self.export_csv_menu.addAction("Export Current Filtered View (0)")
+        self.act_export_filtered.triggered.connect(lambda: self.export_filtered_companies_csv())
+        self.export_csv_menu.aboutToShow.connect(self._update_export_menu_actions)
+        self.btn_export_csv.setMenu(self.export_csv_menu)
+        header_row.addWidget(self.btn_export_csv)
 
         self.btn_new_company = QPushButton("+ New Company", header_card)
         self.btn_new_company.setObjectName("btnNewCompany")
@@ -671,6 +602,7 @@ class CompanyDirectoryPage(QWidget):
             return
         is_compact = width < 750
         self.btn_toggle_directory.setVisible(is_compact)
+        self.lbl_title.setVisible(not is_compact)
         if is_compact and not self._compact_mode:
             self._compact_mode = True
             self.left_pane.setVisible(False)
@@ -789,6 +721,36 @@ class CompanyDirectoryPage(QWidget):
         self.refresh_list(preserve_selection=True)
         self.txt_search.setFocus()
 
+    def select_company_by_id(self, company_id: str) -> bool:
+        """Selects and loads a company record by ID, clearing filters if necessary."""
+        target = str(company_id or "").strip()
+        if not target:
+            return False
+        self._filter_mode = "all"
+        if hasattr(self, "btn_filter_all"):
+            self.btn_filter_all.setChecked(True)
+        if self.txt_search.text():
+            self.txt_search.blockSignals(True)
+            self.txt_search.clear()
+            self.txt_search.blockSignals(False)
+        self._selected_company_id = target
+        self.refresh_list(preserve_selection=True)
+        return self._selected_company_id == target
+
+    def select_company_for_ticket(self, ticket_data: Optional[dict]) -> bool:
+        """Selects the company linked to ticket_data (by company_id first, then display_name)."""
+        if not ticket_data or self.company_service is None:
+            return False
+        target_id = str(ticket_data.get("company_id") or "").strip()
+        if target_id and self.company_service.get_company(target_id) is not None:
+            return self.select_company_by_id(target_id)
+        client_name = str(ticket_data.get("client_name") or "").strip()
+        if client_name:
+            matched = self.company_service.get_company_by_name(client_name)
+            if matched is not None:
+                return self.select_company_by_id(str(matched["company_id"]))
+        return False
+
     def refresh_list(self, preserve_selection: bool = True) -> None:
         target_id = self._selected_company_id if preserve_selection else None
         companies = (
@@ -800,6 +762,7 @@ class CompanyDirectoryPage(QWidget):
             if self.company_service is not None
             else []
         )
+        self._visible_companies = list(companies)
         self.lbl_count.setText(f"Companies ({len(companies)})")
 
         self.list_companies.blockSignals(True)
@@ -853,6 +816,7 @@ class CompanyDirectoryPage(QWidget):
             self.list_companies.blockSignals(False)
             if not self._creating_new:
                 self._clear_editor_for_new()
+        self._update_export_menu_actions()
 
     def start_new_company(self) -> None:
         """Clears the detail editor to create a brand-new company profile."""
@@ -984,7 +948,7 @@ class CompanyDirectoryPage(QWidget):
         self.btn_delete.setEnabled(True)
         self.btn_assign_active.setEnabled(True)
         self.btn_open_m365.setEnabled(True)
-        self._refresh_referenced_tickets(comp["display_name"])
+        self._refresh_referenced_tickets(comp["display_name"], company_id=comp["company_id"])
 
     def _collect_metadata_payload(self) -> dict[str, str]:
         return {
@@ -1006,10 +970,10 @@ class CompanyDirectoryPage(QWidget):
             "backup_platform": self.txt_backup_platform.text().strip(),
         }
 
-    def _refresh_referenced_tickets(self, company_name: str) -> None:
+    def _refresh_referenced_tickets(self, company_name: str, *, company_id: str = "") -> None:
         self.list_active_tickets.clear()
         self.list_archived_tickets.clear()
-        if not company_name or self.scratchpad_service is None:
+        if (not company_name and not company_id) or self.scratchpad_service is None:
             self.lbl_tickets_header.setText("Tickets Referencing Company (0)")
             self.lbl_active_tickets_header.setText("Active Tabs (0) — double-click to focus")
             self.lbl_archived_tickets_header.setText(
@@ -1018,7 +982,20 @@ class CompanyDirectoryPage(QWidget):
             return
 
         if self.company_service is not None and hasattr(self.company_service, "list_tickets_for_company"):
-            grouped = self.company_service.list_tickets_for_company(company_name, self.scratchpad_service)
+            grouped = self.company_service.list_tickets_for_company(
+                company_name,
+                self.scratchpad_service,
+                company_id=company_id,
+            )
+        elif hasattr(self.scratchpad_service, "get_tickets_for_company"):
+            all_tickets = self.scratchpad_service.get_tickets_for_company(
+                company_id=company_id,
+                client_name=company_name,
+            )
+            grouped = {
+                "active": [t for t in all_tickets if (t.get("status") or "active") != "archived"],
+                "archived": [t for t in all_tickets if (t.get("status") or "") == "archived"],
+            }
         else:
             all_tickets = self.scratchpad_service.get_tickets_by_client(company_name)
             grouped = {
@@ -1065,6 +1042,7 @@ class CompanyDirectoryPage(QWidget):
         btn_restore = box.addButton("Restore Ticket", QMessageBox.ButtonRole.AcceptRole)
         btn_split = box.addButton("Open in Split View (◫)", QMessageBox.ButtonRole.ActionRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
+        install_cyber_popup_chrome(box, icon="🗂️", resizable=False)
         box.exec()
         clicked = box.clickedButton()
         if clicked == btn_restore:
@@ -1080,10 +1058,13 @@ class CompanyDirectoryPage(QWidget):
         if tid is None:
             return
         ticket_id = int(tid)
-        menu = QMenu(self)
+        menu = IridescentGlassMenu(parent=self)
         act_restore = menu.addAction("Restore Ticket")
         act_split = menu.addAction("Open in Split View (◫)")
-        chosen = menu.exec(self.list_archived_tickets.mapToGlobal(pos))
+        try:
+            chosen = menu.exec(self.list_archived_tickets.mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
         if chosen == act_restore:
             self.restore_ticket_requested.emit(ticket_id)
         elif chosen == act_split:
@@ -1096,12 +1077,15 @@ class CompanyDirectoryPage(QWidget):
         cid = str(item.data(Qt.ItemDataRole.UserRole) or "")
         cname = str(item.data(Qt.ItemDataRole.UserRole + 1) or "")
         tid = str(item.data(Qt.ItemDataRole.UserRole + 2) or "")
-        menu = QMenu(self)
+        menu = IridescentGlassMenu(parent=self)
         act_assign = menu.addAction("Assign to Active Ticket")
         act_m365 = menu.addAction("Open in M365 Launcher ⚡")
         act_copy_tid = menu.addAction("Copy Tenant ID")
         act_copy_tid.setEnabled(bool(tid))
-        chosen = menu.exec(self.list_companies.mapToGlobal(pos))
+        try:
+            chosen = menu.exec(self.list_companies.mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
         if chosen == act_assign and cname:
             self.assign_active_ticket_requested.emit(cname)
         elif chosen == act_m365 and cid:
@@ -1232,3 +1216,90 @@ class CompanyDirectoryPage(QWidget):
         if not self._selected_company_id:
             return
         self.open_m365_company_requested.emit(self._selected_company_id)
+
+    def _is_filter_active(self) -> bool:
+        return bool(self.txt_search.text().strip()) or self._filter_mode != "all"
+
+    def _active_filter_slug(self) -> str:
+        parts: list[str] = []
+        if self._filter_mode == "vip":
+            parts.append("VIP")
+        elif self._filter_mode == "m365":
+            parts.append("M365")
+        if self.txt_search.text().strip():
+            parts.append("Filtered")
+        return "_".join(parts) if parts else "Filtered"
+
+    def _update_export_menu_actions(self) -> None:
+        total = len(self.company_service.list_companies()) if self.company_service is not None else 0
+        visible = len(self._visible_companies)
+        self.act_export_all.setText(f"Export All Companies ({total})")
+        self.act_export_all.setEnabled(total > 0)
+        self.act_export_filtered.setText(f"Export Current Filtered View ({visible})")
+        self.act_export_filtered.setEnabled(self._is_filter_active() and visible > 0)
+
+    def _default_export_directory(self) -> Path:
+        if DEFAULT_EXPORT_DIR.exists():
+            return DEFAULT_EXPORT_DIR
+        docs = Path.home() / "Documents"
+        return docs if docs.exists() else Path.home()
+
+    def _prompt_and_export_csv(self, companies: list[dict[str, Any]], default_filename: str, destination: Optional[Path] = None) -> Optional[Path]:
+        if not companies:
+            self.status_message_requested.emit("No companies available to export.", 3000)
+            return None
+        if destination is None:
+            suggested = str(self._default_export_directory() / default_filename)
+            chosen, _ = QFileDialog.getSaveFileName(
+                self,
+                "Export Companies to CSV",
+                suggested,
+                "CSV Files (*.csv);;All Files (*)",
+            )
+            if not chosen:
+                return None
+            dest = Path(chosen)
+        else:
+            dest = Path(destination)
+        count = export_companies_to_csv(companies, dest)
+        self.status_message_requested.emit(f"Exported {count} companies to {dest.name}", 4000)
+        return dest
+
+    def export_all_companies_csv(self, destination: Optional[Path] = None) -> Optional[Path]:
+        """Exports all persisted companies via CompanyService to an Excel-safe CSV file."""
+        if self.company_service is None:
+            self.status_message_requested.emit("Company service is unavailable.", 3000)
+            return None
+        companies = self.company_service.list_companies()
+        filename = f"T-Notes_Companies_{date.today().isoformat()}.csv"
+        return self._prompt_and_export_csv(companies, filename, destination=destination)
+
+    def export_filtered_companies_csv(self, destination: Optional[Path] = None) -> Optional[Path]:
+        """Exports only the companies currently matching the active search/filter view."""
+        if not self._is_filter_active() or not self._visible_companies:
+            self.status_message_requested.emit("No filtered companies available to export.", 3000)
+            return None
+        slug = self._active_filter_slug()
+        filename = f"T-Notes_Companies_{slug}_{date.today().isoformat()}.csv"
+        return self._prompt_and_export_csv(list(self._visible_companies), filename, destination=destination)
+
+    def open_csv_import_dialog(self) -> Optional[dict[str, int]]:
+        """Opens the dry-run MSP CSV import dialog and refreshes the directory on confirm."""
+        if self.company_service is None:
+            self._show_error("Company service is unavailable.")
+            return None
+        dlg = CompanyCsvImportDialog(self.company_service, parent=self)
+        if dlg.exec() != CompanyCsvImportDialog.DialogCode.Accepted:
+            return None
+        summary = dlg.import_summary or {"created": 0, "updated": 0, "skipped": 0}
+        self._internal_mutating = True
+        try:
+            self.refresh_list(preserve_selection=True)
+        finally:
+            self._internal_mutating = False
+        self.status_message_requested.emit(
+            f"✓ CSV Import complete — Created: {summary['created']}, "
+            f"Merged: {summary['updated']}, Skipped: {summary['skipped']}",
+            4500,
+        )
+        return summary

@@ -55,9 +55,10 @@
   - Archived tickets (instant non-destructive restore)
   - Registered M365 operations (switches directly to M365 Launcher and selects the target category & script)
 - **Tech Quick-Tools & Smart Entity Extractor (`Ctrl+Alt+Q` or `⚡`):**
-  - Automatically scans the active ticket note for deduplicated **Emails / UPNs**, **GUIDs / Entra Object IDs**, **IPv4 addresses**, **Ticket IDs** (`INC-`, `SR-`, `CHG-`, `PRB-`, `TASK-`, `RITM-`, `TKT-`, `CASE-`), and **URLs**.
-  - Provides 1-click **Copy**, **Insert into Note**, and **`☁️ Send UPN/GUID to M365 Target`** (populates the M365 target fields and opens the M365 workspace).
-  - Includes instant generators for **cryptographically random Temp Passwords** (`8–64` chars via `secrets`), **UUID v4** strings, and **Local + UTC ISO Timestamps**.
+  - 2-tab dialog (**Entities & AI Extract** + **IT Generators**) with Main and Detached Window 1:1 parity:
+    - Scans the active ticket note for deduplicated **Emails / UPNs**, **GUIDs / Entra Object IDs**, **IPv4 addresses**, **Ticket IDs** (`INC-`, `SR-`, `CHG-`, `PRB-`, `TASK-`, `RITM-`, `TKT-`, `CASE-`), and **URLs**, with 1-click **Copy**, **Insert into Note** (single-step `Ctrl+Z` undo), and **`☁️ Send UPN/GUID to M365 Target`**.
+    - Includes an instant offline **`🏢 Company Match Strip`** (auto-matching domains and Tenant GUIDs against the Company Directory with **Assign to Ticket**, **Open 🏢**, **M365 ⚡**, and pre-filled **+ Add Company**), plus optional Local Ollama (`qwen3.5:4b`) actions (`AI Classify & Deep Extract`, `Scan Clipboard` screenshot triage, `Explain Selected`, read-only `PowerShell`/`CMD`/`KQL` drafts, and `EN`/`FR-CA` missing-info follow-ups).
+    - Includes instant generators for **cryptographically random Temp Passwords** (`8–64` chars via `secrets`), **UUID v4** strings, and **Local + UTC ISO Timestamps**.
 
 ### 4. Image Pipeline & Cyber Neon Studio Image Editor
 - **Efficient JPEG Storage (`image://local/<uuid>`):** Pasting screenshots (`Win+Shift+S` / `Ctrl+V`) or dropping image files automatically compresses media to JPEG (quality `85`) stored in SQLite `scratchpad_images` BLOBs—never raw BMP/PNG bloat.
@@ -202,6 +203,11 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Ctrl+Alt+X` | Toolbar / Editor | Pick foreground text color |
 | `Ctrl+Alt+H` | Toolbar / Editor | Pick text highlight background color |
 | `Ctrl+Alt+C` | Toolbar / Editor | Insert or format dark monospace CLI / PowerShell code block |
+| `Ctrl+Alt+Shift+T` | Toolbar (`⊞`) / Main & Detached Focused Editor | Insert default `3 × 3` dark-themed rich table with header row (`⊞` opens 8×8 picker) |
+| `Tab` / `Shift+Tab` | Editor (Inside Data Table) | Move to next/previous table cell (`Tab` at bottom-right cell appends a styled new row) |
+| `Ctrl+A` | Editor (Main & Detached, Single + Split View) | Inside Box (rounded callout, nested frame, or CLI code block): selects box text on 1st press, entire ticket on 2nd press (empty box or outside caret selects entire ticket immediately). Multi-cell data tables keep 3-stage select (`cell → table → ticket`). |
+| `Ctrl+Click` | Editor (while TTS Reader playing or paused) | Jump ticket reader playback directly to clicked word (preserves `EN`/`FR` voice & speed; skips hyperlinks, checklists, and images) |
+| `Ctrl+Shift+V` | Editor | Paste plain text directly, bypassing HTML/TSV/Markdown table conversion |
 | `Ctrl+Alt+L` | Editor & Toolbar | Insert interactive checklist item (`[ ]`) at cursor |
 | `[] ` or `- [ ] ` + `Space` | Editor Typing | Auto-convert typed bracket prefix into interactive clickable checkbox |
 | `Enter` (on checklist line) | Editor Typing | Continue checklist on next line (or exit checklist when line is empty) |
@@ -273,11 +279,11 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Enter` | Command Palette Search Box | Execute highlighted result and close palette |
 | `Esc` | Command Palette, Quick-Tools, Summary Formatter | Dismiss / cancel dialog |
 
-| `Ctrl+Alt+T` | Translate highlighted French text to English (`🌐`; `Shift+Click` appends `[EN]` below) |
-| `Ctrl+Alt+S` | Open right-side History drawer directly to **Similar Solved Tickets** (`🧭 Similar`) |
-| `Ctrl+Alt+D` | Open M365 Launcher (`Alt+F8`) and suggest matching diagnostics for Active Ticket (`⚡`) |
-| `Ctrl+Alt+Shift+L` | Append adaptive non-redundant troubleshooting checklist steps (`☑️`) |
-| `Ctrl+Alt+P` | Open PII Scrubber & Clean KB Exporter (`🛡️`; `Shift+Click` copies scrubbed note directly) |
+| `Ctrl+Alt+T` | Application-Wide (Main & Detached) | Translate highlighted French text to English (`🌐`; `Shift+Click` appends `[EN]` below) |
+| `Ctrl+Alt+S` | Application-Wide (Main & Detached) | Open right-side History drawer directly to **Similar Solved Tickets** (`🧭 Similar`) |
+| `Ctrl+Alt+D` | Application-Wide (Main & Detached) | Open M365 Launcher (`Alt+F8`) and suggest matching diagnostics for Active Ticket (`⚡`) |
+| `Ctrl+Alt+Shift+L` | Application-Wide (Main & Detached) | Append adaptive non-redundant troubleshooting checklist steps (`☑️`) |
+| `Ctrl+Alt+P` | Application-Wide (Main & Detached) | Open PII Scrubber & Clean KB Exporter (`🛡️`; `Shift+Click` copies scrubbed note directly) |
 
 ---
 
@@ -320,6 +326,13 @@ Alternative launch options:
 python src/main.py          # Direct script launch
 python -m src.main --tray   # Start silently / evaluate tray smart-restore
 pythonw src/main.py --tray  # Windows GUI-only tray launch (no console window)
+```
+
+Launch detached from Antigravity IDE / terminal (Windows — stays open when the IDE closes):
+
+```powershell
+.\scripts\launch_tnotes.ps1        # GUI window, detached via pythonw.exe
+.\scripts\launch_tnotes.ps1 -Tray  # Silent / tray smart-restore, detached
 ```
 
 ---

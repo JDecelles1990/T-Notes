@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
 from typing import Optional, Tuple
 
 from PySide6.QtCore import (
@@ -33,12 +34,32 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.iridescent_fx import (
+    VisualEffectsConfig,
     build_iridescent_gradient_stops,
     compute_specular_position,
+    get_fx_multipliers,
     is_offscreen_platform_env,
+    sanitize_visual_effects_config,
 )
 
 _GLOBAL_IRIDESCENT_FX_ENABLED: bool = True
+_GLOBAL_VISUAL_EFFECTS_CONFIG: VisualEffectsConfig = VisualEffectsConfig()
+
+
+def get_global_visual_effects_config() -> VisualEffectsConfig:
+    """Returns the active process-wide VisualEffectsConfig snapshot."""
+    return _GLOBAL_VISUAL_EFFECTS_CONFIG
+
+
+def set_global_visual_effects_config(config: VisualEffectsConfig) -> VisualEffectsConfig:
+    """Updates the active process-wide VisualEffectsConfig and legacy FX flag."""
+    global _GLOBAL_VISUAL_EFFECTS_CONFIG, _GLOBAL_IRIDESCENT_FX_ENABLED
+    sanitized = sanitize_visual_effects_config(config)
+    _GLOBAL_VISUAL_EFFECTS_CONFIG = sanitized
+    _GLOBAL_IRIDESCENT_FX_ENABLED = bool(
+        sanitized.iridescent_caret_enabled or sanitized.iridescent_scrollbars_enabled
+    )
+    return sanitized
 
 
 def is_global_iridescent_fx_enabled() -> bool:
@@ -48,8 +69,17 @@ def is_global_iridescent_fx_enabled() -> bool:
 
 def set_global_iridescent_fx_enabled(enabled: bool) -> None:
     """Updates the global preference flag for animated iridescent caret & scrollbars."""
-    global _GLOBAL_IRIDESCENT_FX_ENABLED
-    _GLOBAL_IRIDESCENT_FX_ENABLED = bool(enabled)
+    global _GLOBAL_IRIDESCENT_FX_ENABLED, _GLOBAL_VISUAL_EFFECTS_CONFIG
+    flag = bool(enabled)
+    _GLOBAL_IRIDESCENT_FX_ENABLED = flag
+    _GLOBAL_VISUAL_EFFECTS_CONFIG = sanitize_visual_effects_config(
+        _dc_replace(
+            _GLOBAL_VISUAL_EFFECTS_CONFIG,
+            iridescent_caret_enabled=flag,
+            typing_sparks_enabled=flag,
+            iridescent_scrollbars_enabled=flag,
+        )
+    )
 
 
 def _is_offscreen_qt() -> bool:
@@ -99,7 +129,9 @@ class IridescentScrollBar(QScrollBar):
         self._hovered: bool = False
         self._pressed: bool = False
         self._scrolling: bool = False
-        self._iridescent_enabled: bool = is_global_iridescent_fx_enabled()
+        self._fx_config: VisualEffectsConfig = get_global_visual_effects_config()
+        self._fx_multipliers: dict[str, float] = get_fx_multipliers(self._fx_config)
+        self._iridescent_enabled: bool = bool(self._fx_config.iridescent_scrollbars_enabled)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(self.IDLE_INTERVAL_MS)
@@ -138,6 +170,13 @@ class IridescentScrollBar(QScrollBar):
         else:
             self._sync_anim_timer()
         self.update()
+
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies granular VisualEffectsConfig (toggle, intensity, speed) to this scrollbar."""
+        sanitized = sanitize_visual_effects_config(config)
+        self._fx_config = sanitized
+        self._fx_multipliers = get_fx_multipliers(sanitized)
+        self.set_iridescent_enabled(bool(sanitized.iridescent_scrollbars_enabled))
 
     def sizeHint(self) -> QSize:
         base = super().sizeHint()
@@ -194,6 +233,7 @@ class IridescentScrollBar(QScrollBar):
             self._pressed_strength = target_press
 
         step = 0.012 if (self._hovered or self._pressed or self._scrolling) else 0.007
+        step *= self._fx_multipliers.get("phase_speed_scale", 1.0)
         self._phase = (self._phase + step) % 1.0
         self.update()
 
@@ -267,7 +307,10 @@ class IridescentScrollBar(QScrollBar):
         else:
             grad = QLinearGradient(target.topLeft(), target.topRight())
         a = max(0, min(255, int(alpha)))
-        for pos, (r, g, b) in build_iridescent_gradient_stops(self._phase, stop_count=5):
+        theme_mode = self._fx_config.theme_mode if hasattr(self, "_fx_config") else "dark"
+        for pos, (r, g, b) in build_iridescent_gradient_stops(
+            self._phase, stop_count=5, theme=theme_mode
+        ):
             grad.setColorAt(pos, QColor(r, g, b, a))
         return grad
 
@@ -275,12 +318,17 @@ class IridescentScrollBar(QScrollBar):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
 
+        is_light = getattr(self, "_fx_config", None) is not None and self._fx_config.theme_mode == "light"
         rect = QRectF(self.rect())
         track_radius = min(rect.width(), rect.height()) / 2.0
         track_path = QPainterPath()
         track_path.addRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), track_radius, track_radius)
-        track_alpha = int(115 + 45 * max(self._hover_strength, self._pressed_strength))
-        painter.fillPath(track_path, QColor(12, 18, 32, track_alpha))
+        if is_light:
+            track_alpha = int(56 + 32 * max(self._hover_strength, self._pressed_strength))
+            painter.fillPath(track_path, QColor(148, 163, 184, track_alpha))
+        else:
+            track_alpha = int(115 + 45 * max(self._hover_strength, self._pressed_strength))
+            painter.fillPath(track_path, QColor(12, 18, 32, track_alpha))
 
         if self.minimum() >= self.maximum():
             painter.end()
@@ -325,11 +373,26 @@ class IridescentScrollBar(QScrollBar):
         thumb_path.addRoundedRect(thumb, radius, radius)
 
         if self._iridescent_enabled:
+            alpha_scale = self._fx_multipliers.get("alpha_scale", 1.0)
+            halo_scale = self._fx_multipliers.get("halo_scale", 1.0)
+
             # 1. Outer Neon Glow
-            glow_alpha = int(38 + 55 * self._hover_strength + 45 * self._pressed_strength)
-            glow_rect = thumb.adjusted(-1.5, -1.5, 1.5, 1.5)
+            glow_alpha = min(
+                255,
+                max(
+                    0,
+                    int(
+                        round(
+                            (38 + 55 * self._hover_strength + 45 * self._pressed_strength)
+                            * alpha_scale
+                        )
+                    ),
+                ),
+            )
+            pad = 1.5 * halo_scale
+            glow_rect = thumb.adjusted(-pad, -pad, pad, pad)
             glow_path = QPainterPath()
-            glow_path.addRoundedRect(glow_rect, radius + 1.5, radius + 1.5)
+            glow_path.addRoundedRect(glow_rect, radius + pad, radius + pad)
             painter.fillPath(glow_path, self._build_axis_gradient(glow_rect, glow_alpha))
 
             # 2. Flowing Iridescent Gradient Fill
@@ -340,7 +403,18 @@ class IridescentScrollBar(QScrollBar):
             painter.save()
             painter.setClipPath(thumb_path)
             spec_pos = compute_specular_position(self._phase)
-            sheen_alpha = int(120 + 75 * max(self._hover_strength, self._pressed_strength))
+            sheen_alpha = min(
+                255,
+                max(
+                    0,
+                    int(
+                        round(
+                            (120 + 75 * max(self._hover_strength, self._pressed_strength))
+                            * alpha_scale
+                        )
+                    ),
+                ),
+            )
             if self.orientation() == Qt.Vertical:
                 sheen_grad = QLinearGradient(thumb.topLeft(), thumb.bottomLeft())
             else:
@@ -359,21 +433,39 @@ class IridescentScrollBar(QScrollBar):
             painter.restore()
 
             # 4. Crisp 1 px translucent highlight rim
-            rim_alpha = int(75 + 85 * max(self._hover_strength, self._pressed_strength))
+            rim_alpha = min(
+                255,
+                max(
+                    0,
+                    int(
+                        round(
+                            (75 + 85 * max(self._hover_strength, self._pressed_strength))
+                            * alpha_scale
+                        )
+                    ),
+                ),
+            )
             painter.setPen(QPen(QColor(255, 255, 255, rim_alpha), 1.0))
             painter.setBrush(Qt.NoBrush)
             painter.drawPath(thumb_path)
         else:
-            # Static dark-slate Cyber handle when iridescent FX are disabled
+            # Static clean handle when iridescent FX are disabled
             if self.orientation() == Qt.Vertical:
                 static_grad = QLinearGradient(thumb.topLeft(), thumb.bottomLeft())
             else:
                 static_grad = QLinearGradient(thumb.topLeft(), thumb.topRight())
-            boost = int(35 * max(self._hover_strength, self._pressed_strength))
-            static_grad.setColorAt(0.0, QColor(71 + boost, 85 + boost, 105 + boost, 210))
-            static_grad.setColorAt(1.0, QColor(100 + boost, 116 + boost, 139 + boost, 225))
-            painter.fillPath(thumb_path, static_grad)
-            painter.setPen(QPen(QColor(148, 163, 184, 90), 1.0))
+            if is_light:
+                boost = int(32 * max(self._hover_strength, self._pressed_strength))
+                static_grad.setColorAt(0.0, QColor(max(0, 203 - boost), max(0, 213 - boost), max(0, 225 - boost), 230))
+                static_grad.setColorAt(1.0, QColor(max(0, 148 - boost), max(0, 163 - boost), max(0, 184 - boost), 240))
+                painter.fillPath(thumb_path, static_grad)
+                painter.setPen(QPen(QColor(100, 116, 139, 115), 1.0))
+            else:
+                boost = int(35 * max(self._hover_strength, self._pressed_strength))
+                static_grad.setColorAt(0.0, QColor(71 + boost, 85 + boost, 105 + boost, 210))
+                static_grad.setColorAt(1.0, QColor(100 + boost, 116 + boost, 139 + boost, 225))
+                painter.fillPath(thumb_path, static_grad)
+                painter.setPen(QPen(QColor(148, 163, 184, 90), 1.0))
             painter.setBrush(Qt.NoBrush)
             painter.drawPath(thumb_path)
 
@@ -392,11 +484,15 @@ def install_iridescent_scrollbars(
     enabled: Optional[bool] = None,
 ) -> Tuple[IridescentScrollBar, IridescentScrollBar]:
     """Installs IridescentScrollBar on both vertical and horizontal bars of a scroll area."""
-    fx_enabled = is_global_iridescent_fx_enabled() if enabled is None else bool(enabled)
+    cfg = get_global_visual_effects_config()
+    if enabled is not None:
+        cfg = sanitize_visual_effects_config(
+            _dc_replace(cfg, iridescent_scrollbars_enabled=bool(enabled))
+        )
     vbar = IridescentScrollBar(Qt.Vertical, area)
     hbar = IridescentScrollBar(Qt.Horizontal, area)
-    vbar.set_iridescent_enabled(fx_enabled)
-    hbar.set_iridescent_enabled(fx_enabled)
+    vbar.apply_visual_effects(cfg)
+    hbar.apply_visual_effects(cfg)
     area.setVerticalScrollBar(vbar)
     area.setHorizontalScrollBar(hbar)
     area.setVerticalScrollBarPolicy(vertical_policy)
@@ -406,6 +502,86 @@ def install_iridescent_scrollbars(
 
 # Compatibility alias
 install_neon_scrollbars = install_iridescent_scrollbars
+
+
+def apply_visual_effects_to_window(
+    window: QWidget,
+    config: VisualEffectsConfig,
+    *,
+    apply_theme: bool = True,
+) -> None:
+    """Propagates VisualEffectsConfig live across scrollbars, editors, aurora bars, backdrop, tabs, glows, and dialogs."""
+    if window is None:
+        return
+    sanitized = sanitize_visual_effects_config(config)
+
+    for sb in window.findChildren(IridescentScrollBar):
+        sb.apply_visual_effects(sanitized)
+
+    from src.ui.components.editor import TechPadEditor
+
+    for editor in window.findChildren(TechPadEditor):
+        editor.apply_visual_effects(sanitized)
+
+    from src.ui.components.glow_effect import AuroraAccentBar
+
+    seen_bars: set[int] = set()
+    for bar in window.findChildren(AuroraAccentBar):
+        seen_bars.add(id(bar))
+        bar.apply_visual_effects(sanitized)
+    for bar_attr in ("_toolbar_aurora_bar", "_statusbar_aurora_bar"):
+        bar = getattr(window, bar_attr, None)
+        if bar is not None and id(bar) not in seen_bars and hasattr(bar, "apply_visual_effects"):
+            seen_bars.add(id(bar))
+            bar.apply_visual_effects(sanitized)
+
+    for backdrop_attr in ("glass_backdrop", "_glass_backdrop"):
+        backdrop = getattr(window, backdrop_attr, None)
+        if backdrop is not None and hasattr(backdrop, "apply_visual_effects"):
+            backdrop.apply_visual_effects(sanitized)
+
+    from src.ui.components.tab_widget import TechPadTabBar
+
+    for tab_bar in window.findChildren(TechPadTabBar):
+        tab_bar.apply_visual_effects(sanitized)
+
+    seen_anims: set[int] = set()
+    for widget in window.findChildren(QWidget):
+        for anim_attr in ("_glow_animator", "_input_glow_animator"):
+            anim = getattr(widget, anim_attr, None)
+            if anim is not None and id(anim) not in seen_anims and hasattr(anim, "apply_visual_effects"):
+                seen_anims.add(id(anim))
+                anim.apply_visual_effects(sanitized)
+
+    from src.ui.dialogs.resize_image_dialog import ResizeImageDialog, TextAnnotationDialog
+
+    seen_themed: set[int] = set()
+    for dlg_cls in (ResizeImageDialog, TextAnnotationDialog):
+        for dlg in window.findChildren(dlg_cls):
+            seen_themed.add(id(dlg))
+            dlg.apply_visual_effects(sanitized)
+
+    if apply_theme:
+        theme_mode = sanitized.theme_mode
+        for widget in window.findChildren(QWidget):
+            wid = id(widget)
+            if wid in seen_themed:
+                continue
+            if isinstance(widget, (IridescentScrollBar, TechPadEditor, AuroraAccentBar, TechPadTabBar)):
+                continue
+            apply_fn = getattr(widget, "apply_theme", None)
+            if callable(apply_fn):
+                seen_themed.add(wid)
+                try:
+                    apply_fn(theme_mode)
+                except Exception:
+                    pass
+            popup_chrome = getattr(widget, "_cyber_popup_chrome", None)
+            if popup_chrome is not None and hasattr(popup_chrome, "apply_theme"):
+                try:
+                    popup_chrome.apply_theme(theme_mode)
+                except Exception:
+                    pass
 
 
 def apply_iridescent_fx_to_window(window: QWidget, enabled: bool) -> None:

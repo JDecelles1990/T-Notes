@@ -241,11 +241,26 @@ class M365CompanyRepository:
                 )
         return new_rev
 
+    @staticmethod
+    def _has_scratchpads_company_id(conn: sqlite3.Connection) -> bool:
+        exists = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scratchpads';"
+            ).fetchone()
+            is not None
+        )
+        if not exists:
+            return False
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(scratchpads);").fetchall()}
+        return "company_id" in cols
+
     def delete_company(self, company_id: str, *, expected_revision: Optional[int] = None) -> int:
-        """Atomically delete a company profile and cascade-delete its administrators."""
+        """Atomically delete a company profile and cascade-delete its administrators while preserving tickets."""
         conn = self.db.get_connection()
         with conn:
             new_rev = self._bump_revision(conn, expected_revision)
+            if self._has_scratchpads_company_id(conn):
+                conn.execute("UPDATE scratchpads SET company_id = NULL WHERE company_id = ?", (company_id,))
             conn.execute("DELETE FROM m365_companies WHERE company_id = ?", (company_id,))
         return new_rev
 
@@ -384,6 +399,44 @@ class M365CompanyRepository:
         ).fetchone()
         return self._row_to_msp_dict(row) if row else None
 
+    def find_company_by_domain(self, domain: str) -> Optional[dict[str, Any]]:
+        """Retrieves a single company matching exact domain or subdomain of primary/onmicrosoft/verified domain."""
+        cleaned = (domain or "").strip().lower().rstrip(".")
+        if not cleaned:
+            return None
+        conn = self.db.get_connection()
+        rows = conn.execute(
+            f"""
+            SELECT {self._MSP_SELECT_COLS}
+            FROM m365_companies
+            ORDER BY display_name COLLATE NOCASE ASC, company_id ASC
+            """
+        ).fetchall()
+        companies = [self._row_to_msp_dict(r) for r in rows]
+
+        def _all_domains(comp: dict[str, Any]) -> list[str]:
+            vals: list[str] = []
+            for field in (comp.get("primary_domain", ""), comp.get("onmicrosoft_domain", "")):
+                dom = str(field or "").strip().lower().rstrip(".")
+                if dom:
+                    vals.append(dom)
+            for extra in comp.get("additional_verified_domains", ()) or ():
+                dom = str(extra or "").strip().lower().rstrip(".")
+                if dom:
+                    vals.append(dom)
+            return vals
+
+        for comp in companies:
+            if cleaned in _all_domains(comp):
+                return comp
+
+        for comp in companies:
+            for stored in _all_domains(comp):
+                if cleaned.endswith(f".{stored}"):
+                    return comp
+
+        return None
+
     def upsert_msp_company(self, company_data: dict[str, Any]) -> dict[str, Any]:
         """Atomically creates or updates an MSP company row without disturbing admins."""
         conn = self.db.get_connection()
@@ -436,9 +489,79 @@ class M365CompanyRepository:
                     company_data["updated_at"],
                 ),
             )
+            if self._has_scratchpads_company_id(conn):
+                display_name = company_data["display_name"]
+                conn.execute(
+                    "UPDATE scratchpads SET client_name = ? WHERE company_id = ? AND client_name != ?",
+                    (display_name, cid, display_name),
+                )
+                conn.execute(
+                    "UPDATE scratchpads SET company_id = ? "
+                    "WHERE (company_id IS NULL OR company_id = '') AND client_name = ? COLLATE NOCASE",
+                    (cid, display_name),
+                )
         saved = self.get_company(cid)
         assert saved is not None
         return saved
+
+    def batch_upsert_msp_companies(self, companies_data: list[dict[str, Any]]) -> int:
+        """Atomically create or update multiple MSP company rows in a single transaction."""
+        if not companies_data:
+            return 0
+        conn = self.db.get_connection()
+        sql = """
+            INSERT INTO m365_companies (
+                company_id, display_name, shortcode, language, tenant_id, primary_domain,
+                onmicrosoft_domain, identity_mode,
+                additional_verified_domains_json, preferred_administrator_id,
+                preferred_cloud, contact_name, contact_email, contact_phone,
+                notes, metadata_json, is_vip, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(company_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                shortcode = excluded.shortcode,
+                language = excluded.language,
+                tenant_id = excluded.tenant_id,
+                primary_domain = excluded.primary_domain,
+                onmicrosoft_domain = excluded.onmicrosoft_domain,
+                identity_mode = excluded.identity_mode,
+                contact_name = excluded.contact_name,
+                contact_email = excluded.contact_email,
+                contact_phone = excluded.contact_phone,
+                notes = excluded.notes,
+                metadata_json = excluded.metadata_json,
+                is_vip = excluded.is_vip,
+                updated_at = excluded.updated_at
+        """
+        with conn:
+            self._bump_revision(conn, expected_revision=None)
+            conn.executemany(
+                sql,
+                [
+                    (
+                        company_data["company_id"],
+                        company_data["display_name"],
+                        company_data.get("shortcode", ""),
+                        company_data.get("language", "FR-CA"),
+                        company_data.get("tenant_id", ""),
+                        company_data.get("primary_domain", ""),
+                        company_data.get("onmicrosoft_domain", ""),
+                        company_data.get("identity_mode", ""),
+                        company_data.get("preferred_cloud", "Global"),
+                        company_data.get("contact_name", ""),
+                        company_data.get("contact_email", ""),
+                        company_data.get("contact_phone", ""),
+                        company_data.get("notes", ""),
+                        company_data.get("metadata_json", "{}"),
+                        1 if company_data.get("is_vip") else 0,
+                        company_data["created_at"],
+                        company_data["updated_at"],
+                    )
+                    for company_data in companies_data
+                ],
+            )
+        return len(companies_data)
 
     def replace_all(self, companies_data: list[dict[str, Any]], *, expected_revision: Optional[int] = None) -> int:
         """Atomically replace stored directory rows (used for validated merge/restore commits)."""

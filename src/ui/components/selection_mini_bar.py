@@ -1,9 +1,20 @@
 """Word-style floating mini formatting toolbar surfaced above active text selections."""
 
-from typing import Optional
+from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
+import time
+from typing import Optional, Tuple
+
+from PySide6.QtCore import QPoint, QRect, QRectF, QTimer, Qt, Signal
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QToolButton, QWidget
+
+from src.core.glass_menu_fx import DARK_GLASS_MENU_STOPS
+from src.core.iridescent_fx import is_offscreen_platform_env
+from src.ui.components.iridescent_glass_menu import (
+    is_global_glass_menu_enabled,
+    paint_iridescent_glass_surface,
+)
 
 
 class SelectionMiniBar(QFrame):
@@ -16,47 +27,69 @@ class SelectionMiniBar(QFrame):
     highlight_color_requested = Signal()
     box_action_requested = Signal()
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        animated: Optional[bool] = None,
+        fx_speed_scale: float = 1.0,
+        palette: Tuple[str, ...] = DARK_GLASS_MENU_STOPS,
+    ) -> None:
         super().__init__(parent)
+        self._animated_override: Optional[bool] = None if animated is None else bool(animated)
+        self._animated: bool = (
+            is_global_glass_menu_enabled() if animated is None else bool(animated)
+        )
+        self._fx_speed_scale: float = max(0.1, float(fx_speed_scale))
+        self._palette: Tuple[str, ...] = tuple(palette) if palette else DARK_GLASS_MENU_STOPS
+        self._phase: float = 0.0
+        self._last_tick: float = 0.0
+
         self.setWindowFlags(
             Qt.WindowType.ToolTip
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.NoDropShadowWindowHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setObjectName("selectionMiniBar")
         self.setStyleSheet(
             """
             QFrame#selectionMiniBar {
-                background-color: #1e293b;
-                border: 1px solid #38bdf8;
-                border-radius: 7px;
+                background: transparent;
+                border: none;
                 padding: 2px 4px;
             }
             QFrame#selectionMiniBar QToolButton {
                 background-color: transparent;
-                color: #e2e8f0;
+                color: #F1F5F9;
                 border: 1px solid transparent;
-                border-radius: 4px;
+                border-radius: 5px;
                 padding: 3px 6px;
                 font-size: 12px;
                 font-weight: 600;
             }
             QFrame#selectionMiniBar QToolButton:hover {
-                background-color: rgba(56, 189, 248, 0.18);
-                border-color: rgba(56, 189, 248, 0.5);
+                background-color: rgba(56, 249, 255, 0.16);
+                border: 1px solid rgba(168, 85, 247, 0.55);
+                color: #FFFFFF;
             }
             QFrame#selectionMiniBar QToolButton:checked {
-                background-color: rgba(56, 189, 248, 0.28);
-                color: #ffffff;
-                border-color: #38bdf8;
+                background-color: rgba(56, 249, 255, 0.28);
+                color: #FFFFFF;
+                border: 1px solid #38F9FF;
             }
             """
         )
 
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(33)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
+
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setContentsMargins(6, 4, 6, 4)
         layout.setSpacing(2)
 
         self.btn_bold = self._make_btn("B", "Bold (Ctrl+B)", checkable=True)
@@ -94,6 +127,77 @@ class SelectionMiniBar(QFrame):
         btn.setCheckable(checkable)
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         return btn
+
+    @property
+    def apply_theme(self, theme_mode: str) -> None:
+        """Restyles SelectionMiniBar for 'dark' or 'light' mode."""
+        from src.ui.styles.theme_qss import build_selection_mini_bar_stylesheet
+
+        self.setStyleSheet(build_selection_mini_bar_stylesheet(theme_mode))
+
+    def animated(self) -> bool:
+        return self._animated
+
+    def set_animated(self, enabled: bool) -> None:
+        """Enable or disable aurora/rim animation dynamically."""
+        self._animated_override = bool(enabled)
+        self._apply_animated_state(self._animated_override)
+
+    def sync_global_animated(self) -> None:
+        """Refresh animation state from the global setting when no explicit override was set."""
+        if self._animated_override is None:
+            self._apply_animated_state(is_global_glass_menu_enabled())
+
+    def _apply_animated_state(self, enabled: bool) -> None:
+        self._animated = bool(enabled)
+        if not self._animated:
+            self._anim_timer.stop()
+        elif self.isVisible() and not is_offscreen_platform_env() and not self._anim_timer.isActive():
+            self._last_tick = time.monotonic()
+            self._anim_timer.start()
+        self.update()
+
+    def _on_anim_tick(self) -> None:
+        now = time.monotonic()
+        dt = max(0.001, min(0.1, now - self._last_tick)) if self._last_tick else 0.033
+        self._last_tick = now
+        self._phase += dt * self._fx_speed_scale
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        if self._animated_override is None:
+            self._animated = is_global_glass_menu_enabled()
+        super().showEvent(event)
+        if self._animated and not is_offscreen_platform_env():
+            self._last_tick = time.monotonic()
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        else:
+            self._anim_timer.stop()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._anim_timer.stop()
+        super().closeEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        rect = QRectF(self.rect())
+        if rect.width() > 8.0 and rect.height() > 8.0:
+            painter = QPainter(self)
+            paint_iridescent_glass_surface(
+                painter,
+                rect,
+                phase=self._phase,
+                animated=self._animated,
+                palette=self._palette,
+                radius=10.0,
+                inset=2.0,
+            )
+            painter.end()
+        super().paintEvent(event)
 
     @property
     def in_box(self) -> bool:

@@ -94,12 +94,29 @@ class TechPadTabBar(QTabBar):
         self._glow_hover_idx: int = -1
         self._glow_press_idx: int = -1
         self._glow_hue: float = 0.0
+        self._aurora_glow_enabled: bool = True
+        self._glow_speed_scale: float = 1.0
+        self._theme_mode: str = "dark"
         self._glow_timer = QTimer(self)
         self._glow_timer.setInterval(16)
         self._glow_timer.timeout.connect(self._glow_tick)
         self.tabMoved.connect(lambda *_: self._reset_glow())
 
     # -- hover / click glow ----------------------------------------------------
+    def apply_visual_effects(self, config) -> None:
+        """Applies granular aurora glow enable, speed, and theme to tab glow."""
+        from src.core.iridescent_fx import get_fx_multipliers, sanitize_visual_effects_config
+
+        sanitized = sanitize_visual_effects_config(config)
+        mult = get_fx_multipliers(sanitized)
+        self._theme_mode = sanitized.theme_mode
+        self._aurora_glow_enabled = bool(sanitized.aurora_glow_enabled)
+        self._glow_speed_scale = mult["phase_speed_scale"]
+        if not self._aurora_glow_enabled:
+            self._reset_glow()
+        else:
+            self.update()
+
     def glow_level(self, index: int) -> float:
         """Current glow intensity of a tab: 0 idle, ~1 hover, ~1.7 pressed."""
         return self._glow_levels.get(index, 0.0)
@@ -115,12 +132,17 @@ class TechPadTabBar(QTabBar):
             self._start_glow_timer()
 
     def _start_glow_timer(self) -> None:
+        if not self._aurora_glow_enabled:
+            return
         if not self._glow_timer.isActive():
             self._glow_timer.start()
 
     def _glow_tick(self) -> None:
         """Eases each tab's glow level toward its hover/press target and cycles hue."""
-        self._glow_hue = (self._glow_hue + 16.0 / 3600.0) % 1.0
+        if not self._aurora_glow_enabled:
+            self._reset_glow()
+            return
+        self._glow_hue = (self._glow_hue + (16.0 / 3600.0) * self._glow_speed_scale) % 1.0
         for idx in {self._glow_hover_idx, self._glow_press_idx} - {-1}:
             self._glow_levels.setdefault(idx, 0.0)
         for idx in list(self._glow_levels):
@@ -334,8 +356,10 @@ class TechPadTabBar(QTabBar):
 
             # 3. Active drag placeholder animation when tab is picked up and moving
             if self._is_dragging and i == self._drag_tab_idx:
-                painter.fillRect(rect.adjusted(1, 2, -1, 0), QColor(10, 10, 10, 160))
-                painter.setPen(QColor("#007acc"))
+                drag_fill = QColor(226, 232, 240, 180) if getattr(self, "_theme_mode", "dark") == "light" else QColor(10, 10, 10, 160)
+                drag_border = "#7C3AED" if getattr(self, "_theme_mode", "dark") == "light" else "#007acc"
+                painter.fillRect(rect.adjusted(1, 2, -1, 0), drag_fill)
+                painter.setPen(QColor(drag_border))
                 painter.drawRect(rect.adjusted(1, 2, -2, -1))
             # 4. Colorful hover / click glow animation (suppressed while dragging)
             elif not self._is_dragging:
@@ -857,12 +881,27 @@ class TechPadTabWidget(QTabWidget):
         self._tab_bar.update()
         self._update_active_pane_glow()
 
+    def apply_theme(self, theme_mode: str) -> None:
+        """Applies 'dark' or 'light' theme tokens to the tab widget pane and tab bar."""
+        from src.core.theme_tokens import normalize_theme_mode
+
+        mode = normalize_theme_mode(theme_mode)
+        self._theme_mode = mode
+        if hasattr(self, "_tab_bar"):
+            self._tab_bar._theme_mode = mode
+            self._tab_bar.update()
+        self._update_active_pane_glow()
+
     def _update_active_pane_glow(self) -> None:
         """Aligns the editor pane top aura accent border with the active tab color."""
+        from src.core.theme_tokens import get_theme_tokens
+
+        mode = getattr(self, "_theme_mode", "dark")
+        tokens = get_theme_tokens(mode)
         idx = self.currentIndex()
-        accent = self.get_tab_color(idx).name() if idx >= 0 else "#38bdf8"
+        accent = self.get_tab_color(idx).name() if idx >= 0 else tokens.accent_primary
         self.setStyleSheet(
             "QTabWidget::pane { "
-            f"border: 1px solid #24324d; border-top: 2px solid {accent}; background-color: #0e1422; "
+            f"border: 1px solid {tokens.border_hex}; border-top: 2px solid {accent}; background-color: {tokens.editor_bg_hex}; "
             "}"
         )

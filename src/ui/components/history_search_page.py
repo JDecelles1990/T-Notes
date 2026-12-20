@@ -135,17 +135,35 @@ class HistoryItemDelegate(QStyledItemDelegate):
         client_part = f" · {html.escape(result.client)}" if result.client else ""
         match_badge = ""
         m_type = getattr(result, "match_type", "exact")
+        is_light = getattr(self, "_theme_mode", "dark") == "light"
         if m_type == "both":
             match_badge = (
-                " &nbsp;<span style='background-color:rgba(167,139,250,0.22); color:#ddd6fe; "
+                " &nbsp;<span style='background-color:#EDE9FE; color:#5B21B6; "
+                "padding:0px 4px; border-radius:3px; font-size:10px;'>Hybrid</span>"
+                if is_light
+                else " &nbsp;<span style='background-color:rgba(167,139,250,0.22); color:#ddd6fe; "
                 "padding:0px 4px; border-radius:3px; font-size:10px;'>Hybrid</span>"
             )
         elif m_type == "semantic":
             match_badge = (
-                " &nbsp;<span style='background-color:rgba(16,185,129,0.22); color:#6ee7b7; "
+                " &nbsp;<span style='background-color:#D1FAE5; color:#065F46; "
+                "padding:0px 4px; border-radius:3px; font-size:10px;'>Semantic</span>"
+                if is_light
+                else " &nbsp;<span style='background-color:rgba(16,185,129,0.22); color:#6ee7b7; "
                 "padding:0px 4px; border-radius:3px; font-size:10px;'>Semantic</span>"
             )
-        header_meta = f"{html.escape(result.ticket_number)}{client_part}{match_badge}"
+        screenshot_badge = ""
+        if getattr(result, "matched_in_screenshot", False):
+            screenshot_badge = (
+                " &nbsp;<span style='background-color:#E0F2FE; color:#075985; "
+                "border:1px solid #38BDF8; padding:0px 5px; border-radius:4px; "
+                "font-size:10px; font-weight:700;'>🖼️ Screenshot Match</span>"
+                if is_light
+                else " &nbsp;<span style='background-color:rgba(0,240,255,0.18); color:#67e8f9; "
+                "border:1px solid rgba(56,189,248,0.45); padding:0px 5px; border-radius:4px; "
+                "font-size:10px; font-weight:700;'>🖼️ Screenshot Match</span>"
+            )
+        header_meta = f"{html.escape(result.ticket_number)}{client_part}{match_badge}{screenshot_badge}"
         title_safe = html.escape(result.title or "(Untitled)")
         raw_snippet = result.snippet_html or ""
         if _RAW_SNIPPET_HTML_RE.search(raw_snippet):
@@ -153,6 +171,22 @@ class HistoryItemDelegate(QStyledItemDelegate):
             snippet_safe = sanitize_snippet_html(marked, start_marker="\x01", end_marker="\x02", max_len=160)
         else:
             snippet_safe = raw_snippet
+
+        ocr_snip_html = ""
+        raw_ocr_snip = str(getattr(result, "ocr_snippet", "") or "").strip()
+        if getattr(result, "matched_in_screenshot", False) and raw_ocr_snip and raw_ocr_snip != raw_snippet:
+            if _RAW_SNIPPET_HTML_RE.search(raw_ocr_snip):
+                marked_ocr = raw_ocr_snip.replace("<b>", "\x01").replace("</b>", "\x02")
+                clean_ocr = sanitize_snippet_html(
+                    marked_ocr, start_marker="\x01", end_marker="\x02", max_len=160
+                )
+            else:
+                clean_ocr = raw_ocr_snip
+            if clean_ocr:
+                ocr_snip_html = (
+                    f"<div style='font-size:11.5px; color:#67e8f9; margin-top:2px;'>"
+                    f"🖼️ {clean_ocr}</div>"
+                )
 
         tax_badges_html = ""
         if getattr(result, "taxonomy_slugs", ()):
@@ -181,6 +215,7 @@ class HistoryItemDelegate(QStyledItemDelegate):
             f"<div style='font-size:13px; margin-top:2px;'><b>{title_safe}</b></div>"
             f"{tax_badges_html}"
             f"<div style='font-size:12px; color:{muted_color}; margin-top:2px;'>{snippet_safe}</div>"
+            f"{ocr_snip_html}"
             f"</div>"
         )
         doc.setHtml(card_html)
@@ -272,6 +307,20 @@ class HistorySearchPage(QWidget):
         self._build_ui()
         self._wire_signals()
         self._init_search_mode_from_settings()
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Updates HistorySearchPage delegate theme and repaints the results viewport."""
+        from src.core.theme_tokens import normalize_theme_mode
+
+        mode = normalize_theme_mode(theme_mode)
+        self._theme_mode = mode
+        if hasattr(self, "results_list") and self.results_list is not None:
+            delegate = self.results_list.itemDelegate()
+            if delegate is not None:
+                delegate._theme_mode = mode  # type: ignore[attr-defined]
+            self.results_list.viewport().update()
+        if hasattr(self, "ticket_sidebar") and self.ticket_sidebar is not None and hasattr(self.ticket_sidebar, "apply_theme"):
+            self.ticket_sidebar.apply_theme(mode)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)

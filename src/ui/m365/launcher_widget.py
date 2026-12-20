@@ -5,15 +5,22 @@ import json
 import threading
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal, QEvent
+from PySide6.QtCore import Qt, Signal, QEvent, QThreadPool, QTimer
+from PySide6.QtGui import QTextCursor
+from src.core.constants import LOG_BADGES
+from src.core.m365_ticket_context import (
+    resolve_target_from_ticket_text,
+    suggest_company_from_ticket_text,
+)
 from src.ui.components.active_ticket_sidebar import ActiveTicketSidebar, HoverToolButton
 from src.ui.components.panel_transition import PanelWidthTransition
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame,
     QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+    QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QSpinBox, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
+from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
 
 from src.services.m365_catalog_service import CatalogError, M365CatalogService
 from src.services.m365_company_service import synthetic_directory
@@ -26,6 +33,11 @@ from src.services.m365_execution_service import (
     build_synthetic_catalog_service,
 )
 from src.services.m365_preflight_service import M365PreflightService
+from src.services.m365_diagnosis_service import DiagnosisNote, M365DiagnosisService
+from src.services.m365_suggester_service import M365SuggesterService, M365Suggestion
+from src.services.ollama_client import OllamaClient
+from src.services.tech_tools_service import TechToolsService
+from src.services.ticket_context_builder import TicketContextBuilder, TicketContextRequest
 from src.ui.components.editor import TechPadEditor
 from src.ui.components.neon_scrollbar import install_iridescent_scrollbars
 from src.ui.dialogs.m365_help_dialog import M365HelpDialog
@@ -38,6 +50,8 @@ from src.ui.m365.live_readiness_widgets import (
     run_directory_export,
     run_directory_merge,
 )
+from src.ui.m365.m365_diagnosis_worker import M365DiagnosisWorker
+from src.ui.m365.m365_suggester_worker import M365SuggesterWorker
 
 
 CATEGORY_FUNCTION_PROFILES: dict[str, dict[str, str]] = {
@@ -170,6 +184,8 @@ class M365LauncherWidget(QWidget):
     status_message_requested = Signal(str, int)  # Emits (message, timeout_ms)
     operation_finished = Signal(object)          # Emits ExecutionOutcome
     send_default_email_requested = Signal()      # Emits to open default email client for active ticket
+    link_company_to_active_ticket_requested = Signal(str, str)  # (company_id, company_display_name)
+    open_company_directory_requested = Signal(str)              # (company_id)
 
     def __init__(
         self,
@@ -184,6 +200,8 @@ class M365LauncherWidget(QWidget):
         synthetic_mode: bool = False,
         execution_coordinator=None,
         execution_owner: str = "main",
+        ollama_client_factory=None,
+        diagnosis_service: Optional[M365DiagnosisService] = None,
     ):
         super().__init__(parent)
         self.company_service = company_service
@@ -191,8 +209,30 @@ class M365LauncherWidget(QWidget):
         self.image_service = image_service
         self._execution_coordinator = execution_coordinator
         self._execution_owner = execution_owner or "main"
+        self._ollama_client_factory = ollama_client_factory
+        self.diagnosis_service = diagnosis_service if diagnosis_service is not None else M365DiagnosisService()
+        self._diagnosis_request_seq = 0
+        self._suggester_context_builder = TicketContextBuilder(TechToolsService)
+        self._suggester_request_seq = 0
+        self._suggester_catalog_cache = None
+        self._suggester_suggestions: list[M365Suggestion] = []
+        self._suggester_cards: list[QFrame] = []
+        self._suggester_debounce_timer = QTimer(self)
+        self._suggester_debounce_timer.setSingleShot(True)
+        self._suggester_debounce_timer.setInterval(800)
+        self._suggester_debounce_timer.timeout.connect(self._run_suggestions_for_active_ticket)
         self._pending_ticket_company_id: Optional[str] = None
         self._pending_ticket_company_name: str = ""
+        self._pending_ticket_auto_confirm: bool = False
+        self._synced_ticket_id: Optional[int] = None
+        self._active_ticket_data: dict = {}
+        self._syncing_company_from_ticket: bool = False
+        self._banner_link_company_id: Optional[str] = None
+        self._banner_link_company_name: str = ""
+        self._banner_link_also_select: bool = False
+        self._banner_edit_company_id: Optional[str] = None
+        self._manual_target_key: Optional[tuple[Optional[int], Optional[str]]] = None
+        self._auto_filled_target_key: Optional[tuple[Optional[int], Optional[str]]] = None
         self._active_editor = None
         self._current_ticket_number = ""
         self._parameter_widgets: dict[str, tuple[str, QWidget]] = {}
@@ -201,27 +241,9 @@ class M365LauncherWidget(QWidget):
         self.help_dialog: Optional[M365HelpDialog] = None
         self.setObjectName("m365LauncherWorkspace")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setStyleSheet("""
-            QWidget#m365LauncherWorkspace, QWidget#m365CatalogContent,
-            QWidget#m365LauncherWorkspace QScrollArea { background-color: #1e1e1e; }
-            QWidget#m365LauncherWorkspace QGroupBox {
-                background-color: #252526; border: 1px solid #444444;
-                border-radius: 4px; margin-top: 9px; color: #cccccc;
-            }
-            QWidget#m365LauncherWorkspace QGroupBox::title {
-                subcontrol-origin: margin; left: 8px; padding: 0 3px;
-            }
-            QWidget#m365LauncherWorkspace QComboBox,
-            QWidget#m365LauncherWorkspace QPlainTextEdit,
-            QWidget#m365LauncherWorkspace QSpinBox {
-                background-color: #2d2d30; color: #cccccc;
-                border: 1px solid #444444; border-radius: 3px; padding: 4px;
-            }
-            QWidget#m365LauncherWorkspace QComboBox QAbstractItemView {
-                background-color: #2d2d30; color: #cccccc;
-                selection-background-color: #094771;
-            }
-        """)
+        from src.ui.components.neon_scrollbar import get_global_visual_effects_config
+
+        self.apply_theme(get_global_visual_effects_config().theme_mode)
         self._current_columns = 2
         try:
             if catalog_service is not None:
@@ -350,8 +372,29 @@ class M365LauncherWidget(QWidget):
         self.btn_switch_company_context.setVisible(False)
         self.btn_switch_company_context.clicked.connect(self._on_switch_company_context_clicked)
         banner_row.addWidget(self.btn_switch_company_context)
+        banner_btn_style = (
+            "QToolButton { background-color: rgba(14, 165, 233, 0.22); "
+            "border: 1px solid rgba(56, 189, 248, 0.65); border-radius: 4px; "
+            "color: #e0f2fe; font-weight: 600; padding: 2px 8px; } "
+            "QToolButton:hover { background-color: rgba(14, 165, 233, 0.38); color: #ffffff; }"
+        )
+        self.btn_link_company_to_ticket = QToolButton(self.ticket_company_banner)
+        self.btn_link_company_to_ticket.setObjectName("btnM365LinkCompanyToTicket")
+        self.btn_link_company_to_ticket.setStyleSheet(banner_btn_style)
+        self.btn_link_company_to_ticket.setVisible(False)
+        self.btn_link_company_to_ticket.clicked.connect(self._on_banner_link_company_clicked)
+        banner_row.addWidget(self.btn_link_company_to_ticket)
+        self.btn_edit_company_in_directory = QToolButton(self.ticket_company_banner)
+        self.btn_edit_company_in_directory.setObjectName("btnM365EditCompanyDirectory")
+        self.btn_edit_company_in_directory.setStyleSheet(banner_btn_style)
+        self.btn_edit_company_in_directory.setVisible(False)
+        self.btn_edit_company_in_directory.clicked.connect(self._on_banner_edit_company_clicked)
+        banner_row.addWidget(self.btn_edit_company_in_directory)
         self.ticket_company_banner.setVisible(False)
         layout.addWidget(self.ticket_company_banner)
+
+        # Compact Collapsible Context-Aware Diagnostic Suggester Strip
+        self._build_suggester_strip(layout)
 
         # 3-Pane Splitter
         self.workspace_splitter = QSplitter(Qt.Horizontal, self)
@@ -576,6 +619,8 @@ class M365LauncherWidget(QWidget):
         self.context_service = CompanyContextService(self.company_directory)
         self.company_panel = CompanyContextPanel(self.context_service, *self._content_groups[:2])
         self.company_panel.companies_modified.connect(self._on_panel_companies_modified)
+        self.company_panel.company_selection_changed.connect(self._on_panel_company_selection_changed)
+        self.company_panel.target_manually_edited.connect(self._on_panel_target_manually_edited)
         self.execution_service = (
             execution_service
             if execution_service is not None
@@ -705,6 +750,36 @@ class M365LauncherWidget(QWidget):
         self.btn_insert_into_ticket.setEnabled(False)
         self.btn_insert_into_ticket.clicked.connect(self.insert_current_result_into_ticket)
         results_btn_row.addWidget(self.btn_insert_into_ticket)
+
+        self.btn_insert_diagnosis = QToolButton(results_group)
+        self.btn_insert_diagnosis.setObjectName("btnInsertDiagnosisNote")
+        self.btn_insert_diagnosis.setText("🩺")
+        self.btn_insert_diagnosis.setAccessibleName("Insert Diagnosis Note into Active Ticket")
+        self.btn_insert_diagnosis.setToolTip("Insert Diagnosis Note into Active Ticket | Shift+Click for Offline Raw Summary")
+        self.btn_insert_diagnosis.setStyleSheet(action_btn_style)
+        self.btn_insert_diagnosis.setEnabled(False)
+        self.btn_insert_diagnosis.clicked.connect(self._on_insert_diagnosis_clicked)
+        results_btn_row.addWidget(self.btn_insert_diagnosis)
+
+        self.lbl_diagnosis_linked = QLabel("", results_group)
+        self.lbl_diagnosis_linked.setStyleSheet(
+            "color: #67e8f9; background-color: rgba(56, 189, 248, 0.14); "
+            "border: 1px solid rgba(56, 189, 248, 0.40); border-radius: 3px; "
+            "padding: 1px 6px; font-size: 8pt;"
+        )
+        self.lbl_diagnosis_linked.setVisible(False)
+        results_btn_row.addWidget(self.lbl_diagnosis_linked)
+
+        self.btn_unlink_diagnosis = QToolButton(results_group)
+        self.btn_unlink_diagnosis.setObjectName("btnUnlinkDiagnosis")
+        self.btn_unlink_diagnosis.setText("✕")
+        self.btn_unlink_diagnosis.setAccessibleName("Unlink M365 output from Active Ticket context")
+        self.btn_unlink_diagnosis.setToolTip("Unlink M365 output from Active Ticket context")
+        self.btn_unlink_diagnosis.setStyleSheet(action_btn_style)
+        self.btn_unlink_diagnosis.setVisible(False)
+        self.btn_unlink_diagnosis.clicked.connect(self.unlink_active_ticket_diagnosis)
+        results_btn_row.addWidget(self.btn_unlink_diagnosis)
+
         results_btn_row.addStretch(1)
         results_layout.addLayout(results_btn_row)
 
@@ -745,7 +820,7 @@ class M365LauncherWidget(QWidget):
             show_close_button=False,
         )
         self.workspace_splitter.addWidget(self.ticket_sidebar)
-        self.ticket_sidebar.note_modified.connect(self.note_modified.emit)
+        self.ticket_sidebar.note_modified.connect(self._on_sidebar_note_modified)
         self.ticket_sidebar.save_requested.connect(self.save_requested.emit)
         self.ticket_sidebar.status_message_requested.connect(self.status_message_requested.emit)
         self.ticket_sidebar.send_default_email_requested.connect(self.send_default_email_requested.emit)
@@ -796,6 +871,27 @@ class M365LauncherWidget(QWidget):
         self.workspace_splitter.setSizes([130, 480, 270])
         layout.addWidget(self.workspace_splitter, 1)
         self.scroll_area.viewport().installEventFilter(self)
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Restyles M365LauncherWidget and its ActiveTicketSidebar for 'dark' or 'light'."""
+        from src.core.theme_tokens import get_theme_tokens
+        from src.ui.styles.theme_qss import build_m365_launcher_stylesheet
+
+        mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        t = get_theme_tokens(mode)
+        self.setStyleSheet(build_m365_launcher_stylesheet(mode))
+        for attr in ("notice_label", "parameters_status"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(f"color: {t.text_heading}; font-size: 9pt;")
+        if hasattr(self, "lbl_exec_state"):
+            self.lbl_exec_state.setStyleSheet(f"font-weight: bold; color: {t.accent_secondary}; font-size: 9pt;")
+        if hasattr(self, "lbl_category_badge"):
+            self.lbl_category_badge.setStyleSheet(f"color: {t.accent_secondary}; font-weight: bold; font-size: 9pt;")
+        if hasattr(self, "lbl_category_function_summary"):
+            self.lbl_category_function_summary.setStyleSheet(f"color: {t.text_primary}; font-size: 8.5pt;")
+        if hasattr(self, "ticket_sidebar") and self.ticket_sidebar is not None and hasattr(self.ticket_sidebar, "apply_theme"):
+            self.ticket_sidebar.apply_theme(mode)
 
     def show_help_dialog(self) -> M365HelpDialog:
         """Open the modal M365 PowerShell Launcher User Guide dialog."""
@@ -853,7 +949,7 @@ class M365LauncherWidget(QWidget):
         # stay one click/hover away without expanding minimum viewport width below 640px.
         from PySide6.QtGui import QActionGroup
 
-        self.live_menu = QMenu(self.btn_enable_live_pilot)
+        self.live_menu = IridescentGlassMenu(parent=self.btn_enable_live_pilot)
         self.act_live_switch = self.live_menu.addAction("🌐 Activate Live Tenant (25 Ops)")
         self.act_live_switch.triggered.connect(self.enable_live_pilot_mode)
         self.act_preflight = self.live_menu.addAction("🩺 Live Readiness Check...")
@@ -1101,6 +1197,8 @@ class M365LauncherWidget(QWidget):
 
     def shutdown(self) -> None:
         """Synchronously stop any running M365 workers and disconnect live sessions."""
+        self.pause_suggestions()
+        self._diagnosis_request_seq += 1
         try:
             self.execution_service.request_cancel()
         except Exception:
@@ -1409,6 +1507,13 @@ class M365LauncherWidget(QWidget):
         )
         self.btn_insert_into_ticket.setEnabled(can_insert)
         self.lbl_results_notice.setText(f"Completed {len(outcomes)} step(s) for {title}.")
+        self._record_execution_for_active_ticket(
+            operation_id=outcomes[-1].script_id if len(outcomes) == 1 else title,
+            operation_title=title,
+            mode=getattr(last, "provenance", "synthetic"),
+            status="error" if any(o.status in ("failed", "error", "timeout") for o in outcomes) else ("warning" if any(o.status == "partial" for o in outcomes) else "success"),
+            raw_result=[o.result_envelope or o.summary_text for o in outcomes],
+        )
         self.company_panel.refresh_status()
         self._update_category_function_card()
 
@@ -1552,6 +1657,13 @@ class M365LauncherWidget(QWidget):
         )
         self._refresh_history_list()
         self._display_outcome(outcome)
+        self._record_execution_for_active_ticket(
+            operation_id=outcome.script_id,
+            operation_title=self._lookup_operation_title(outcome.script_id),
+            mode=getattr(outcome, "provenance", "synthetic"),
+            status=outcome.status,
+            raw_result=outcome.result_envelope or outcome.summary_text,
+        )
         self.company_panel.refresh_status()
         self._update_category_function_card()
 
@@ -1695,6 +1807,7 @@ class M365LauncherWidget(QWidget):
                 self._hide_ticket_company_banner()
             if self._current_outcome is not None:
                 self._display_outcome(self._current_outcome)
+            self._sync_diagnosis_link_ui()
             return
 
         ticket = ticket_data or (
@@ -1703,6 +1816,9 @@ class M365LauncherWidget(QWidget):
         self.sync_company_from_active_ticket(ticket)
         if self._current_outcome is not None:
             self._display_outcome(self._current_outcome)
+        self._sync_diagnosis_link_ui()
+        if self.isVisible():
+            self.schedule_suggestions_refresh(force=False)
 
     def _show_ticket_company_banner(
         self,
@@ -1710,6 +1826,8 @@ class M365LauncherWidget(QWidget):
         *,
         warning: bool = False,
         switch_label: str = "",
+        link_label: str = "",
+        edit_dir_label: str = "",
     ) -> None:
         if not hasattr(self, "ticket_company_banner"):
             return
@@ -1733,14 +1851,186 @@ class M365LauncherWidget(QWidget):
             self.btn_switch_company_context.setVisible(True)
         else:
             self.btn_switch_company_context.setVisible(False)
+        if hasattr(self, "btn_link_company_to_ticket"):
+            if link_label:
+                self.btn_link_company_to_ticket.setText(link_label)
+                self.btn_link_company_to_ticket.setVisible(True)
+            else:
+                self.btn_link_company_to_ticket.setVisible(False)
+        if hasattr(self, "btn_edit_company_in_directory"):
+            if edit_dir_label:
+                self.btn_edit_company_in_directory.setText(edit_dir_label)
+                self.btn_edit_company_in_directory.setVisible(True)
+            else:
+                self.btn_edit_company_in_directory.setVisible(False)
         self.ticket_company_banner.setVisible(True)
 
     def _hide_ticket_company_banner(self) -> None:
         self._pending_ticket_company_id = None
         self._pending_ticket_company_name = ""
+        self._pending_ticket_auto_confirm = False
+        self._banner_link_company_id = None
+        self._banner_link_company_name = ""
+        self._banner_link_also_select = False
+        self._banner_edit_company_id = None
         if hasattr(self, "ticket_company_banner"):
             self.btn_switch_company_context.setVisible(False)
+            if hasattr(self, "btn_link_company_to_ticket"):
+                self.btn_link_company_to_ticket.setVisible(False)
+            if hasattr(self, "btn_edit_company_in_directory"):
+                self.btn_edit_company_in_directory.setVisible(False)
             self.ticket_company_banner.setVisible(False)
+
+    def _get_active_ticket_plain_text(self) -> str:
+        editor = None
+        if self._active_editor is not None:
+            if hasattr(self, "ticket_editor") and self.ticket_editor is not None:
+                editor = self.ticket_editor
+            else:
+                editor = self._active_editor
+        if editor is None:
+            return ""
+        try:
+            return editor.toPlainText().replace("\u2029", "\n")
+        except Exception:
+            return ""
+
+    def _list_directory_companies_for_matching(self, company_service=None) -> list[dict]:
+        svc = company_service if company_service is not None else self.company_service
+        if svc is not None and hasattr(svc, "list_companies"):
+            try:
+                return list(svc.list_companies())
+            except Exception:
+                pass
+        if self.company_directory is None:
+            return []
+        result: list[dict] = []
+        for comp in self.company_directory.search(""):
+            result.append({
+                "company_id": comp.company_id,
+                "display_name": comp.display_name,
+                "tenant_id": comp.tenant_id,
+                "primary_domain": comp.primary_domain,
+                "onmicrosoft_domain": "",
+                "additional_verified_domains": tuple(comp.additional_verified_domains),
+                "is_m365_ready": True,
+            })
+        return result
+
+    def _confirm_selected_company_if_linked(self, target_id: str) -> None:
+        if self.context_service.company_id == target_id and self.context_service.confirmed_company is None:
+            try:
+                self.context_service.confirm_company()
+            except ValueError:
+                return
+            self.company_panel.refresh_status()
+
+    def _auto_populate_target_from_active_ticket(self, *, force: bool = False) -> None:
+        if not hasattr(self, "company_panel") or not hasattr(self, "context_service"):
+            return
+        note_text = self._get_active_ticket_plain_text()
+        company = self.context_service.company
+        company_domains: list[str] = []
+        admin_upns: list[str] = []
+        tenant_id = ""
+        if company is not None:
+            tenant_id = company.tenant_id or ""
+            if company.primary_domain:
+                company_domains.append(company.primary_domain)
+            for extra in company.additional_verified_domains:
+                if extra:
+                    company_domains.append(extra)
+            if self.company_service is not None and hasattr(self.company_service, "get_company"):
+                try:
+                    cdict = self.company_service.get_company(company.company_id)
+                except Exception:
+                    cdict = None
+                if isinstance(cdict, dict):
+                    onms = (cdict.get("onmicrosoft_domain") or "").strip()
+                    if onms:
+                        company_domains.append(onms)
+            admin_upns.extend(a.upn for a in company.administrators if a.upn)
+        if self.context_service.administrator_upn:
+            admin_upns.append(self.context_service.administrator_upn)
+
+        res = resolve_target_from_ticket_text(
+            note_text,
+            company_domains=company_domains,
+            admin_upns=admin_upns,
+            company_tenant_id=tenant_id,
+        )
+        key = (self._synced_ticket_id, self.context_service.company_id)
+
+        # Preserve already-resolved or manually-entered targets for the same (ticket, company)
+        if self.context_service.target is not None:
+            return
+        if (
+            not force
+            and self._manual_target_key == key
+            and (self.context_service.target_input.upn or self.context_service.target_input.object_id)
+        ):
+            return
+
+        if res.auto_upn or res.auto_object_id:
+            self.company_panel.clear_target_candidates()
+            cur_upn = self.context_service.target_input.upn
+            cur_oid = self.context_service.target_input.object_id
+            if cur_upn != res.auto_upn or cur_oid != res.auto_object_id:
+                self.company_panel.set_target_values_programmatically(res.auto_upn, res.auto_object_id)
+            self._auto_filled_target_key = key
+        elif len(res.candidates) > 1:
+            self.company_panel.set_target_candidates([(c.kind, c.value) for c in res.candidates])
+        else:
+            self.company_panel.clear_target_candidates()
+
+    def _evaluate_unlinked_ticket_banner(self, company_service=None) -> None:
+        self._banner_link_company_id = None
+        self._banner_link_company_name = ""
+        self._banner_link_also_select = False
+        self._banner_edit_company_id = None
+
+        note_text = self._get_active_ticket_plain_text()
+        companies = self._list_directory_companies_for_matching(company_service)
+        suggestion = suggest_company_from_ticket_text(note_text, companies)
+        if suggestion is not None:
+            self._banner_link_company_id = suggestion.company_id
+            self._banner_link_company_name = suggestion.display_name
+            self._banner_link_also_select = True
+            if suggestion.is_m365_ready:
+                self._show_ticket_company_banner(
+                    f"Ticket has no linked company — detected '{suggestion.matched_value}' matching '{suggestion.display_name}'.",
+                    warning=False,
+                    link_label=f"🔗 Link & Select '{suggestion.display_name}'",
+                )
+            else:
+                self._banner_edit_company_id = suggestion.company_id
+                self._show_ticket_company_banner(
+                    f"Ticket has no linked company — detected '{suggestion.matched_value}' matching '{suggestion.display_name}' "
+                    "(missing Tenant ID / Primary Domain).",
+                    warning=False,
+                    link_label=f"🔗 Link '{suggestion.display_name}'",
+                    edit_dir_label=f"🏢 Edit '{suggestion.display_name}' in Company Directory",
+                )
+            return
+
+        if self.context_service.company is not None and (
+            self._active_editor is not None or self._synced_ticket_id is not None
+        ):
+            cur = self.context_service.company
+            self._banner_link_company_id = cur.company_id
+            self._banner_link_company_name = cur.display_name
+            self._banner_link_also_select = False
+            self._show_ticket_company_banner(
+                f"Active ticket has no linked company — link '{cur.display_name}' to this ticket?",
+                warning=False,
+                link_label=f"🔗 Link '{cur.display_name}' to Active Ticket",
+            )
+            return
+
+        self._show_ticket_company_banner(
+            "No linked company on active ticket — select manually or add via 🏢",
+            warning=False,
+        )
 
     def _has_active_live_connection(self) -> tuple[bool, str, str]:
         """Returns (is_connected, connected_company_name, connected_tenant_id) for Live mode."""
@@ -1773,11 +2063,69 @@ class M365LauncherWidget(QWidget):
 
     def _on_switch_company_context_clicked(self) -> None:
         target_id = self._pending_ticket_company_id
+        should_auto_confirm = self._pending_ticket_auto_confirm
         if not target_id:
             return
-        self._select_company_in_panel(target_id)
+        self._syncing_company_from_ticket = True
+        try:
+            self._select_company_in_panel(target_id)
+        finally:
+            self._syncing_company_from_ticket = False
+        if should_auto_confirm:
+            self._confirm_selected_company_if_linked(target_id)
         self._hide_ticket_company_banner()
+        self._auto_populate_target_from_active_ticket(force=False)
         self._update_category_function_card()
+
+    def _on_banner_link_company_clicked(self) -> None:
+        cid = self._banner_link_company_id
+        cname = self._banner_link_company_name
+        if cid or cname:
+            self.link_company_to_active_ticket_requested.emit(cid or "", cname or "")
+
+    def _on_banner_edit_company_clicked(self) -> None:
+        cid = self._banner_edit_company_id
+        if cid:
+            self.open_company_directory_requested.emit(cid)
+
+    def _on_panel_target_manually_edited(self) -> None:
+        self._manual_target_key = (self._synced_ticket_id, self.context_service.company_id)
+
+    def _on_panel_company_selection_changed(self, selected_company_id) -> None:
+        if self._syncing_company_from_ticket:
+            return
+        if self._manual_target_key is not None and self._manual_target_key[1] != selected_company_id:
+            self._manual_target_key = None
+        self._auto_populate_target_from_active_ticket(force=False)
+        self._update_category_function_card()
+
+        if self._active_editor is None and self._synced_ticket_id is None:
+            return
+        ticket_cid = str(self._active_ticket_data.get("company_id", "") or "").strip()
+        ticket_cname = str(self._active_ticket_data.get("client_name", "") or "").strip()
+
+        if selected_company_id:
+            comp = self.context_service.company
+            matches_ticket = (ticket_cid == selected_company_id) or (
+                not ticket_cid
+                and bool(ticket_cname)
+                and comp is not None
+                and comp.display_name.casefold() == ticket_cname.casefold()
+            )
+            if comp is not None and not matches_ticket:
+                self._banner_link_company_id = comp.company_id
+                self._banner_link_company_name = comp.display_name
+                self._banner_link_also_select = False
+                self._banner_edit_company_id = None
+                self._show_ticket_company_banner(
+                    f"Selected '{comp.display_name}' in M365 — link it to the active ticket?",
+                    warning=False,
+                    link_label=f"🔗 Link '{comp.display_name}' to Active Ticket",
+                )
+            else:
+                self._hide_ticket_company_banner()
+        elif not ticket_cid and not ticket_cname:
+            self._evaluate_unlinked_ticket_banner()
 
     def _on_panel_companies_modified(self) -> None:
         if self.company_service is not None and hasattr(self.company_service, "notify_changed"):
@@ -1800,12 +2148,21 @@ class M365LauncherWidget(QWidget):
         target_name: str,
         target_tenant: str,
         is_m365_ready: bool,
+        *,
+        auto_confirm: bool = False,
     ) -> None:
         if not is_m365_ready:
+            self._banner_link_company_id = None
+            self._banner_link_company_name = ""
+            self._banner_link_also_select = False
+            self._banner_edit_company_id = target_id
             self._show_ticket_company_banner(
                 f"Company '{target_name}' has no M365 Tenant ID / Primary Domain yet — add them in 🏢 Company Directory for live runs.",
                 warning=False,
+                edit_dir_label=f"🏢 Edit '{target_name}' in Company Directory",
             )
+            if self.context_service.company is not None:
+                self._auto_populate_target_from_active_ticket(force=False)
             return
 
         live_active, connected_name, connected_tenant = self._has_active_live_connection()
@@ -1818,6 +2175,11 @@ class M365LauncherWidget(QWidget):
             if different_company or different_tenant:
                 self._pending_ticket_company_id = target_id
                 self._pending_ticket_company_name = target_name
+                self._pending_ticket_auto_confirm = auto_confirm
+                self._banner_link_company_id = None
+                self._banner_link_company_name = ""
+                self._banner_link_also_select = False
+                self._banner_edit_company_id = None
                 self._show_ticket_company_banner(
                     f"Ticket client is '{target_name}', but Live M365 session is connected to '{connected_name}'. "
                     "Switch context and reconnect before running live operations.",
@@ -1828,8 +2190,15 @@ class M365LauncherWidget(QWidget):
 
         self._hide_ticket_company_banner()
         if self.context_service.company_id != target_id:
-            self._select_company_in_panel(target_id)
-            self._update_category_function_card()
+            self._syncing_company_from_ticket = True
+            try:
+                self._select_company_in_panel(target_id)
+            finally:
+                self._syncing_company_from_ticket = False
+        if auto_confirm:
+            self._confirm_selected_company_if_linked(target_id)
+        self._auto_populate_target_from_active_ticket(force=False)
+        self._update_category_function_card()
 
     def select_company_by_id(self, company_id: str, company_service: Any = None) -> None:
         """Selects a company by ID while enforcing the Live-tenant safety guard."""
@@ -1838,6 +2207,9 @@ class M365LauncherWidget(QWidget):
         cid = (company_id or "").strip()
         if not cid:
             return
+        is_linked_to_active = bool(
+            str(self._active_ticket_data.get("company_id", "") or "").strip() == cid
+        )
         svc = company_service if company_service is not None else self.company_service
         matched = svc.get_company(cid) if svc is not None else None
         if matched is not None:
@@ -1846,6 +2218,7 @@ class M365LauncherWidget(QWidget):
                 matched["display_name"],
                 matched.get("tenant_id", ""),
                 bool(matched.get("is_m365_ready")),
+                auto_confirm=is_linked_to_active,
             )
             return
         if self.company_directory is not None:
@@ -1856,6 +2229,7 @@ class M365LauncherWidget(QWidget):
                     comp.display_name,
                     comp.tenant_id,
                     True,
+                    auto_confirm=is_linked_to_active,
                 )
 
     def sync_company_from_active_ticket(
@@ -1863,19 +2237,35 @@ class M365LauncherWidget(QWidget):
         ticket_data: Optional[dict],
         company_service: Any = None,
     ) -> None:
-        """Auto-preselects the active ticket's company or warns on Live tenant mismatch."""
+        """Auto-preselects the active ticket's linked company (by company_id first, then name)."""
         if not hasattr(self, "company_panel") or not hasattr(self, "context_service"):
             return
+        self._active_ticket_data = dict(ticket_data or {})
+        new_tid = (ticket_data or {}).get("id") if isinstance(ticket_data, dict) else None
+        if new_tid is None and self._active_editor is not None:
+            new_tid = getattr(self._active_editor, "scratchpad_id", None)
+        ticket_changed = new_tid != self._synced_ticket_id
+        self._synced_ticket_id = new_tid
+        if ticket_changed:
+            self._manual_target_key = None
+            self._auto_filled_target_key = None
+            self.company_panel.set_target_values_programmatically("", "")
+            self.company_panel.clear_target_candidates()
+
         svc = company_service if company_service is not None else self.company_service
+        ticket_company_id = str((ticket_data or {}).get("company_id", "") or "").strip()
         client_name = str((ticket_data or {}).get("client_name", "") or "").strip()
-        if not client_name:
-            self._show_ticket_company_banner(
-                "No linked company on active ticket — select manually or add via 🏢",
-                warning=False,
-            )
+        if not ticket_company_id and not client_name:
+            self._evaluate_unlinked_ticket_banner(svc)
+            self._auto_populate_target_from_active_ticket(force=False)
             return
 
-        matched_dict = svc.get_company_by_name(client_name) if svc is not None else None
+        matched_dict: Optional[dict] = None
+        if ticket_company_id and svc is not None:
+            matched_dict = svc.get_company(ticket_company_id)
+        if matched_dict is None and client_name and svc is not None:
+            matched_dict = svc.get_company_by_name(client_name)
+
         target_id: Optional[str] = None
         target_name: str = client_name
         target_tenant: str = ""
@@ -1886,7 +2276,23 @@ class M365LauncherWidget(QWidget):
             target_name = matched_dict["display_name"]
             target_tenant = matched_dict.get("tenant_id", "")
             is_m365_ready = bool(matched_dict.get("is_m365_ready"))
-        elif self.company_directory is not None:
+            if is_m365_ready and self.company_directory is not None:
+                cached = self.company_directory.get(target_id)
+                needs_reload = cached is None or (
+                    (cached.tenant_id or "").lower() != (target_tenant or "").lower()
+                    or (cached.primary_domain or "").lower()
+                    != (matched_dict.get("primary_domain", "") or "").lower()
+                )
+                if needs_reload and hasattr(self.company_directory, "reload_from_repository"):
+                    self.company_directory.reload_from_repository()
+        elif ticket_company_id and self.company_directory is not None:
+            comp = self.company_directory.get(ticket_company_id)
+            if comp is not None:
+                target_id = comp.company_id
+                target_name = comp.display_name
+                target_tenant = comp.tenant_id
+                is_m365_ready = True
+        elif client_name and self.company_directory is not None:
             for comp in self.company_directory.search():
                 if comp.display_name.casefold() == client_name.casefold():
                     target_id = comp.company_id
@@ -1896,18 +2302,25 @@ class M365LauncherWidget(QWidget):
                     break
 
         if target_id is None:
-            self._show_ticket_company_banner(
-                "No linked company on active ticket — select manually or add via 🏢",
-                warning=False,
-            )
+            self._evaluate_unlinked_ticket_banner(svc)
+            self._auto_populate_target_from_active_ticket(force=False)
             return
 
-        self._apply_company_selection_with_guard(target_id, target_name, target_tenant, is_m365_ready)
+        self._apply_company_selection_with_guard(
+            target_id,
+            target_name,
+            target_tenant,
+            is_m365_ready,
+            auto_confirm=True,
+        )
 
     def unbind_active_ticket(self) -> None:
         """Detaches ticket_editor from any active editor sync while M365 workspace is inactive."""
+        self.pause_suggestions()
+        self._diagnosis_request_seq += 1
         self._active_editor = None
         self.ticket_sidebar.unbind_ticket()
+        self._sync_diagnosis_link_ui()
 
     def update_templates_menu(self, custom_templates: Optional[list] = None) -> None:
         """Updates the sidebar template menu with built-in and custom templates."""
@@ -1992,3 +2405,601 @@ class M365LauncherWidget(QWidget):
             self._arrange_content_columns(1)
         elif center_w >= 500 and self._current_columns != 2:
             self._arrange_content_columns(2)
+
+    def _build_suggester_strip(self, parent_layout: QVBoxLayout) -> None:
+        """Build the compact Dark Neon Glass diagnostic suggester strip above the workspace splitter."""
+        self.suggester_strip = QFrame(self)
+        self.suggester_strip.setObjectName("m365SuggesterStrip")
+        self.suggester_strip.setMinimumWidth(0)
+        self.suggester_strip.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
+        self.suggester_strip.setStyleSheet("""
+            QFrame#m365SuggesterStrip {
+                background-color: rgba(15, 23, 42, 230);
+                border: 1px solid rgba(56, 189, 248, 0.45);
+                border-radius: 6px;
+            }
+            QToolButton#btnSuggesterToggle {
+                background: transparent;
+                border: none;
+                color: #7dd3fc;
+                font-weight: 700;
+                font-size: 9pt;
+                padding: 1px 4px;
+            }
+            QToolButton#btnSuggesterToggle:hover {
+                color: #e0f2fe;
+            }
+            QToolButton#btnSuggesterRefresh {
+                background-color: #161b22;
+                border: 1px solid #30363d;
+                border-radius: 4px;
+                color: #c9d1d9;
+                padding: 2px 6px;
+                font-size: 9pt;
+            }
+            QToolButton#btnSuggesterRefresh:hover {
+                border-color: #38bdf8;
+                color: #ffffff;
+            }
+            QFrame#m365SuggestionCard {
+                background-color: rgba(24, 31, 52, 235);
+                border: 1px solid rgba(168, 85, 247, 0.42);
+                border-radius: 5px;
+            }
+            QToolButton#btnSelectSuggestion {
+                background-color: rgba(14, 165, 233, 0.22);
+                border: 1px solid rgba(56, 189, 248, 0.65);
+                border-radius: 4px;
+                color: #e0f2fe;
+                font-weight: 700;
+                font-size: 8.5pt;
+                padding: 2px 8px;
+            }
+            QToolButton#btnSelectSuggestion:hover {
+                background-color: rgba(14, 165, 233, 0.40);
+                color: #ffffff;
+            }
+        """)
+        strip_layout = QVBoxLayout(self.suggester_strip)
+        strip_layout.setContentsMargins(8, 5, 8, 5)
+        strip_layout.setSpacing(4)
+
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(6)
+
+        self.btn_suggester_toggle = QToolButton(self.suggester_strip)
+        self.btn_suggester_toggle.setObjectName("btnSuggesterToggle")
+        self.btn_suggester_toggle.setText("⚡ Suggested for Active Ticket")
+        self.btn_suggester_toggle.setCheckable(True)
+        self.btn_suggester_toggle.setChecked(True)
+        self.btn_suggester_toggle.setAccessibleName("Toggle suggested diagnostics for active ticket")
+        self.btn_suggester_toggle.toggled.connect(self._on_suggester_toggled)
+        header_row.addWidget(self.btn_suggester_toggle)
+
+        self.lbl_suggester_engine = QLabel("Offline Rules", self.suggester_strip)
+        self.lbl_suggester_engine.setStyleSheet(
+            "color: #c4b5fd; background-color: rgba(139, 92, 246, 0.18); "
+            "border: 1px solid rgba(139, 92, 246, 0.45); border-radius: 3px; "
+            "padding: 1px 6px; font-size: 8pt; font-weight: 600;"
+        )
+        header_row.addWidget(self.lbl_suggester_engine)
+
+        self.lbl_suggester_target = QLabel("", self.suggester_strip)
+        self.lbl_suggester_target.setStyleSheet(
+            "color: #67e8f9; background-color: rgba(56, 189, 248, 0.14); "
+            "border: 1px solid rgba(56, 189, 248, 0.40); border-radius: 3px; "
+            "padding: 1px 6px; font-size: 8pt;"
+        )
+        self.lbl_suggester_target.setVisible(False)
+        header_row.addWidget(self.lbl_suggester_target)
+
+        header_row.addStretch(1)
+
+        self.btn_suggester_refresh = QToolButton(self.suggester_strip)
+        self.btn_suggester_refresh.setObjectName("btnSuggesterRefresh")
+        self.btn_suggester_refresh.setText("🔄")
+        self.btn_suggester_refresh.setAccessibleName("Refresh suggested M365 diagnostics")
+        self.btn_suggester_refresh.setToolTip("Refresh diagnostic suggestions from Active Ticket (Ctrl+Alt+D)")
+        self.btn_suggester_refresh.clicked.connect(lambda: self.schedule_suggestions_refresh(force=True))
+        header_row.addWidget(self.btn_suggester_refresh)
+
+        strip_layout.addLayout(header_row)
+
+        self.suggester_body = QWidget(self.suggester_strip)
+        self.suggester_body.setMinimumWidth(0)
+        self.suggester_body.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
+        self._suggester_cards_layout = QHBoxLayout(self.suggester_body)
+        self._suggester_cards_layout.setContentsMargins(0, 2, 0, 0)
+        self._suggester_cards_layout.setSpacing(6)
+
+        self.lbl_suggester_empty = QLabel(
+            "Open or dictate M365 ticket symptoms to surface matching diagnostics.",
+            self.suggester_body,
+        )
+        self.lbl_suggester_empty.setWordWrap(True)
+        self.lbl_suggester_empty.setMinimumWidth(0)
+        self.lbl_suggester_empty.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_suggester_empty.setStyleSheet("color: #94a3b8; font-size: 8.5pt; font-style: italic;")
+        self._suggester_cards_layout.addWidget(self.lbl_suggester_empty, 1)
+
+        strip_layout.addWidget(self.suggester_body)
+        parent_layout.addWidget(self.suggester_strip)
+
+    def _on_suggester_toggled(self, expanded: bool) -> None:
+        if hasattr(self, "suggester_body"):
+            self.suggester_body.setVisible(bool(expanded))
+
+    def _on_sidebar_note_modified(self, scratchpad_id: int) -> None:
+        self.note_modified.emit(scratchpad_id)
+        if self.isVisible():
+            self.schedule_suggestions_refresh(force=False)
+
+    def _get_suggester_catalog_service(self):
+        if self.catalog_service is not None:
+            has_ops = any(
+                len(self.catalog_service.operations(cat.id, "", "all", "all")) > 0
+                for cat in self.catalog_service.categories
+                if cat.kind == "operations"
+            )
+            if has_ops:
+                return self.catalog_service
+        if self._suggester_catalog_cache is None:
+            self._suggester_catalog_cache = build_synthetic_catalog_service()
+        return self._suggester_catalog_cache
+
+    def _build_suggester_service(self) -> M365SuggesterService:
+        ollama_client = None
+        if callable(self._ollama_client_factory):
+            try:
+                ollama_client = self._ollama_client_factory()
+            except Exception:
+                ollama_client = None
+        if ollama_client is None:
+            ollama_client = OllamaClient()
+        return M365SuggesterService(
+            self._get_suggester_catalog_service(),
+            WORKFLOW_DEFINITIONS,
+            ollama_client=ollama_client,
+        )
+
+    def _capture_sidebar_ticket_request(self) -> Optional[TicketContextRequest]:
+        editor = self.ticket_editor if hasattr(self, "ticket_editor") and self.ticket_editor is not None else self._active_editor
+        if editor is None:
+            return None
+        doc = editor.document()
+        plain_text = doc.toPlainText() if doc is not None else ""
+        cursor = editor.textCursor()
+        start = cursor.selectionStart()
+        end = cursor.selectionEnd()
+        selection_text = plain_text[start:end] if end > start else ""
+        sid = getattr(editor, "scratchpad_id", None)
+        if sid is None and self._active_editor is not None:
+            sid = getattr(self._active_editor, "scratchpad_id", None)
+        ticket = (
+            self.scratchpad_service.get_ticket(sid)
+            if self.scratchpad_service is not None and sid is not None
+            else {}
+        ) or {}
+        title = " — ".join(
+            part
+            for part in (
+                str(ticket.get("ticket_number", "") or "").strip(),
+                str(ticket.get("client_name", "") or "").strip(),
+                str(ticket.get("title", "") or "").strip(),
+            )
+            if part
+        )
+        return TicketContextRequest(
+            ticket_id=str(sid or ""),
+            title=title,
+            plain_text=plain_text,
+            selection_text=selection_text,
+            selection_start=start,
+            selection_end=end,
+            elapsed_seconds=int(ticket.get("elapsed_seconds") or 0),
+        )
+
+    def schedule_suggestions_refresh(self, *, force: bool = False) -> None:
+        """Trigger or debounce (800 ms) diagnostic suggestion refresh while Launcher is active."""
+        if not hasattr(self, "suggester_strip"):
+            return
+        if not force and not self.isVisible():
+            self._suggester_debounce_timer.stop()
+            return
+        if force:
+            self._suggester_debounce_timer.stop()
+            self._run_suggestions_for_active_ticket()
+        else:
+            self._suggester_debounce_timer.start()
+
+    def pause_suggestions(self) -> None:
+        """Stop pending debounce timers and invalidate any in-flight suggester workers."""
+        if hasattr(self, "_suggester_debounce_timer"):
+            self._suggester_debounce_timer.stop()
+        self._suggester_request_seq += 1
+
+    def _run_suggestions_for_active_ticket(self) -> None:
+        self._auto_populate_target_from_active_ticket(force=False)
+        ticket_cid = str(self._active_ticket_data.get("company_id", "") or "").strip()
+        ticket_cname = str(self._active_ticket_data.get("client_name", "") or "").strip()
+        if not ticket_cid and not ticket_cname and self.context_service.company is None:
+            self._evaluate_unlinked_ticket_banner()
+        req = self._capture_sidebar_ticket_request()
+        self.trigger_suggestions_for_request(req, force=True)
+
+    def trigger_suggestions_for_request(
+        self,
+        req: Optional[TicketContextRequest],
+        *,
+        force: bool = True,
+    ) -> int:
+        """Compute M365 diagnostic suggestions asynchronously from a TicketContextRequest."""
+        if not hasattr(self, "suggester_strip"):
+            return 0
+        if force and hasattr(self, "btn_suggester_toggle") and not self.btn_suggester_toggle.isChecked():
+            self.btn_suggester_toggle.setChecked(True)
+
+        self._suggester_request_seq += 1
+        seq = self._suggester_request_seq
+        if req is None:
+            self.lbl_suggester_engine.setText("Offline Rules")
+            self.lbl_suggester_target.setVisible(False)
+            self._render_suggestions([])
+            return seq
+
+        ctx = self._suggester_context_builder.build(req)
+        svc = self._build_suggester_service()
+        target = svc.pick_best_target(ctx)
+        if target:
+            self.lbl_suggester_target.setText(f"Target: {target}")
+            self.lbl_suggester_target.setVisible(True)
+        else:
+            self.lbl_suggester_target.setVisible(False)
+        self.lbl_suggester_engine.setText("Analyzing…")
+
+        worker = M365SuggesterWorker(svc, ctx, request_seq=seq, limit=3, use_ollama=True)
+        worker.signals.finished.connect(self._on_suggestions_ready)
+        worker.signals.failed.connect(self._on_suggestions_failed)
+        QThreadPool.globalInstance().start(worker)
+        return seq
+
+    def _on_suggestions_ready(self, request_seq: int, suggestions: list) -> None:
+        if request_seq != self._suggester_request_seq:
+            return
+        typed = [item for item in suggestions if isinstance(item, M365Suggestion)]
+        engine_label = "Ollama" if any(s.engine == "ollama" for s in typed) else "Offline Rules"
+        self.lbl_suggester_engine.setText(engine_label)
+        self._render_suggestions(typed)
+
+    def _on_suggestions_failed(self, request_seq: int, _error: str) -> None:
+        if request_seq != self._suggester_request_seq:
+            return
+        self.lbl_suggester_engine.setText("Offline Rules")
+
+    def _render_suggestions(self, suggestions: list[M365Suggestion]) -> None:
+        self._suggester_suggestions = list(suggestions)
+        for card in self._suggester_cards:
+            self._suggester_cards_layout.removeWidget(card)
+            card.hide()
+            card.deleteLater()
+        self._suggester_cards.clear()
+
+        if not suggestions:
+            self.lbl_suggester_empty.setVisible(True)
+            return
+
+        self.lbl_suggester_empty.setVisible(False)
+        for idx, suggestion in enumerate(suggestions[:3]):
+            card = QFrame(self.suggester_body)
+            card.setObjectName("m365SuggestionCard")
+            card.setMinimumWidth(0)
+            card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(7, 5, 7, 5)
+            card_layout.setSpacing(3)
+
+            top_row = QHBoxLayout()
+            top_row.setContentsMargins(0, 0, 0, 0)
+            top_row.setSpacing(5)
+
+            badge_text = "Workflow" if suggestion.item_type == "workflow" else "Operation"
+            badge_lbl = QLabel(badge_text, card)
+            badge_color = "#f0abfc" if suggestion.item_type == "workflow" else "#67e8f9"
+            badge_lbl.setStyleSheet(
+                f"color: {badge_color}; font-size: 7.5pt; font-weight: 700; "
+                "background-color: rgba(15, 23, 42, 180); border-radius: 3px; padding: 1px 4px;"
+            )
+            top_row.addWidget(badge_lbl)
+
+            title_lbl = QLabel(suggestion.title, card)
+            title_lbl.setStyleSheet("color: #f8fafc; font-weight: 700; font-size: 8.5pt;")
+            title_lbl.setWordWrap(True)
+            title_lbl.setMinimumWidth(0)
+            top_row.addWidget(title_lbl, 1)
+
+            select_btn = QToolButton(card)
+            select_btn.setObjectName("btnSelectSuggestion")
+            select_btn.setText("▶ Select")
+            select_btn.setAccessibleName(f"Select {suggestion.title}")
+            select_btn.setToolTip("Navigate to this diagnostic and pre-fill target (manual run only)")
+            select_btn.clicked.connect(lambda _chk=False, s=suggestion: self.apply_suggestion(s))
+            top_row.addWidget(select_btn)
+            card_layout.addLayout(top_row)
+
+            reason_lbl = QLabel(suggestion.reason, card)
+            reason_lbl.setStyleSheet("color: #cbd5e1; font-size: 8pt;")
+            reason_lbl.setWordWrap(True)
+            card_layout.addWidget(reason_lbl)
+
+            card.setProperty("suggestionIndex", idx)
+            self._suggester_cards_layout.addWidget(card, 1)
+            self._suggester_cards.append(card)
+
+    def apply_suggestion(self, suggestion: M365Suggestion) -> bool:
+        """Select the suggested workflow/operation and pre-fill target UPN/GUID without executing."""
+        if suggestion is None:
+            return False
+
+        target = (suggestion.suggested_target or "").strip()
+        if target and hasattr(self, "company_panel"):
+            if "@" in target:
+                self.company_panel.target_upn.setText(target)
+            else:
+                self.company_panel.target_object_id.setText(target)
+            self.context_service.set_target(
+                self.company_panel.target_upn.text(),
+                self.company_panel.target_object_id.text(),
+            )
+
+        if suggestion.item_type == "workflow":
+            self._select_navigation_category("workflows")
+            wf_buttons = {
+                "full_user_snapshot": getattr(self, "btn_cat_primary_action", None),
+                "security_triage": getattr(self, "btn_cat_secondary_action", None),
+                "collaboration_readiness": getattr(self, "btn_cat_tertiary_action", None),
+                "mailbox_delivery_triage": getattr(self, "btn_cat_quaternary_action", None),
+                "lockout_and_auth_triage": getattr(self, "btn_cat_quinary_action", None),
+            }
+            btn = wf_buttons.get(suggestion.item_id)
+            if btn is not None:
+                btn.setFocus()
+            return True
+
+        # Operation suggestion: ensure catalog metadata is loaded when in synthetic mode.
+        if (
+            self.catalog_service is not None
+            and suggestion.item_id not in getattr(self.catalog_service, "_operations", {})
+            and not getattr(self.context_service, "is_live", False)
+        ):
+            self.enable_synthetic_catalog()
+
+        if suggestion.category:
+            self._select_navigation_category(suggestion.category)
+        if hasattr(self, "search_input") and self.search_input.text():
+            self.search_input.clear()
+        if hasattr(self, "risk_filter"):
+            all_risk = self.risk_filter.findData("all")
+            if all_risk >= 0 and self.risk_filter.currentIndex() != all_risk:
+                self.risk_filter.setCurrentIndex(all_risk)
+
+        op_list = getattr(self, "operation_list", None)
+        if op_list is not None:
+            for row in range(op_list.count()):
+                item = op_list.item(row)
+                if item and item.data(Qt.UserRole) == suggestion.item_id:
+                    op_list.setCurrentRow(row)
+                    op_list.setFocus()
+                    return True
+        return False
+
+    def _select_navigation_category(self, category_id: str) -> None:
+        nav = getattr(self, "navigation", None)
+        if nav is None:
+            return
+        for row in range(nav.count()):
+            item = nav.item(row)
+            if item and item.data(Qt.UserRole) == category_id:
+                nav.setCurrentRow(row)
+                break
+
+    def _active_ticket_id(self) -> str:
+        if self._active_editor is not None and getattr(self._active_editor, "scratchpad_id", None) is not None:
+            sid = int(self._active_editor.scratchpad_id)
+            if sid > 0:
+                return str(sid)
+        if hasattr(self, "ticket_editor") and self.ticket_editor is not None:
+            sid = int(getattr(self.ticket_editor, "scratchpad_id", 0) or 0)
+            if sid > 0:
+                return str(sid)
+        return ""
+
+    def _active_target_display(self) -> str:
+        if self.context_service.target is not None:
+            return self.context_service.target.upn or self.context_service.target.object_id
+        return self.context_service.target_input.upn or self.context_service.target_input.object_id or ""
+
+    def _lookup_operation_title(self, script_id: str) -> str:
+        ops = getattr(self.catalog_service, "_operations", {}) if self.catalog_service is not None else {}
+        op = ops.get(script_id)
+        return op.title if op is not None else script_id
+
+    def _record_execution_for_active_ticket(
+        self,
+        *,
+        operation_id: str,
+        operation_title: str,
+        mode: str,
+        status: str,
+        raw_result,
+    ) -> None:
+        tid = self._active_ticket_id()
+        if not tid:
+            self._sync_diagnosis_link_ui()
+            return
+        record = self.diagnosis_service.summarize_execution(
+            ticket_id=tid,
+            operation_id=operation_id,
+            operation_title=operation_title,
+            target=self._active_target_display(),
+            mode="live" if str(mode).lower() == "live" else "synthetic",
+            raw_result=raw_result,
+            status=status,
+        )
+        self.diagnosis_service.set_latest_record(record)
+        self._sync_diagnosis_link_ui()
+
+    def _sync_diagnosis_link_ui(self) -> None:
+        if not hasattr(self, "btn_insert_diagnosis"):
+            return
+        tid = self._active_ticket_id()
+        rec = self.diagnosis_service.get_latest_record(tid) if tid else None
+        editor_ready = hasattr(self, "ticket_editor") and self.ticket_editor is not None and self.ticket_editor.isEnabled()
+        self.btn_insert_diagnosis.setEnabled(rec is not None and editor_ready)
+        self.btn_insert_diagnosis.setToolTip(
+            "Insert Diagnosis Note into Active Ticket | Shift+Click for Offline Raw Summary"
+        )
+        if rec is not None:
+            label = "🔗 Linked [Synthetic]" if rec.mode == "synthetic" else "🔗 Linked to Ticket"
+            self.lbl_diagnosis_linked.setText(label)
+            self.lbl_diagnosis_linked.setVisible(True)
+            self.btn_unlink_diagnosis.setVisible(True)
+        else:
+            self.lbl_diagnosis_linked.setVisible(False)
+            self.btn_unlink_diagnosis.setVisible(False)
+
+    def unlink_active_ticket_diagnosis(self) -> None:
+        """Clear the linked M365 diagnostic summary for the active ticket only."""
+        tid = self._active_ticket_id()
+        if tid:
+            self.diagnosis_service.clear_record(tid)
+        self._diagnosis_request_seq += 1
+        self._sync_diagnosis_link_ui()
+        self.status_message_requested.emit("Unlinked M365 output from Active Ticket context.", 2500)
+
+    def _on_insert_diagnosis_clicked(self) -> None:
+        shift_pressed = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+        self.trigger_insert_diagnosis_note(use_ollama=not shift_pressed)
+
+    def trigger_insert_diagnosis_note(
+        self,
+        *,
+        use_ollama: bool = True,
+        ticket_request: Optional[TicketContextRequest] = None,
+    ) -> int:
+        """Generate a DiagnosisNote for the active ticket's linked M365 record and insert it."""
+        tid = (
+            str(ticket_request.ticket_id).strip()
+            if ticket_request is not None and str(ticket_request.ticket_id).strip()
+            else self._active_ticket_id()
+        )
+        record = self.diagnosis_service.get_latest_record(tid) if tid else None
+        if record is None:
+            self.status_message_requested.emit("No linked M365 diagnostic output for Active Ticket.", 3000)
+            return 0
+
+        req = ticket_request or self._capture_sidebar_ticket_request()
+        if req is None:
+            req = TicketContextRequest(ticket_id=tid, title="", plain_text="")
+        ctx = self._suggester_context_builder.build(req)
+
+        self._diagnosis_request_seq += 1
+        seq = self._diagnosis_request_seq
+
+        if hasattr(self, "btn_insert_diagnosis"):
+            self.btn_insert_diagnosis.setEnabled(False)
+            self.btn_insert_diagnosis.setToolTip("Generating diagnosis note…")
+
+        ollama_client = None
+        if callable(self._ollama_client_factory):
+            try:
+                ollama_client = self._ollama_client_factory()
+            except Exception:
+                ollama_client = None
+        if ollama_client is None:
+            ollama_client = OllamaClient()
+
+        worker = M365DiagnosisWorker(
+            self.diagnosis_service,
+            ctx,
+            record,
+            request_seq=seq,
+            use_ollama=use_ollama,
+            ollama_client=ollama_client,
+        )
+        worker.signals.finished.connect(self._on_diagnosis_ready)
+        worker.signals.failed.connect(self._on_diagnosis_failed)
+        QThreadPool.globalInstance().start(worker)
+        return seq
+
+    def _on_diagnosis_ready(self, ticket_id: str, request_seq: int, note_obj: object) -> None:
+        self._sync_diagnosis_link_ui()
+        if request_seq != self._diagnosis_request_seq:
+            return
+        if isinstance(note_obj, DiagnosisNote):
+            self.insert_diagnosis_note_into_document(ticket_id, note_obj)
+
+    def _on_diagnosis_failed(self, _ticket_id: str, request_seq: int, error: str) -> None:
+        self._sync_diagnosis_link_ui()
+        if request_seq != self._diagnosis_request_seq:
+            return
+        self.status_message_requested.emit(f"Diagnosis note failed: {error}", 4000)
+
+    def insert_diagnosis_note_into_document(self, expected_ticket_id: str, note: DiagnosisNote) -> bool:
+        """Atomically insert DiagnosisNote + triage pill into the matching ticket's shared document."""
+        current_tid = self._active_ticket_id()
+        if (
+            not current_tid
+            or current_tid != str(expected_ticket_id)
+            or not hasattr(self, "ticket_editor")
+            or self.ticket_editor is None
+            or not self.ticket_editor.isEnabled()
+        ):
+            clipboard = QApplication.clipboard()
+            if clipboard is not None:
+                clipboard.setText(note.markdown_block)
+            self.status_message_requested.emit(
+                "Active ticket changed — copied Diagnosis Note to clipboard.", 4000
+            )
+            return False
+
+        doc = self.ticket_editor.document()
+        cursor = (
+            QTextCursor(self.ticket_editor.textCursor())
+            if self.ticket_editor.hasFocus()
+            else QTextCursor(doc)
+        )
+        if not self.ticket_editor.hasFocus():
+            cursor.movePosition(QTextCursor.End)
+
+        cursor.beginEditBlock()
+        try:
+            existing_text = doc.toPlainText()
+            if existing_text.strip() and not cursor.atBlockStart():
+                cursor.insertText("\n\n")
+            elif existing_text.strip() and cursor.position() == len(existing_text):
+                if not existing_text.endswith("\n\n"):
+                    cursor.insertText("\n")
+
+            badge_info = LOG_BADGES.get(note.suggested_pill)
+            if badge_info is not None:
+                badge_html = (
+                    f'<span style="background-color: {badge_info["bg_color"]}; '
+                    f'color: {badge_info["text_color"]}; '
+                    f'border: 1px solid {badge_info["border_color"]}; '
+                    f'border-radius: 3px; padding: 2px 6px; '
+                    f'font-weight: bold; font-size: 11px;">{badge_info["label"]}</span>&nbsp;'
+                )
+                cursor.insertHtml(badge_html)
+
+            cursor.insertText(note.markdown_block)
+            cursor.insertText("\n")
+        finally:
+            cursor.endEditBlock()
+
+        self.ticket_editor.setTextCursor(cursor)
+        engine_label = "Ollama" if note.engine == "ollama" else "Offline Rules"
+        self.status_message_requested.emit(
+            f"Diagnosis inserted via {engine_label} • {note.elapsed_ms} ms", 4000
+        )
+        return True

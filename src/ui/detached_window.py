@@ -4,8 +4,21 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QCloseEvent, QColor, QFont, QGuiApplication, QKeySequence, QPainter, QScreen, QShortcut
+from PySide6.QtCore import QEvent, QPoint, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QCloseEvent,
+    QColor,
+    QFont,
+    QGuiApplication,
+    QKeySequence,
+    QPainter,
+    QScreen,
+    QShortcut,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -26,6 +39,11 @@ from PySide6.QtWidgets import (
 
 from src.core.constants import APP_NAME
 from src.core.editor_performance import compute_telemetry_debounce_ms
+from dataclasses import replace as _dc_replace
+from src.core.iridescent_fx import (
+    VisualEffectsConfig,
+    sanitize_visual_effects_config,
+)
 from src.core.kaomoji_colorizer import (
     KAOMOJI_COLOR_MODE_SEMANTIC,
     normalize_kaomoji_color_mode,
@@ -41,6 +59,17 @@ from src.core.ticket_placement import (
     TicketLocationEntry,
     UNASSIGNED,
 )
+from src.services.ollama_action_service import load_verified_m365_catalog_hints
+from src.services.ollama_client import OllamaClient
+from src.services.quick_tools_ai_service import QuickToolsAiService
+from src.services.m365_diagnosis_service import M365DiagnosisService
+from src.services.similar_tickets_service import SimilarTicketsService
+from src.services.tech_tools_service import TechToolsService
+from src.services.ticket_context_builder import (
+    TicketContext,
+    TicketContextBuilder,
+    TicketContextRequest,
+)
 from src.ui.components.company_directory_page import CompanyDirectoryPage
 from src.ui.components.custom_title_bar import CustomTitleBar
 from src.ui.components.editor import TechPadEditor
@@ -52,8 +81,19 @@ from src.ui.components.glow_effect import (
 )
 from src.ui.components.history_drawer import HistoryDrawer
 from src.ui.components.history_search_page import HistorySearchPage
+from src.ui.components.similar_tickets_worker import (
+    ResolutionRecapWorker,
+    SimilarTicketsWorker,
+)
+from src.ui.components.iridescent_glass_menu import (
+    apply_glass_popups_to_window,
+    is_global_glass_menu_enabled,
+    set_global_glass_menu_enabled,
+)
 from src.ui.components.neon_scrollbar import (
     apply_iridescent_fx_to_window,
+    apply_visual_effects_to_window,
+    get_global_visual_effects_config,
     install_neon_scrollbars,
     is_global_iridescent_fx_enabled,
     stop_iridescent_fx_in_window,
@@ -63,6 +103,7 @@ from src.ui.components.system_tray import get_or_create_app_icon
 from src.ui.components.tab_widget import TechPadTabWidget
 from src.ui.components.toolbar import TechPadToolBar
 from src.ui.dialogs.edit_ticket_dialog import EditTicketDialog
+from src.ui.dialogs.quick_tools_dialog import QuickToolsDialog
 from src.ui.components.window_chrome import (
     FramelessResizeFilter,
     apply_save_status_pill_style,
@@ -332,6 +373,7 @@ class DetachedTicketWindow(QMainWindow):
         execution_coordinator: Optional[M365ExecutionCoordinator] = None,
         get_history_conn: Optional[Callable[[], Any]] = None,
         action_handlers: Optional[dict[str, Callable[..., Any]]] = None,
+        tts_coordinator: Any = None,
     ) -> None:
         # Must stay parent=None with standard Qt.Window flags (no Qt.Tool / Qt.Popup) for Win+Tab
         super().__init__(
@@ -350,7 +392,12 @@ class DetachedTicketWindow(QMainWindow):
         self.resize(1020, 720)
         self.setMinimumSize(660, 400)
         self.setMouseTracking(True)
-        self.setStyleSheet(load_dark_theme_stylesheet())
+        from src.ui.styles.theme_qss import build_app_stylesheet
+
+        init_theme = get_global_visual_effects_config().theme_mode
+        self.setStyleSheet(build_app_stylesheet(init_theme))
+        self._applied_qss_theme: Optional[str] = init_theme
+        self._applied_theme_mode: Optional[str] = None
 
         self._directory_provider = directory_provider
         self._origin_provider = origin_provider
@@ -361,6 +408,9 @@ class DetachedTicketWindow(QMainWindow):
         self._execution_coordinator = execution_coordinator
         self._get_history_conn = get_history_conn
         self._action_handlers: dict[str, Callable[..., Any]] = dict(action_handlers or {})
+        self.tts_coordinator = tts_coordinator
+        self._last_detached_left_tab_id: Optional[int] = None
+        self._last_detached_split_tab_id: Optional[int] = None
         self._active_pane: str = DETACHED_LEFT
         self._kaomoji_color_mode: str = KAOMOJI_COLOR_MODE_SEMANTIC
         self._is_mini_hud: bool = False
@@ -381,6 +431,14 @@ class DetachedTicketWindow(QMainWindow):
         self._telemetry_timer.setSingleShot(True)
         self._telemetry_timer.timeout.connect(self._flush_telemetry_update)
         self._pending_telemetry_editor: Optional[TechPadEditor] = None
+
+        self._similar_request_seq: int = 0
+        self._similar_last_signature: str = ""
+        self._similar_context_builder = TicketContextBuilder(TechToolsService)
+        self._similar_debounce_timer = QTimer(self)
+        self._similar_debounce_timer.setSingleShot(True)
+        self._similar_debounce_timer.setInterval(1200)
+        self._similar_debounce_timer.timeout.connect(self._run_similar_tickets_search)
 
         self._setup_ui()
         self._setup_shortcuts()
@@ -579,6 +637,19 @@ class DetachedTicketWindow(QMainWindow):
         self.btn_dock_back.clicked.connect(self._request_dock_current)
         self.status_bar.addWidget(self.btn_dock_back)
 
+        self.btn_m365_active_ticket = QPushButton("👉")
+        self.btn_m365_active_ticket.setObjectName("btnSecondary")
+        self.btn_m365_active_ticket.setFlat(True)
+        self.btn_m365_active_ticket.setStyleSheet("padding: 2px 6px;")
+        self.btn_m365_active_ticket.setCheckable(True)
+        self.btn_m365_active_ticket.setToolTip("Show or hide the active ticket sidebar")
+        self.btn_m365_active_ticket.setAccessibleName("Toggle active ticket panel")
+        self.btn_m365_active_ticket.setFocusPolicy(Qt.StrongFocus)
+        self.btn_m365_active_ticket.clicked.connect(self._toggle_m365_active_ticket)
+        self.btn_m365_active_ticket.setVisible(False)
+        self.status_bar.addWidget(self.btn_m365_active_ticket)
+        self._wire_m365_active_ticket_button()
+
         (
             self.lbl_save_status,
             self.lbl_telemetry,
@@ -624,7 +695,9 @@ class DetachedTicketWindow(QMainWindow):
 
         # Dynamic gradient backdrop & interactive glass overlay
         self.glass_backdrop = install_glass_backdrop(self)
-        self.apply_iridescent_fx_setting(is_global_iridescent_fx_enabled())
+        self._visual_effects_config: VisualEffectsConfig = get_global_visual_effects_config()
+        self.apply_visual_effects(self._visual_effects_config)
+        self.apply_glass_context_menu_setting(is_global_glass_menu_enabled())
 
     def _setup_shortcuts(self) -> None:
         # Window-scoped shortcuts ONLY (never register global Win32 F8 or QSystemTrayIcon here)
@@ -647,6 +720,10 @@ class DetachedTicketWindow(QMainWindow):
         self._shortcut_history.setContext(Qt.ShortcutContext.WindowShortcut)
         self._shortcut_history_drawer = QShortcut(QKeySequence("Alt+H"), self, self.toggle_history_drawer)
         self._shortcut_history_drawer.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._shortcut_similar_tickets = QShortcut(QKeySequence("Ctrl+Alt+S"), self, self._open_similar_tickets)
+        self._shortcut_similar_tickets.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._shortcut_m365_suggest = QShortcut(QKeySequence("Ctrl+Alt+D"), self, self._open_m365_suggester)
+        self._shortcut_m365_suggest.setContext(Qt.ShortcutContext.WindowShortcut)
         self._shortcut_translate = QShortcut(
             QKeySequence("Ctrl+Alt+T"),
             self,
@@ -659,11 +736,36 @@ class DetachedTicketWindow(QMainWindow):
             lambda: self._invoke_action("send_default_email", self.get_active_editor()),
         )
         self._shortcut_send_email.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._shortcut_next_steps = QShortcut(
+            QKeySequence("Ctrl+Alt+Shift+L"),
+            self,
+            lambda: self._invoke_action("suggest_next_steps", self.get_active_editor(), False),
+        )
+        self._shortcut_next_steps.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._shortcut_pii_scrubber = QShortcut(
+            QKeySequence("Ctrl+Alt+P"),
+            self,
+            lambda: self._invoke_action("pii_scrubber", self.get_active_editor(), False),
+        )
+        self._shortcut_pii_scrubber.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._shortcut_quick_tools = QShortcut(
+            QKeySequence("Ctrl+Alt+Q"),
+            self,
+            self._open_quick_tools,
+        )
+        self._shortcut_quick_tools.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._shortcut_insert_table = QShortcut(
+            QKeySequence("Ctrl+Alt+Shift+T"),
+            self,
+            lambda: self._on_insert_table(3, 3, True),
+        )
+        self._shortcut_insert_table.setContext(Qt.ShortcutContext.WindowShortcut)
 
     def _wire_toolbar_signals(self) -> None:
         self.toolbar.image_requested.connect(self._on_insert_image_file)
         self.toolbar.skeleton_selected.connect(self._on_skeleton_selected)
         self.toolbar.add_template_requested.connect(lambda: self._invoke_action("add_template"))
+        self.toolbar.table_requested.connect(self._on_insert_table)
         self.toolbar.checklist_requested.connect(self._on_insert_checklist)
         self.toolbar.copy_formatted_requested.connect(lambda: self._invoke_action("copy_formatted", self.get_active_editor()))
         self.toolbar.export_note_requested.connect(lambda: self._invoke_action("export_note", self.get_active_editor()))
@@ -685,11 +787,17 @@ class DetachedTicketWindow(QMainWindow):
         self.toolbar.settings_requested.connect(lambda: self._invoke_action("settings"))
         self.toolbar.m365_requested.connect(self.switch_workspace)
         self.toolbar.command_palette_requested.connect(lambda: self._invoke_action("command_palette"))
-        self.toolbar.quick_tools_requested.connect(lambda: self._invoke_action("quick_tools", self.get_active_editor()))
+        self.toolbar.quick_tools_requested.connect(self._open_quick_tools)
         self.toolbar.translate_requested.connect(lambda append_below: self._invoke_action("translate", self.get_active_editor(), append_below))
         self.toolbar.ocr_requested.connect(lambda: self._invoke_action("ocr", self.get_active_editor()))
         self.toolbar.kaomoji_requested.connect(
             lambda alternate_mode: self._invoke_action("kaomoji", self.get_active_editor(), alternate_mode)
+        )
+        self.toolbar.next_steps_requested.connect(
+            lambda offline_only: self._invoke_action("suggest_next_steps", self.get_active_editor(), offline_only)
+        )
+        self.toolbar.pii_scrubber_requested.connect(
+            lambda instant_copy: self._invoke_action("pii_scrubber", self.get_active_editor(), instant_copy)
         )
         self.toolbar.stopwatch.time_updated.connect(self._on_stopwatch_time_updated)
 
@@ -716,7 +824,14 @@ class DetachedTicketWindow(QMainWindow):
         if self.history_drawer is None and self.scratchpad_service is not None:
             self.history_drawer = HistoryDrawer(self.scratchpad_service, self)
             self.history_drawer.restore_requested.connect(self.restore_ticket_requested.emit)
-            self.history_drawer.split_restore_requested.connect(self.restore_ticket_requested.emit)
+            self.history_drawer.split_restore_requested.connect(self.split_restore_ticket_requested.emit)
+            self.history_drawer.similar_mode_activated.connect(
+                lambda: self._schedule_similar_tickets_refresh(force=True)
+            )
+            self.history_drawer.similar_refresh_requested.connect(
+                lambda: self._schedule_similar_tickets_refresh(force=True)
+            )
+            self.history_drawer.recap_requested.connect(self._on_similar_recap_requested)
             self.addDockWidget(Qt.RightDockWidgetArea, self.history_drawer)
             self.resizeDocks([self.history_drawer], [340], Qt.Horizontal)
             self.history_drawer.hide()
@@ -724,8 +839,17 @@ class DetachedTicketWindow(QMainWindow):
             apply_glow_to_inputs([self.history_drawer])
         return self.history_drawer
 
+    def _get_diagnosis_service(self) -> M365DiagnosisService:
+        shared = self._action_handlers.get("m365_diagnosis_service")
+        if isinstance(shared, M365DiagnosisService):
+            return shared
+        if not hasattr(self, "_local_diagnosis_service") or self._local_diagnosis_service is None:
+            self._local_diagnosis_service = M365DiagnosisService()
+        return self._local_diagnosis_service
+
     def _init_m365_workspace(self) -> M365LauncherWidget:
         if self.m365_workspace is None:
+            builder = self._action_handlers.get("build_ollama_client")
             self.m365_workspace = M365LauncherWidget(
                 self.main_stack,
                 company_directory=self.company_directory,
@@ -734,14 +858,28 @@ class DetachedTicketWindow(QMainWindow):
                 image_service=self.image_service,
                 execution_coordinator=self._execution_coordinator,
                 execution_owner=OWNER_DETACHED,
+                ollama_client_factory=builder if callable(builder) else None,
+                diagnosis_service=self._get_diagnosis_service(),
             )
             self.m365_workspace.back_requested.connect(self.show_notes_workspace)
             self.m365_workspace.note_modified.connect(self.note_modified.emit)
             self.m365_workspace.save_requested.connect(self.save_requested.emit)
             self.m365_workspace.status_message_requested.connect(self._on_child_status_message)
+            self.m365_workspace.link_company_to_active_ticket_requested.connect(
+                self._on_m365_link_company_to_active_ticket
+            )
+            self.m365_workspace.open_company_directory_requested.connect(
+                self._open_company_directory_for_company
+            )
+            self._wire_m365_active_ticket_button()
             self.main_stack.addWidget(self.m365_workspace)
             apply_glow_to_buttons([self.m365_workspace])
             apply_glow_to_inputs([self.m365_workspace])
+            apply_glass_popups_to_window(self.m365_workspace)
+            apply_visual_effects_to_window(
+                self.m365_workspace,
+                getattr(self, "_visual_effects_config", get_global_visual_effects_config()),
+            )
         return self.m365_workspace
 
     def _init_history_search_page(self) -> Optional[HistorySearchPage]:
@@ -759,6 +897,11 @@ class DetachedTicketWindow(QMainWindow):
             self.main_stack.addWidget(self.history_search_page)
             apply_glow_to_buttons([self.history_search_page])
             apply_glow_to_inputs([self.history_search_page])
+            apply_glass_popups_to_window(self.history_search_page)
+            apply_visual_effects_to_window(
+                self.history_search_page,
+                getattr(self, "_visual_effects_config", get_global_visual_effects_config()),
+            )
         return self.history_search_page
 
     def _on_child_status_message(self, message: str, timeout_ms: int = 4000) -> None:
@@ -779,16 +922,38 @@ class DetachedTicketWindow(QMainWindow):
         self.lbl_notice_banner.setVisible(False)
         self.lbl_notice_banner.setText("")
 
-    def _keep_status_buttons_visible(self, _msg: str = "") -> None:
-        for btn in (
-            self.btn_status_hud,
-            self.btn_m365,
-            self.btn_toggle_split,
-            self.btn_toggle_drawer,
-            self.btn_companies,
-            self.btn_dock_back,
-        ):
+    def _wire_m365_active_ticket_button(self) -> None:
+        if self.m365_workspace is None or not hasattr(self, "btn_m365_active_ticket"):
+            return
+        if not hasattr(self.m365_workspace, "ticket_panel_toggle"):
+            return
+        if getattr(self, "_m365_active_ticket_btn_wired", False):
+            return
+        self.btn_m365_active_ticket.setChecked(self.m365_workspace.ticket_panel_toggle.isChecked())
+        self.m365_workspace.ticket_panel_toggle.toggled.connect(self.btn_m365_active_ticket.setChecked)
+        self.m365_workspace.btn_active_ticket = self.btn_m365_active_ticket
+        self._m365_active_ticket_btn_wired = True
+
+    def _toggle_m365_active_ticket(self) -> None:
+        """Toggles the Detached M365 active ticket sidebar."""
+        if self.m365_workspace is not None and hasattr(self.m365_workspace, "ticket_panel_toggle"):
+            self.m365_workspace.ticket_panel_toggle.setChecked(self.btn_m365_active_ticket.isChecked())
+
+    def _update_module_status_bar_buttons(self, is_m365: Optional[bool] = None) -> None:
+        """Updates bottom status bar buttons for M365 vs Notes/History/Company Directory modes."""
+        if is_m365 is None:
+            is_m365 = self.is_m365_workspace
+        for btn in (self.btn_status_hud, self.btn_m365, self.btn_toggle_drawer, self.btn_companies, self.btn_dock_back):
             btn.setVisible(True)
+        self.btn_toggle_split.setVisible(not is_m365)
+        if is_m365:
+            self.btn_toggle_drawer.setChecked(False)
+            self.btn_companies.setChecked(False)
+        if hasattr(self, "btn_m365_active_ticket"):
+            self.btn_m365_active_ticket.setVisible(bool(is_m365))
+
+    def _keep_status_buttons_visible(self, _msg: str = "") -> None:
+        self._update_module_status_bar_buttons()
 
     @property
     def active_pane(self) -> str:
@@ -837,6 +1002,7 @@ class DetachedTicketWindow(QMainWindow):
         execution_coordinator: Optional[M365ExecutionCoordinator] = None,
         get_history_conn: Optional[Callable[[], Any]] = None,
         action_handlers: Optional[dict[str, Callable[..., Any]]] = None,
+        tts_coordinator: Any = None,
     ) -> None:
         if directory_provider is not None:
             self._directory_provider = directory_provider
@@ -866,6 +1032,8 @@ class DetachedTicketWindow(QMainWindow):
                 self._init_history_search_page()
         if action_handlers is not None:
             self._action_handlers.update(action_handlers)
+        if tts_coordinator is not None:
+            self.tts_coordinator = tts_coordinator
 
     def _sync_all_editor_widths(self) -> None:
         for tw in (self.tab_widget, self.secondary_tab_widget):
@@ -923,6 +1091,8 @@ class DetachedTicketWindow(QMainWindow):
         self.btn_m365.setAccessibleName("T-Notes")
         self.btn_toggle_drawer.setChecked(False)
         self.btn_companies.setChecked(False)
+        self._update_module_status_bar_buttons(is_m365=True)
+        m365.schedule_suggestions_refresh(force=False)
         return True
 
     def _on_toolbar_history_button_clicked(self) -> None:
@@ -961,6 +1131,7 @@ class DetachedTicketWindow(QMainWindow):
         self.btn_m365.setAccessibleName("M365 Launcher")
         self.btn_toggle_drawer.setChecked(False)
         self.btn_companies.setChecked(False)
+        self._update_module_status_bar_buttons(is_m365=False)
         self._sync_all_editor_widths()
         active_ed = self.get_active_editor()
         self.toolbar.set_active_editor(active_ed)
@@ -1029,6 +1200,7 @@ class DetachedTicketWindow(QMainWindow):
             self.update_telemetry(ticket_ed)
         self.btn_toggle_drawer.setChecked(True)
         self.btn_m365.setText("🪟")
+        self._update_module_status_bar_buttons(is_m365=False)
         self.toolbar.set_history_button_mode(
             "active_ticket",
             checked=page.ticket_panel_toggle.isChecked(),
@@ -1096,11 +1268,14 @@ class DetachedTicketWindow(QMainWindow):
         self.btn_companies.setChecked(True)
         self.btn_toggle_drawer.setChecked(False)
         self.btn_m365.setText("🪟")
+        self._update_module_status_bar_buttons(is_m365=False)
         self.toolbar.set_history_button_mode(
             "active_ticket",
             checked=self.company_directory_page.ticket_panel_toggle.isChecked(),
         )
         self.company_directory_page.refresh_and_focus()
+        if ticket:
+            self.company_directory_page.select_company_for_ticket(ticket)
         return True
 
     def close_company_directory_page(self) -> None:
@@ -1108,7 +1283,22 @@ class DetachedTicketWindow(QMainWindow):
         self.show_notes_workspace()
 
     def _sync_open_page_active_ticket(self) -> None:
-        """Keeps an open History or Company Directory sidebar bound to DetachedTicketWindow's active ticket."""
+        """Keeps an open M365, History, or Company Directory sidebar bound to DetachedTicketWindow's active ticket."""
+        if self.is_m365_workspace and self.m365_workspace is not None:
+            ed = self.get_active_editor()
+            ticket = (
+                self.scratchpad_service.get_ticket(ed.scratchpad_id)
+                if (ed is not None and self.scratchpad_service is not None)
+                else None
+            )
+            self.m365_workspace.set_active_ticket(
+                editor=ed,
+                ticket_data=ticket,
+                scratchpad_service=self.scratchpad_service,
+                image_service=self.image_service,
+                stopwatch=self.toolbar.stopwatch,
+            )
+            return
         if not (self.is_history_search_page or self.is_company_directory_page):
             return
         ed = self.get_active_editor()
@@ -1136,7 +1326,16 @@ class DetachedTicketWindow(QMainWindow):
             self.toolbar.update_format_states(ticket_ed.currentCharFormat())
             self.update_telemetry(ticket_ed)
 
-    def _assign_company_to_active_ticket(self, company_name: str) -> None:
+    def _on_m365_link_company_to_active_ticket(self, company_id: str, company_name: str) -> None:
+        """Links a company selected/suggested inside Detached M365 Launcher to the detached active ticket."""
+        self._assign_company_to_active_ticket(company_name, company_id=company_id or None)
+
+    def _assign_company_to_active_ticket(
+        self,
+        company_name: str,
+        *,
+        company_id: Optional[str] = None,
+    ) -> None:
         """Assigns selected Company Directory client to DetachedTicketWindow's active ticket."""
         editor = self.get_active_editor()
         if editor is None or self.scratchpad_service is None:
@@ -1152,11 +1351,19 @@ class DetachedTicketWindow(QMainWindow):
         ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) or {}
         t_num = ticket.get("ticket_number", "")
         title = ticket.get("title", "")
+        matched = None
+        if self.company_service is not None:
+            if company_id:
+                matched = self.company_service.get_company(company_id)
+            if matched is None and company_name:
+                matched = self.company_service.get_company_by_name(company_name)
+        canonical_name = matched["display_name"] if matched is not None else company_name
         self.scratchpad_service.update_metadata(
             scratchpad_id=editor.scratchpad_id,
             ticket_number=t_num,
-            client_name=company_name,
+            client_name=canonical_name,
             title=title,
+            company_id=matched["company_id"] if matched is not None else None,
         )
         elapsed = (
             self.toolbar.stopwatch.elapsed_seconds
@@ -1166,16 +1373,18 @@ class DetachedTicketWindow(QMainWindow):
         tw.update_tab_title(
             index=idx,
             ticket_number=t_num,
-            client_name=company_name,
+            client_name=canonical_name,
             title=title,
             elapsed_seconds=elapsed,
         )
         updated_ticket = (
             self.scratchpad_service.get_ticket(editor.scratchpad_id)
             or {
+                "id": editor.scratchpad_id,
                 "ticket_number": t_num,
-                "client_name": company_name,
+                "client_name": canonical_name,
                 "title": title,
+                "company_id": matched["company_id"] if matched is not None else None,
             }
         )
         self.update_header_for_current()
@@ -1183,8 +1392,12 @@ class DetachedTicketWindow(QMainWindow):
         self.company_directory_page.refresh_list(preserve_selection=True)
         if self.is_history_search_page and self.history_search_page is not None:
             self.history_search_page.refresh_active_ticket_metadata(updated_ticket)
+        if self.m365_workspace is not None and self.is_m365_workspace:
+            if hasattr(self.m365_workspace, "ticket_sidebar"):
+                self.m365_workspace.ticket_sidebar.refresh_metadata(updated_ticket)
+            self.m365_workspace.sync_company_from_active_ticket(updated_ticket)
         if hasattr(self, "status_bar"):
-            self.status_bar.showMessage(f"✓ Set active ticket client to '{company_name}'", 3500)
+            self.status_bar.showMessage(f"✓ Set active ticket client to '{canonical_name}'", 3500)
 
     def _open_m365_for_company(self, company_id: str) -> None:
         """Navigates from Detached Company Directory to M365 Launcher with company pre-selected."""
@@ -1221,26 +1434,72 @@ class DetachedTicketWindow(QMainWindow):
         self.close_company_directory_page()
         self.split_restore_ticket_requested.emit(scratchpad_id)
 
+    def _open_summary_formatter_dialog(
+        self,
+        _auto_trigger_handoff: bool = False,
+        *,
+        target_editor: Optional[TechPadEditor] = None,
+    ) -> None:
+        """Opens SummaryFormatterDialog scoped to the detached window's active editor."""
+        self._invoke_action("summary_dialog", target_editor or self.get_active_editor())
+
+    def _refresh_open_ticket_metadata_from_db(self) -> None:
+        """Refreshes open detached tab titles and header readout after company renames."""
+        if self.scratchpad_service is None:
+            return
+        for tw in (self.tab_widget, self.secondary_tab_widget):
+            for i in range(tw.count()):
+                ed = tw.get_editor_at(i)
+                if ed is None:
+                    continue
+                ticket = self.scratchpad_service.get_ticket(ed.scratchpad_id)
+                if not ticket:
+                    continue
+                elapsed = (
+                    self.toolbar.stopwatch.elapsed_seconds
+                    if self.toolbar.stopwatch.current_scratchpad_id == ed.scratchpad_id
+                    else (ticket.get("elapsed_seconds", 0) or 0)
+                )
+                tw.update_tab_title(
+                    index=i,
+                    ticket_number=ticket.get("ticket_number", ""),
+                    client_name=ticket.get("client_name", ""),
+                    title=ticket.get("title", ""),
+                    elapsed_seconds=elapsed,
+                )
+        self.update_header_for_current()
+
     def _edit_tab_metadata(self, tw: TechPadTabWidget, index: int) -> None:
         """Opens EditTicketDialog for a detached tab and updates tab + status readout."""
         editor = tw.get_editor_at(index)
         if editor is None or self.scratchpad_service is None:
             return
         ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) or {}
+        builder = self._action_handlers.get("build_ollama_client")
+        ollama_client = builder() if callable(builder) else None
         dlg = EditTicketDialog(
             ticket_number=ticket.get("ticket_number", ""),
             client_name=ticket.get("client_name", ""),
             title=ticket.get("title", ""),
             parent=self,
+            company_id=ticket.get("company_id"),
             company_service=self.company_service,
+            tab_color=tw.get_tab_color(index).name(),
+            note_text=editor.toPlainText(),
+            ollama_client=ollama_client,
         )
         if dlg.exec():
             data = dlg.get_data()
+            if dlg.selected_tab_color:
+                tw.set_tab_color(editor.scratchpad_id, dlg.selected_tab_color)
+            if dlg.triage_pill_to_insert:
+                editor.insert_triage_badge(dlg.triage_pill_to_insert)
             self.scratchpad_service.update_metadata(
                 scratchpad_id=editor.scratchpad_id,
                 ticket_number=data["ticket_number"],
                 client_name=data["client_name"],
                 title=data["title"],
+                company_id=data.get("company_id"),
             )
             elapsed = (
                 self.toolbar.stopwatch.elapsed_seconds
@@ -1254,7 +1513,22 @@ class DetachedTicketWindow(QMainWindow):
                 title=data["title"],
                 elapsed_seconds=elapsed,
             )
+            updated_ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) or {
+                "ticket_number": data["ticket_number"],
+                "client_name": data["client_name"],
+                "company_id": data.get("company_id"),
+                "title": data["title"],
+            }
             self.update_header_for_current()
+            if hasattr(self, "company_directory_page"):
+                self.company_directory_page.refresh_active_ticket_metadata(updated_ticket)
+                if self.is_company_directory_page:
+                    self.company_directory_page.refresh_list(preserve_selection=True)
+            if (
+                self.m365_workspace is not None
+                and getattr(self.m365_workspace, "_active_editor", None) is editor
+            ):
+                self.m365_workspace.sync_company_from_active_ticket(updated_ticket)
 
     def toggle_history_drawer(self) -> None:
         if self.is_history_search_page:
@@ -1275,10 +1549,296 @@ class DetachedTicketWindow(QMainWindow):
         if drawer is None:
             return
         if drawer.isVisible():
+            self._similar_debounce_timer.stop()
             drawer.hide()
         else:
             drawer.refresh_list()
             drawer.show()
+            if drawer.is_similar_mode:
+                self._schedule_similar_tickets_refresh(force=True)
+
+    def _build_similar_tickets_service(self) -> SimilarTicketsService:
+        builder = self._action_handlers.get("build_ollama_client")
+        ollama = builder() if callable(builder) else OllamaClient()
+        embed_getter = self._action_handlers.get("get_embed_model")
+        embed_model = (embed_getter() if callable(embed_getter) else "") or "qwen3-embedding:0.6b"
+        return SimilarTicketsService(
+            self.scratchpad_service,
+            ollama,
+            embed_model=embed_model,
+        )
+
+    def _capture_active_ticket_request(self) -> Optional[TicketContextRequest]:
+        editor = self.get_active_editor()
+        if editor is None:
+            return None
+        doc = editor.document()
+        plain_text = doc.toPlainText() if doc is not None else ""
+        cursor = editor.textCursor()
+        start = cursor.selectionStart()
+        end = cursor.selectionEnd()
+        selection_text = plain_text[start:end] if end > start else ""
+        ticket = self.scratchpad_service.get_ticket(editor.scratchpad_id) if self.scratchpad_service else {}
+        ticket = ticket or {}
+        title = " — ".join(
+            part
+            for part in (
+                str(ticket.get("ticket_number", "") or "").strip(),
+                str(ticket.get("client_name", "") or "").strip(),
+                str(ticket.get("title", "") or "").strip(),
+            )
+            if part
+        )
+        elapsed_seconds = int(ticket.get("elapsed_seconds") or 0)
+        if self.toolbar.stopwatch.current_scratchpad_id == editor.scratchpad_id:
+            elapsed_seconds = max(elapsed_seconds, int(self.toolbar.stopwatch.elapsed_seconds))
+        ticket_id_str = str(editor.scratchpad_id)
+        last_m365_summary = self._get_diagnosis_service().get_latest_summary(ticket_id_str)
+        return TicketContextRequest(
+            ticket_id=ticket_id_str,
+            title=title,
+            plain_text=plain_text,
+            selection_text=selection_text,
+            selection_start=start,
+            selection_end=end,
+            elapsed_seconds=elapsed_seconds,
+            last_m365_summary=last_m365_summary,
+        )
+
+    def _resolve_quick_tools_editor(
+        self,
+        target_editor: Optional[TechPadEditor] = None,
+    ) -> Optional[TechPadEditor]:
+        if target_editor is not None:
+            return target_editor
+        focus_w = QApplication.focusWidget()
+        if isinstance(focus_w, TechPadEditor) and focus_w.window() is self:
+            return focus_w
+        if focus_w is not None and isinstance(focus_w.parent(), TechPadEditor) and focus_w.window() is self:
+            return focus_w.parent()
+        if self.is_m365_workspace and self.m365_workspace is not None and getattr(self.m365_workspace, "ticket_editor", None) is not None:
+            return self.m365_workspace.ticket_editor
+        if self.is_history_search_page and self.history_search_page is not None and getattr(self.history_search_page, "ticket_editor", None) is not None:
+            return self.history_search_page.ticket_editor
+        if self.is_company_directory_page and getattr(self.company_directory_page, "ticket_editor", None) is not None:
+            return self.company_directory_page.ticket_editor
+        return self.get_active_editor()
+
+    def _send_extracted_entity_to_m365(self, upn: str = "", object_id: str = "") -> None:
+        """Populates DetachedTicketWindow's M365 Workspace target UPN/GUID from extracted note entities."""
+        if not self.show_m365_workspace() or self.m365_workspace is None:
+            return
+        panel = self.m365_workspace.company_panel
+        if upn:
+            panel.target_upn.setText(upn)
+        if object_id:
+            panel.target_object_id.setText(object_id)
+        self.m365_workspace.context_service.set_target(
+            panel.target_upn.text(),
+            panel.target_object_id.text(),
+        )
+        summary = upn or object_id
+        if summary and hasattr(self, "status_bar"):
+            self.status_bar.showMessage(f"☁️ Sent M365 target '{summary}' to workspace.", 3500)
+
+    def _open_company_directory_for_company(self, company_id: str) -> None:
+        """Opens DetachedTicketWindow's Company Directory page pre-selected to company_id."""
+        if self.open_company_directory_page() and hasattr(self, "company_directory_page"):
+            self.company_directory_page.select_company_by_id(company_id)
+
+    def _open_quick_tools(
+        self,
+        *,
+        target_editor: Optional[TechPadEditor] = None,
+        show_modal: bool = True,
+    ) -> QuickToolsDialog:
+        """Opens 2-Tab Smart Entity Extractor & Tech Quick-Tools modal for DetachedTicketWindow."""
+        editor = self._resolve_quick_tools_editor(target_editor)
+        text = editor.toPlainText().replace("\u2029", "\n") if editor else ""
+
+        def _insert_into_note(value: str) -> None:
+            active = editor or self._resolve_quick_tools_editor(target_editor)
+            if active is None:
+                return
+            plain_fmt = QTextCharFormat()
+            plain_fmt.setAnchor(False)
+            plain_fmt.setAnchorHref("")
+            plain_fmt.setFontUnderline(False)
+            plain_fmt.clearForeground()
+            plain_fmt.setForeground(QColor("#cccccc"))
+            cursor = active.textCursor()
+            cursor.beginEditBlock()
+            try:
+                cursor.setCharFormat(plain_fmt)
+                cursor.insertText(value, plain_fmt)
+            finally:
+                cursor.endEditBlock()
+            active.setTextCursor(cursor)
+            active.setCurrentCharFormat(plain_fmt)
+            active.setFocus()
+
+        builder = self._action_handlers.get("build_ollama_client")
+        ollama = builder() if callable(builder) else OllamaClient()
+        m365_hints = load_verified_m365_catalog_hints(
+            getattr(getattr(self, "m365_workspace", None), "catalog_service", None)
+        )
+        dlg = QuickToolsDialog(
+            note_text=text,
+            on_insert_text=_insert_into_note if editor is not None else None,
+            on_send_to_m365=self._send_extracted_entity_to_m365,
+            ai_service=QuickToolsAiService(ollama, model=ollama.model),
+            m365_catalog_hints=m365_hints,
+            company_service=self.company_service,
+            on_assign_company=self._assign_company_to_active_ticket,
+            on_open_company_directory=self._open_company_directory_for_company,
+            on_open_m365_company=self._open_m365_for_company,
+            parent=self,
+        )
+        if show_modal:
+            dlg.exec()
+        else:
+            dlg.show()
+        return dlg
+
+    def _insert_m365_diagnosis_note(self) -> None:
+        """Triggers 1-click M365 Diagnosis Note insertion for the detached active ticket."""
+        req = self._capture_active_ticket_request()
+        if req is None or not self.show_m365_workspace() or self.m365_workspace is None:
+            return
+        self.m365_workspace.trigger_insert_diagnosis_note(use_ollama=True, ticket_request=req)
+
+    def _open_translation_dialog(self) -> None:
+        """Context-menu entry point delegating to FR-to-EN selection translation."""
+        self._invoke_action("translate", self.get_active_editor(), False)
+
+    def _open_m365_suggester(self) -> None:
+        """Snapshot active detached ticket, open M365 Launcher, and suggest diagnostics."""
+        req = self._capture_active_ticket_request()
+        if not self.show_m365_workspace() or self.m365_workspace is None:
+            return
+        self.m365_workspace.trigger_suggestions_for_request(req, force=True)
+
+    def _on_screenshot_ocr_indexed(self, scratchpad_id: int, image_name: str) -> None:
+        """Schedules optional CPU embedding refresh and notifies technician in DetachedTicketWindow."""
+        sched = self._action_handlers.get("schedule_embedding_index")
+        if callable(sched):
+            sched()
+        if getattr(self, "status_bar", None) is not None:
+            self.status_bar.showMessage(
+                "Saved screenshot OCR to FTS5 History Search (Ctrl+Shift+F & Alt+H)",
+                4000,
+            )
+
+    def _open_similar_tickets(self) -> None:
+        """Opens DetachedTicketWindow's right-side History drawer directly to 🧭 Similar."""
+        if self.is_m365_workspace or self.is_history_search_page or self.is_company_directory_page:
+            self.show_notes_workspace()
+        self._right_pane_was_visible = False
+        drawer = self._init_history_drawer()
+        if drawer is None:
+            return
+        drawer.show()
+        drawer.set_mode("similar")
+        self._schedule_similar_tickets_refresh(force=True)
+
+    def _schedule_similar_tickets_refresh(self, *, force: bool = False) -> None:
+        if (
+            self.history_drawer is None
+            or not self.history_drawer.isVisible()
+            or not self.history_drawer.is_similar_mode
+        ):
+            self._similar_debounce_timer.stop()
+            return
+        if force:
+            self._similar_debounce_timer.stop()
+            self._run_similar_tickets_search(force=True)
+        else:
+            self._similar_debounce_timer.start(1200)
+
+    def _run_similar_tickets_search(self, *, force: bool = False) -> None:
+        if (
+            self.history_drawer is None
+            or not self.history_drawer.isVisible()
+            or not self.history_drawer.is_similar_mode
+        ):
+            return
+        req = self._capture_active_ticket_request()
+        if req is None:
+            self._similar_request_seq += 1
+            self._similar_last_signature = ""
+            self.history_drawer.render_similar_matches([])
+            return
+        ctx = self._similar_context_builder.build(req)
+        svc = self._build_similar_tickets_service()
+        sig = svc.compute_signature(ctx)
+        if not force and sig == self._similar_last_signature:
+            return
+        self._similar_request_seq += 1
+        seq = self._similar_request_seq
+        self._similar_last_signature = sig
+        self.history_drawer.set_similar_loading(True)
+        worker = SimilarTicketsWorker(svc, ctx, request_seq=seq, signature=sig, limit=5, use_semantic=True)
+        worker.signals.finished.connect(self._on_similar_tickets_ready)
+        worker.signals.failed.connect(self._on_similar_tickets_failed)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_similar_tickets_ready(self, request_seq: int, _signature: str, matches: list) -> None:
+        if request_seq != self._similar_request_seq:
+            return
+        if self.history_drawer is not None:
+            self.history_drawer.render_similar_matches(matches)
+
+    def _on_similar_tickets_failed(self, request_seq: int, _signature: str, _err: str) -> None:
+        if request_seq != self._similar_request_seq:
+            return
+        if self.history_drawer is not None:
+            self.history_drawer.render_similar_matches([])
+
+    def _on_similar_recap_requested(self, ticket_id: str, past_title: str) -> None:
+        if self.history_drawer is None or self.scratchpad_service is None:
+            return
+        try:
+            tid_int = int(ticket_id)
+        except (TypeError, ValueError):
+            return
+        ticket = self.scratchpad_service.get_ticket(tid_int)
+        if not ticket:
+            self.history_drawer.set_card_recap(ticket_id, "Ticket body unavailable.", "offline_extract")
+            return
+        doc = QTextDocument()
+        doc.setHtml(ticket.get("content_html", "") or "")
+        past_plain_text = doc.toPlainText()
+        req = self._capture_active_ticket_request()
+        ctx = (
+            self._similar_context_builder.build(req)
+            if req is not None
+            else TicketContext(
+                ticket_id="",
+                title="",
+                clean_text="",
+                selection_text="",
+                selection_start=0,
+                selection_end=0,
+            )
+        )
+        worker = ResolutionRecapWorker(
+            self._build_similar_tickets_service(),
+            ctx,
+            ticket_id=ticket_id,
+            past_title=past_title or ticket.get("title", ""),
+            past_plain_text=past_plain_text,
+        )
+        worker.signals.finished.connect(self._on_similar_recap_ready)
+        worker.signals.failed.connect(self._on_similar_recap_failed)
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_similar_recap_ready(self, ticket_id: str, summary_text: str, engine: str) -> None:
+        if self.history_drawer is not None:
+            self.history_drawer.set_card_recap(ticket_id, summary_text, engine)
+
+    def _on_similar_recap_failed(self, ticket_id: str, err: str) -> None:
+        if self.history_drawer is not None:
+            self.history_drawer.set_card_recap(ticket_id, f"Recap unavailable: {err}", "offline_extract")
 
     def _on_insert_image_file(self) -> None:
         editor = self.get_active_editor()
@@ -1316,6 +1876,17 @@ class DetachedTicketWindow(QMainWindow):
         editor = self.get_active_editor()
         if editor is not None:
             editor.insert_checklist_item()
+
+    def _on_insert_table(
+        self,
+        rows: int = 3,
+        cols: int = 3,
+        has_header: bool = True,
+    ) -> None:
+        editor = self.get_active_editor()
+        if editor is not None:
+            editor.insert_table(rows, cols, has_header=has_header)
+            editor.setFocus()
 
     def _on_find_requested(self) -> None:
         editor = self.get_active_editor()
@@ -1528,6 +2099,12 @@ class DetachedTicketWindow(QMainWindow):
             editor.currentCharFormatChanged.connect(self._schedule_toolbar_format_sync)
             editor.selectionChanged.connect(self._schedule_toolbar_format_sync)
             editor.cursorPositionChanged.connect(self._schedule_toolbar_format_sync)
+            editor.content_modified.connect(self._on_detached_editor_modified)
+
+    def _on_detached_editor_modified(self, scratchpad_id: int) -> None:
+        ed = self.get_active_editor()
+        if ed is not None and ed.scratchpad_id == scratchpad_id:
+            self._schedule_similar_tickets_refresh()
 
     def _on_detached_editor_focused(self, scratchpad_id: int) -> None:
         for slot, tw in ((DETACHED_SPLIT, self.secondary_tab_widget), (DETACHED_LEFT, self.tab_widget)):
@@ -1542,6 +2119,18 @@ class DetachedTicketWindow(QMainWindow):
             pane_slot = DETACHED_LEFT
         self._active_pane = pane_slot
         ed = self.get_active_editor()
+        new_id = ed.scratchpad_id if ed is not None else None
+        if self.tts_coordinator is not None:
+            if pane_slot == DETACHED_SPLIT:
+                prev_id = self._last_detached_split_tab_id
+                if prev_id is not None and prev_id != new_id:
+                    self.tts_coordinator.on_tab_deactivated(prev_id)
+                self._last_detached_split_tab_id = new_id
+            else:
+                prev_id = self._last_detached_left_tab_id
+                if prev_id is not None and prev_id != new_id:
+                    self.tts_coordinator.on_tab_deactivated(prev_id)
+                self._last_detached_left_tab_id = new_id
         if self.is_history_search_page or self.is_company_directory_page:
             self._sync_open_page_active_ticket()
         else:
@@ -1552,24 +2141,34 @@ class DetachedTicketWindow(QMainWindow):
             self._sync_stopwatch_to_editor(ed)
             if not (self.is_history_search_page or self.is_company_directory_page):
                 self.toolbar.update_format_states(ed.currentCharFormat())
+            if self.tts_coordinator is not None:
+                self.tts_coordinator.on_tab_activated(ed.scratchpad_id, ed)
             self.active_ticket_changed.emit(ed.scratchpad_id)
+            self._schedule_similar_tickets_refresh()
 
     def add_detached_editor(self, ticket: dict, editor: TechPadEditor) -> int:
         """Transfers an existing live TechPadEditor tab into Detached Left (right pane)."""
+        if self.tts_coordinator is not None:
+            editor.set_tts_coordinator(self.tts_coordinator)
         idx = self.tab_widget.add_ticket_tab(ticket, editor)
         self._wire_editor_focus_pane(editor, DETACHED_LEFT)
         self.tab_widget.setCurrentIndex(idx)
         self._active_pane = DETACHED_LEFT
+        self._last_detached_left_tab_id = editor.scratchpad_id
         editor.sync_document_width()
         editor.setFocus()
         self.toolbar.set_active_editor(editor)
         self._sync_stopwatch_to_editor(editor, ticket=ticket)
         self.update_header_for_current()
         self._sync_open_page_active_ticket()
+        if self.tts_coordinator is not None:
+            self.tts_coordinator.on_tab_activated(editor.scratchpad_id, editor)
         return idx
 
     def add_detached_split_editor(self, ticket: dict, editor: TechPadEditor) -> int:
         """Transfers an existing live TechPadEditor tab into Detached Split (left pane) and shows it."""
+        if self.tts_coordinator is not None:
+            editor.set_tts_coordinator(self.tts_coordinator)
         idx = self.secondary_tab_widget.add_ticket_tab(ticket, editor)
         self._wire_editor_focus_pane(editor, DETACHED_SPLIT)
         self.secondary_tab_widget.setCurrentIndex(idx)
@@ -1578,12 +2177,15 @@ class DetachedTicketWindow(QMainWindow):
         total_w = max(660, self.workspace_splitter.width() or self.width())
         self.workspace_splitter.setSizes([total_w // 2, total_w - (total_w // 2)])
         self._active_pane = DETACHED_SPLIT
+        self._last_detached_split_tab_id = editor.scratchpad_id
         editor.sync_document_width()
         editor.setFocus()
         self.toolbar.set_active_editor(editor)
         self._sync_stopwatch_to_editor(editor, ticket=ticket)
         self.update_header_for_current()
         self._sync_open_page_active_ticket()
+        if self.tts_coordinator is not None:
+            self.tts_coordinator.on_tab_activated(editor.scratchpad_id, editor)
         return idx
 
     def take_editor(self, scratchpad_id: int) -> Optional[TechPadEditor]:
@@ -1753,9 +2355,80 @@ class DetachedTicketWindow(QMainWindow):
             self.glass_backdrop.paint_backdrop(painter, self.rect())
             painter.end()
 
+    def get_visual_effects_config(self) -> VisualEffectsConfig:
+        """Returns the active VisualEffectsConfig for DetachedTicketWindow."""
+        return getattr(self, "_visual_effects_config", get_global_visual_effects_config())
+
+    def apply_theme_and_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies theme stylesheet and VisualEffectsConfig live across all DetachedTicketWindow widgets."""
+        if getattr(self, "_applying_theme_and_effects", False):
+            return
+        self._applying_theme_and_effects = True
+        try:
+            from src.core.theme_tokens import get_theme_tokens
+            from src.ui.components.window_chrome import apply_status_bar_pills_theme
+            from src.ui.styles.theme_qss import build_app_stylesheet, build_inline_picker_stylesheet
+
+            sanitized = sanitize_visual_effects_config(config)
+            theme_changed = getattr(self, "_applied_theme_mode", None) != sanitized.theme_mode
+
+            self._visual_effects_config = sanitized
+            self._theme_mode = sanitized.theme_mode
+            self._kaomoji_color_mode = sanitized.kaomoji_color_mode
+
+            if getattr(self, "_applied_qss_theme", None) != sanitized.theme_mode or not self.styleSheet():
+                self.setStyleSheet(build_app_stylesheet(sanitized.theme_mode))
+                self._applied_qss_theme = sanitized.theme_mode
+
+            apply_visual_effects_to_window(self, sanitized, apply_theme=theme_changed)
+
+            if theme_changed:
+                t = get_theme_tokens(sanitized.theme_mode)
+                if all(
+                    hasattr(self, attr)
+                    for attr in ("lbl_save_status", "lbl_telemetry", "btn_related_history", "lbl_active_info")
+                ):
+                    apply_status_bar_pills_theme(
+                        self.lbl_save_status,
+                        self.lbl_telemetry,
+                        self.btn_related_history,
+                        self.lbl_active_info,
+                        sanitized.theme_mode,
+                    )
+                if hasattr(self, "lbl_notice_banner"):
+                    self.lbl_notice_banner.setStyleSheet(
+                        f"background-color: {t.info_bg}; color: {t.info_text}; "
+                        f"border-bottom: 1px solid {t.info_border}; padding: 4px 10px; font-weight: 600;"
+                    )
+                if hasattr(self, "ticket_picker_panel") and self.ticket_picker_panel is not None:
+                    self.ticket_picker_panel.setStyleSheet(build_inline_picker_stylesheet(sanitized.theme_mode))
+
+            self._applied_theme_mode = sanitized.theme_mode
+        finally:
+            self._applying_theme_and_effects = False
+
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies granular VisualEffectsConfig live across all DetachedTicketWindow widgets."""
+        self.apply_theme_and_effects(config)
+
     def apply_iridescent_fx_setting(self, enabled: bool) -> None:
-        """Applies iridescent caret & scrollbar preference across all DetachedTicketWindow widgets."""
-        apply_iridescent_fx_to_window(self, bool(enabled))
+        """Applies iridescent caret, sparks & scrollbar preference across DetachedTicketWindow."""
+        flag = bool(enabled)
+        curr_cfg = getattr(self, "_visual_effects_config", get_global_visual_effects_config())
+        self.apply_visual_effects(
+            _dc_replace(
+                curr_cfg,
+                iridescent_caret_enabled=flag,
+                typing_sparks_enabled=flag,
+                iridescent_scrollbars_enabled=flag,
+            )
+        )
+
+    def apply_glass_context_menu_setting(self, enabled: bool) -> None:
+        """Applies animated translucent glass context menu preference to DetachedTicketWindow."""
+        self._glass_context_menu_enabled = bool(enabled)
+        set_global_glass_menu_enabled(self._glass_context_menu_enabled)
+        apply_glass_popups_to_window(self)
 
     def get_kaomoji_color_mode(self) -> str:
         """Returns the current Kaomoji color mode ('semantic' or 'gradient') for DetachedTicketWindow."""
@@ -1789,6 +2462,8 @@ class DetachedTicketWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Closing the detached window flushes stopwatch/M365/History and docks every ticket back."""
+        if self.tts_coordinator is not None:
+            self.tts_coordinator.pause_for_window(self)
         stop_iridescent_fx_in_window(self)
         self.toolbar.stopwatch.save_current_state()
         self.toolbar.stopwatch.pause_timer()

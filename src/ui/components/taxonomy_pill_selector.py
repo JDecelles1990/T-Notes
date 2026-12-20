@@ -12,12 +12,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QLayoutItem,
-    QMenu,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
+from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
 
 from src.database.history_fts import (
     assign_ticket_taxonomy,
@@ -392,9 +392,12 @@ class TaxonomyPillSelector(QWidget):
         node = self._nodes_by_slug.get(slug)
         if btn is None or node is None or not node.get("is_custom"):
             return
-        menu = QMenu(btn)
+        menu = IridescentGlassMenu(parent=btn)
         act_delete = menu.addAction(f"Delete Custom Tag '{node.get('label', slug)}'")
-        chosen = menu.exec(btn.mapToGlobal(pos))
+        try:
+            chosen = menu.exec(btn.mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
         if chosen is act_delete:
             self.custom_tag_delete_requested.emit(slug)
 

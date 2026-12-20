@@ -6,11 +6,12 @@ from uuid import uuid4
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QLabel,
-    QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
 from src.services.m365_company_service import Administrator, Company, CLOUDS
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
 
 
 def label(parent, value=""):
@@ -54,9 +55,19 @@ class ProfileDialog(QDialog):
         super().__init__(parent)
         is_persisted_store = hasattr(directory, "export_to_file") and not getattr(directory, "is_synthetic_preview", False)
         suffix = "techpad.db" if is_persisted_store else "session only"
-        self.setWindowTitle(f"Edit Company — {suffix}" if company else f"Add Company — {suffix}")
+        title_text = f"Edit Company — {suffix}" if company else f"Add Company — {suffix}"
+        self.setWindowTitle(title_text)
+        self.setMinimumWidth(490)
         self.directory, self.original, self.result_company = directory, company, None
-        layout = QFormLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 16)
+        root.setSpacing(10)
+        hdr = QLabel(f"🏢 {title_text}", self)
+        hdr.setObjectName("HeaderTitle")
+        hdr.setStyleSheet("font-size: 12pt; font-weight: 800; color: #67e8f9;")
+        root.addWidget(hdr)
+        layout = QFormLayout()
+        layout.setSpacing(9)
         self.fields = {}
         for key, caption, limit in (("display_name", "Company name", 128), ("tenant_id", "Tenant UUID", 36),
                                     ("primary_domain", "Primary domain", 253)):
@@ -82,13 +93,21 @@ class ProfileDialog(QDialog):
         if company:
             self.cloud.setCurrentText(company.preferred_cloud)
         layout.addRow("Preferred cloud", self.cloud)
-        layout.addRow(label(self, "Domain metadata is an unverified local hint. Never enter passwords, tokens or credentials."))
+        hint_lbl = label(self, "Domain metadata is an unverified local hint. Never enter passwords, tokens or credentials.")
+        hint_lbl.setStyleSheet("color: #94a3b8; font-size: 8.5pt;")
+        layout.addRow(hint_lbl)
         self.error = label(self)
+        self.error.setObjectName("lblValidationError")
+        self.error.setStyleSheet("color: #fca5a5; font-weight: 600;")
         layout.addRow(self.error)
+        root.addLayout(layout)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel, self)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
-        layout.addRow(buttons)
+        root.addWidget(buttons)
+        from src.ui.components.iridescent_glass_menu import apply_glass_popups_to_window
+        apply_glass_popups_to_window(self)
+        install_cyber_popup_chrome(self, icon="🏢")
 
     def _save(self):
         try:
@@ -109,10 +128,20 @@ class AdministratorDialog(QDialog):
         super().__init__(parent)
         is_persisted_store = hasattr(directory, "export_to_file") and not getattr(directory, "is_synthetic_preview", False)
         suffix = "techpad.db" if is_persisted_store else "session only"
-        self.setWindowTitle(f"Administrator metadata — {suffix}")
+        title_text = f"Administrator metadata — {suffix}"
+        self.setWindowTitle(title_text)
+        self.setMinimumWidth(440)
         self.directory, self.company_id, self.original = directory, company_id, administrator
         self.result_administrator = None
-        layout = QFormLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 16)
+        root.setSpacing(10)
+        hdr = QLabel(f"👤 {title_text}", self)
+        hdr.setObjectName("HeaderTitle")
+        hdr.setStyleSheet("font-size: 11.5pt; font-weight: 800; color: #67e8f9;")
+        root.addWidget(hdr)
+        layout = QFormLayout()
+        layout.setSpacing(9)
         self.upn = entry(self, "Administrator email / UPN", "admin@example.invalid")
         self.display_label = entry(self, "Administrator label", "Optional label; grants no permissions", 128)
         if administrator:
@@ -121,11 +150,17 @@ class AdministratorDialog(QDialog):
         layout.addRow("Administrator UPN", self.upn)
         layout.addRow("Display label", self.display_label)
         self.error = label(self)
+        self.error.setObjectName("lblValidationError")
+        self.error.setStyleSheet("color: #fca5a5; font-weight: 600;")
         layout.addRow(self.error)
+        root.addLayout(layout)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel, self)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
-        layout.addRow(buttons)
+        root.addWidget(buttons)
+        from src.ui.components.iridescent_glass_menu import apply_glass_popups_to_window
+        apply_glass_popups_to_window(self)
+        install_cyber_popup_chrome(self, icon="👤")
 
     def _save(self):
         try:
@@ -141,6 +176,8 @@ class CompanyContextPanel(QWidget):
     """Two group contents sharing one service, without owning Notes or a worker."""
 
     companies_modified = Signal()
+    company_selection_changed = Signal(object)
+    target_manually_edited = Signal()
 
     def __init__(self, context, company_group, identity_group):
         super().__init__(company_group)
@@ -209,6 +246,21 @@ class CompanyContextPanel(QWidget):
         self.verified_identity = label(identity, "Verified tenant: none. Authenticated administrator: none.")
         self.verified_identity.setMinimumHeight(self.verified_identity.fontMetrics().lineSpacing() * 2)
         auth.addWidget(self.verified_identity)
+        self.target_candidates_widget = QWidget(identity)
+        self.target_candidates_widget.setObjectName("m365TargetCandidatesBar")
+        candidates_row = QHBoxLayout(self.target_candidates_widget)
+        candidates_row.setContentsMargins(0, 0, 0, 0)
+        candidates_row.setSpacing(4)
+        self.lbl_target_candidates = QLabel("Ticket targets:", self.target_candidates_widget)
+        self.lbl_target_candidates.setStyleSheet("color: #9cdcfe; font-size: 8.5pt;")
+        self.target_candidates_combo = QComboBox(self.target_candidates_widget)
+        self.target_candidates_combo.setAccessibleName("Detected ticket target candidates")
+        self.target_candidates_combo.setMinimumContentsLength(10)
+        self.target_candidates_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        candidates_row.addWidget(self.lbl_target_candidates)
+        candidates_row.addWidget(self.target_candidates_combo, 1)
+        self.target_candidates_widget.setVisible(False)
+        auth.addWidget(self.target_candidates_widget)
         self.target_upn = entry(identity, "Client email / UPN", "Target client email / UPN")
         self.target_object_id = entry(identity, "Client Entra object ID", "Optional target Entra object UUID", 36)
         auth.addWidget(self.target_upn)
@@ -237,6 +289,7 @@ class CompanyContextPanel(QWidget):
         self.graph_button.clicked.connect(lambda: self._run(lambda: self.context.connect_synthetic("Graph")))
         self.exchange_button.clicked.connect(lambda: self._run(lambda: self.context.connect_synthetic("ExchangeOnline")))
         self.disconnect_button.clicked.connect(self._disconnect)
+        self.target_candidates_combo.currentIndexChanged.connect(self._on_target_candidate_picked)
         self.target_upn.textChanged.connect(self._target_changed)
         self.target_object_id.textChanged.connect(self._target_changed)
         self.resolve_button.clicked.connect(lambda: self._run(self.context.resolve_synthetic))
@@ -244,6 +297,9 @@ class CompanyContextPanel(QWidget):
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.refresh_status)
+        from src.ui.components.iridescent_glass_menu import apply_glass_popups_to_window
+        apply_glass_popups_to_window(company_group)
+        apply_glass_popups_to_window(identity_group)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -283,9 +339,11 @@ class CompanyContextPanel(QWidget):
         self.administrator_search.blockSignals(True)
         self.administrator_search.clear()
         self.administrator_search.blockSignals(False)
+        self.clear_target_candidates()
         self.refresh_administrators()
         self._sync_inputs()
         self.refresh_status()
+        self.company_selection_changed.emit(self.context.company_id)
 
     def refresh_administrators(self, *_):
         company = self.context.company
@@ -335,6 +393,55 @@ class CompanyContextPanel(QWidget):
 
     def _target_changed(self, *_):
         self._run(lambda: self.context.set_target(self.target_upn.text(), self.target_object_id.text()))
+        self.target_manually_edited.emit()
+
+    def _on_target_candidate_picked(self, _index: int) -> None:
+        data = self.target_candidates_combo.currentData()
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        kind, value = data
+        if not value:
+            return
+        self.set_target_values_programmatically(
+            upn_value=value if kind == "upn" else "",
+            object_id_value=value if kind == "object_id" else "",
+        )
+        self.target_manually_edited.emit()
+
+    def set_target_candidates(self, candidates: list[tuple[str, str]]) -> None:
+        if len(candidates) <= 1:
+            self.clear_target_candidates()
+            return
+        self.target_candidates_combo.blockSignals(True)
+        self.target_candidates_combo.clear()
+        self.target_candidates_combo.addItem("Pick detected target…", None)
+        for kind, value in candidates:
+            self.target_candidates_combo.addItem(value, (kind, value))
+        self.target_candidates_combo.setCurrentIndex(0)
+        self.target_candidates_combo.blockSignals(False)
+        self.lbl_target_candidates.setText(f"Ticket targets ({len(candidates)}):")
+        self.target_candidates_widget.setVisible(True)
+
+    def clear_target_candidates(self) -> None:
+        self.target_candidates_combo.blockSignals(True)
+        self.target_candidates_combo.clear()
+        self.target_candidates_combo.blockSignals(False)
+        self.target_candidates_widget.setVisible(False)
+
+    def set_target_values_programmatically(self, upn_value: str = "", object_id_value: str = "") -> bool:
+        try:
+            self.context.set_target(upn_value, object_id_value)
+        except ValueError:
+            return False
+        self.target_upn.blockSignals(True)
+        self.target_object_id.blockSignals(True)
+        self.target_upn.setText(self.context.target_input.upn)
+        self.target_object_id.setText(self.context.target_input.object_id)
+        self.target_upn.blockSignals(False)
+        self.target_object_id.blockSignals(False)
+        self.error.clear()
+        self.refresh_status()
+        return True
 
     def _company_dialog(self, editing):
         dialog = ProfileDialog(self.directory, self.context.company if editing else None, self)

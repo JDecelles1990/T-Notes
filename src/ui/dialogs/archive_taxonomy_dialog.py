@@ -31,6 +31,8 @@ from src.ui.components.taxonomy_pill_selector import (
     TaxonomyPillSelector,
     persist_taxonomy_assignments,
 )
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
+from src.ui.components.iridescent_glass_menu import apply_glass_popups_to_window
 
 sys.modules.setdefault("archive_taxonomy_dialog", sys.modules[__name__])
 
@@ -138,6 +140,8 @@ class ArchiveTaxonomyDialog(QDialog):
         root.addLayout(btn_row)
 
         self.archive_btn.setFocus()
+        apply_glass_popups_to_window(self)
+        install_cyber_popup_chrome(self, icon="🗃️")
 
     def _on_archive_with_tags(self) -> None:
         self.outcome = self.OUTCOME_ARCHIVE_WITH_TAGS
@@ -318,6 +322,8 @@ class EditTicketTaxonomyDialog(QDialog):
         root.addLayout(btn_row)
 
         self.save_btn.setFocus()
+        apply_glass_popups_to_window(self)
+        install_cyber_popup_chrome(self, icon="🏷️")
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         if (

@@ -1,7 +1,15 @@
 """Repository for scratchpad image binary storage."""
 
-from typing import Dict, Optional, Set
+from typing import Any, Dict, Optional, Set
+from src.core.constants import LOCAL_IMAGE_URL_PREFIX
 from src.database.connection import DatabaseManager
+
+
+def _normalize_image_name(image_uuid: str) -> str:
+    raw = str(image_uuid or "").strip()
+    if raw.startswith(LOCAL_IMAGE_URL_PREFIX):
+        raw = raw[len(LOCAL_IMAGE_URL_PREFIX):]
+    return raw.strip("/")
 
 
 class ImageRepository:
@@ -70,6 +78,133 @@ class ImageRepository:
             (image_name,),
         ).fetchone()
         return row["image_data"] if row else None
+
+    def get_image_blob(
+        self,
+        image_uuid: str,
+        scratchpad_id: Optional[int] = None,
+    ) -> Optional[bytes]:
+        """Retrieves stored JPEG binary bytes for *image_uuid* (normalized local name)."""
+        clean_name = _normalize_image_name(image_uuid)
+        if not clean_name:
+            return None
+        if scratchpad_id is not None:
+            blob = self.get_image(int(scratchpad_id), clean_name)
+            if blob is not None:
+                return blob
+        return self.get_image_by_name(clean_name)
+
+    def get_image_ocr(
+        self,
+        image_uuid: str,
+        scratchpad_id: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Returns stored OCR fields for *image_uuid* or None if image row does not exist."""
+        clean_name = _normalize_image_name(image_uuid)
+        if not clean_name:
+            return None
+        conn = self.db.get_connection()
+        row = None
+        if scratchpad_id is not None:
+            row = conn.execute(
+                """
+                SELECT id, scratchpad_id, image_name,
+                       COALESCE(ocr_summary, '') AS ocr_summary,
+                       COALESCE(ocr_text, '') AS ocr_text,
+                       COALESCE(ocr_model, '') AS ocr_model,
+                       COALESCE(ocr_updated_at, '') AS ocr_updated_at
+                FROM scratchpad_images
+                WHERE scratchpad_id = ? AND image_name = ?
+                """,
+                (int(scratchpad_id), clean_name),
+            ).fetchone()
+        if row is None:
+            row = conn.execute(
+                """
+                SELECT id, scratchpad_id, image_name,
+                       COALESCE(ocr_summary, '') AS ocr_summary,
+                       COALESCE(ocr_text, '') AS ocr_text,
+                       COALESCE(ocr_model, '') AS ocr_model,
+                       COALESCE(ocr_updated_at, '') AS ocr_updated_at
+                FROM scratchpad_images
+                WHERE image_name = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (clean_name,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def update_image_ocr(
+        self,
+        image_uuid: str,
+        ocr_summary: str,
+        ocr_text: str,
+        ocr_model: str,
+        ocr_updated_at: str,
+        *,
+        scratchpad_id: Optional[int] = None,
+    ) -> bool:
+        """Atomically stores Vision OCR text and metadata on scratchpad_images (triggers FTS5 sync)."""
+        clean_name = _normalize_image_name(image_uuid)
+        if not clean_name:
+            return False
+        conn = self.db.get_connection()
+        with conn:
+            if scratchpad_id is not None:
+                cursor = conn.execute(
+                    """
+                    UPDATE scratchpad_images
+                    SET ocr_summary = ?, ocr_text = ?, ocr_model = ?, ocr_updated_at = ?
+                    WHERE scratchpad_id = ? AND image_name = ?
+                    """,
+                    (
+                        ocr_summary or "",
+                        ocr_text or "",
+                        ocr_model or "",
+                        ocr_updated_at or "",
+                        int(scratchpad_id),
+                        clean_name,
+                    ),
+                )
+                if cursor.rowcount > 0:
+                    return True
+            cursor = conn.execute(
+                """
+                UPDATE scratchpad_images
+                SET ocr_summary = ?, ocr_text = ?, ocr_model = ?, ocr_updated_at = ?
+                WHERE image_name = ?
+                """,
+                (
+                    ocr_summary or "",
+                    ocr_text or "",
+                    ocr_model or "",
+                    ocr_updated_at or "",
+                    clean_name,
+                ),
+            )
+            return cursor.rowcount > 0
+
+    def get_ocr_text_for_scratchpad(self, scratchpad_id: int) -> str:
+        """Returns combined searchable Vision OCR text across all screenshots of a ticket."""
+        conn = self.db.get_connection()
+        rows = conn.execute(
+            """
+            SELECT COALESCE(ocr_summary, '') AS ocr_summary,
+                   COALESCE(ocr_text, '') AS ocr_text
+            FROM scratchpad_images
+            WHERE scratchpad_id = ?
+              AND (trim(COALESCE(ocr_summary, '')) != '' OR trim(COALESCE(ocr_text, '')) != '')
+            ORDER BY id ASC
+            """,
+            (int(scratchpad_id),),
+        ).fetchall()
+        parts: list[str] = []
+        for row in rows:
+            seg = " ".join(p.strip() for p in (row["ocr_summary"], row["ocr_text"]) if p and p.strip())
+            if seg:
+                parts.append(seg)
+        return "\n".join(parts)
 
     def delete_unreferenced_images(self, scratchpad_id: int, active_image_names: Set[str]) -> int:
         """

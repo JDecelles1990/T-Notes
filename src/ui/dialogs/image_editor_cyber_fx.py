@@ -48,6 +48,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.core.iridescent_fx import (
+    LIGHT_IRIDESCENT_STOPS,
+    VisualEffectsConfig,
+    get_fx_multipliers,
+    sanitize_visual_effects_config,
+)
+
 # High-saturation futuristic cyber-neon spectrum
 CYBER_RAINBOW_STOPS: tuple[str, ...] = (
     "#ff007f",  # Hyper Magenta
@@ -136,14 +143,15 @@ CYBER_BUTTON_THEMES: dict[str, dict[str, str]] = {
 }
 
 
-def sample_cyber_rainbow(phase: float, alpha: int = 255) -> QColor:
-    """Smoothly interpolates a color along :data:`CYBER_RAINBOW_STOPS`."""
-    n = len(CYBER_RAINBOW_STOPS)
+def sample_cyber_rainbow(phase: float, alpha: int = 255, *, theme: str = "dark") -> QColor:
+    """Smoothly interpolates a color along dark or light prism stops."""
+    stops = LIGHT_IRIDESCENT_STOPS if isinstance(theme, str) and theme.strip().lower() == "light" else CYBER_RAINBOW_STOPS
+    n = len(stops)
     pos = (phase % 1.0) * n
     idx = int(pos) % n
     frac = pos - int(pos)
-    c1 = QColor(CYBER_RAINBOW_STOPS[idx])
-    c2 = QColor(CYBER_RAINBOW_STOPS[(idx + 1) % n])
+    c1 = QColor(stops[idx])
+    c2 = QColor(stops[(idx + 1) % n])
     return QColor(
         int(c1.red() + (c2.red() - c1.red()) * frac),
         int(c1.green() + (c2.green() - c1.green()) * frac),
@@ -211,16 +219,21 @@ class CyberNeonClock(QObject):
         *,
         interval_ms: int = 45,
         cycle_ms: int = 3600,
+        enabled: bool = True,
+        speed_scale: float = 1.0,
     ) -> None:
         super().__init__(owner)
         self._owner = owner
         self._phase = 0.0
-        self._step = interval_ms / float(max(400, cycle_ms))
+        self._enabled = bool(enabled)
+        self._base_step = interval_ms / float(max(400, cycle_ms))
+        self._speed_scale = max(0.1, float(speed_scale))
+        self._step = self._base_step * self._speed_scale
         self._timer = QTimer(self)
         self._timer.setInterval(interval_ms)
         self._timer.timeout.connect(self._on_timeout)
         owner.installEventFilter(self)
-        if owner.isVisible():
+        if self._enabled and owner.isVisible():
             self._timer.start()
 
     @property
@@ -228,10 +241,27 @@ class CyberNeonClock(QObject):
         return self._phase
 
     @property
+    def is_enabled(self) -> bool:
+        return self._enabled
+
+    @property
     def is_running(self) -> bool:
         return self._timer.isActive()
 
+    def set_speed_scale(self, scale: float) -> None:
+        self._speed_scale = max(0.1, float(scale))
+        self._step = self._base_step * self._speed_scale
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self.stop()
+        elif self._owner.isVisible():
+            self.start()
+
     def start(self) -> None:
+        if not self._enabled:
+            return
         if not self._timer.isActive():
             self._timer.start()
 
@@ -245,6 +275,9 @@ class CyberNeonClock(QObject):
         self.tick.emit(self._phase)
 
     def _on_timeout(self) -> None:
+        if not self._enabled:
+            self._timer.stop()
+            return
         try:
             if not self._owner.isVisible():
                 self._timer.stop()
@@ -256,13 +289,18 @@ class CyberNeonClock(QObject):
         self.tick.emit(self._phase)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self._owner:
+        owner = getattr(self, "_owner", None)
+        if owner is not None and watched is owner:
             etype = event.type()
             if etype == QEvent.Show:
-                self.start()
+                if self._enabled:
+                    self.start()
             elif etype in (QEvent.Hide, QEvent.Close):
                 self.stop()
-        return super().eventFilter(watched, event)
+        try:
+            return super().eventFilter(watched, event)
+        except RuntimeError:
+            return False
 
 
 class CyberNeonLine(QWidget):
@@ -302,6 +340,18 @@ class CyberNeonLine(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        if not self._clock.is_enabled:
+            slate = QColor("#334155")
+            if self._orientation == Qt.Horizontal:
+                cy = h / 2.0
+                painter.setPen(QPen(slate, 1.0))
+                painter.drawLine(QPointF(2.0, cy), QPointF(w - 2.0, cy))
+            else:
+                cx = w / 2.0
+                painter.setPen(QPen(slate, 1.0))
+                painter.drawLine(QPointF(cx, 3.0), QPointF(cx, h - 3.0))
+            painter.end()
+            return
         phase = (self._clock.phase + self._phase_offset) % 1.0
 
         if self._orientation == Qt.Horizontal:
@@ -444,6 +494,18 @@ class CyberRainbowBorderFrame(QFrame):
             pass
 
     def paintEvent(self, event: QPaintEvent) -> None:
+        if not self._clock.is_enabled:
+            rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+            if rect.width() > 4 and rect.height() > 4:
+                painter = QPainter(self)
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                path = QPainterPath()
+                path.addRoundedRect(rect, self._radius, self._radius)
+                painter.fillPath(path, QColor("#0d111e"))
+                painter.setPen(QPen(QColor("#334155"), 1.0))
+                painter.drawPath(path)
+                painter.end()
+            return
         _paint_cyber_rainbow_frame(
             self,
             self._clock.phase,
@@ -699,6 +761,7 @@ class CyberClickShineEffect(QObject):
         self._overlay = _CyberButtonShineOverlay(button)
         self._origin = QPointF(button.width() / 2.0, button.height() / 2.0)
         self._pressed_recently = False
+        self._enabled = True
 
         self._anim = QVariantAnimation(self)
         self._anim.setStartValue(0.0)
@@ -712,11 +775,26 @@ class CyberClickShineEffect(QObject):
         button.clicked.connect(self._on_clicked)
 
     @property
+    def is_enabled(self) -> bool:
+        return self._enabled
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self._anim.stop()
+            try:
+                self._overlay.hide()
+            except RuntimeError:
+                pass
+
+    @property
     def is_shining(self) -> bool:
         return self._anim.state() == QVariantAnimation.Running
 
     def trigger(self, origin: Optional[QPointF] = None) -> None:
         """Plays the shiny sweep + starburst ripple from *origin* (defaults to center)."""
+        if not self._enabled:
+            return
         try:
             self._overlay.setGeometry(self._button.rect())
             self._origin = (
@@ -892,6 +970,10 @@ class NeonRainbowEdgeBar(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        if not self._clock.is_enabled:
+            painter.fillRect(QRectF(0.0, float(max(0, h - self._thickness)), float(w), float(self._thickness)), QColor("#334155"))
+            painter.end()
+            return
         phase = self._clock.phase + self._phase_offset
 
         grad = QLinearGradient(0.0, 0.0, float(w), 0.0)
@@ -923,11 +1005,35 @@ class CyberGlassBackdropController(QObject):
         self._hover_intensity: float = 0.0
         self._ripples: list[dict[str, object]] = []
         self._tracked: set[int] = set()
+        self._neon_enabled: bool = bool(clock.is_enabled)
+        self._alpha_scale: float = 1.0
+        self._theme_mode: str = "dark"
 
         owner.setMouseTracking(True)
         owner.installEventFilter(self)
         self._tracked.add(id(owner))
         self._clock.tick.connect(self._on_tick)
+
+    @property
+    def is_neon_enabled(self) -> bool:
+        return self._neon_enabled
+
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies granular image-editor neon toggle, intensity, speed, and theme settings."""
+        sanitized = sanitize_visual_effects_config(config)
+        mult = get_fx_multipliers(sanitized)
+        self._theme_mode = sanitized.theme_mode
+        self._neon_enabled = bool(sanitized.image_editor_neon_enabled)
+        self._alpha_scale = mult["alpha_scale"]
+        if not self._neon_enabled:
+            self._ripples.clear()
+            self._cursor_pos = None
+            self._hover_intensity = 0.0
+        try:
+            if self._owner.isVisible():
+                self._owner.update()
+        except RuntimeError:
+            pass
 
     @property
     def cursor_pos(self) -> Optional[QPointF]:
@@ -961,6 +1067,8 @@ class CyberGlassBackdropController(QObject):
 
     def spawn_ripple(self, origin: QPointF) -> None:
         """Starts an expanding translucent neon click ripple anchored at *origin*."""
+        if not self._neon_enabled:
+            return
         self._ripples.append(
             {
                 "origin": QPointF(origin),
@@ -998,6 +1106,8 @@ class CyberGlassBackdropController(QObject):
         self._owner.update()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if not self._neon_enabled:
+            return super().eventFilter(watched, event)
         try:
             if isinstance(watched, QWidget):
                 etype = event.type()
@@ -1029,29 +1139,44 @@ class CyberGlassBackdropController(QObject):
             return
         phase = self._clock.phase
 
-        # 1. Deep translucent cyber-glass base gradient
+        # 1. Translucent cyber-glass base gradient (dark vs. Prism Glass light)
+        tm = getattr(self, "_theme_mode", "dark")
+        is_light = tm == "light"
         bg = QLinearGradient(0.0, 0.0, w, h)
-        bg.setColorAt(0.0, QColor("#050311"))
-        bg.setColorAt(0.5, QColor("#0b0722"))
-        bg.setColorAt(1.0, QColor("#061326"))
+        if is_light:
+            bg.setColorAt(0.0, QColor("#EEF2F8"))
+            bg.setColorAt(0.5, QColor("#F8FAFC"))
+            bg.setColorAt(1.0, QColor("#E4EAF4"))
+        else:
+            bg.setColorAt(0.0, QColor("#050311"))
+            bg.setColorAt(0.5, QColor("#0b0722"))
+            bg.setColorAt(1.0, QColor("#061326"))
         painter.fillRect(rect, QBrush(bg))
+
+        if not self._neon_enabled:
+            return
+
+        t_scale = 0.45 if is_light else 1.0
+
+        def _a(val: float) -> int:
+            return max(0, min(255, int(round(val * self._alpha_scale * t_scale))))
 
         # Subtle shifting ambient corner nebulas
         g1 = QRadialGradient(QPointF(0.0, 0.0), max(w, h) * 0.55)
-        g1.setColorAt(0.0, sample_cyber_rainbow(phase, 34))
+        g1.setColorAt(0.0, sample_cyber_rainbow(phase, _a(34), theme=tm))
         g1.setColorAt(1.0, QColor(0, 0, 0, 0))
         painter.fillRect(rect, QBrush(g1))
 
         g2 = QRadialGradient(QPointF(w, h), max(w, h) * 0.55)
-        g2.setColorAt(0.0, sample_cyber_rainbow(phase + 0.45, 34))
+        g2.setColorAt(0.0, sample_cyber_rainbow(phase + 0.45, _a(34), theme=tm))
         g2.setColorAt(1.0, QColor(0, 0, 0, 0))
         painter.fillRect(rect, QBrush(g2))
 
         # 2. Flowing low-alpha rainbow Bezier light trails behind chrome/margins
         ribbon_specs = (
-            (0.16, 0.22, 0.0, 14.0, 22),
-            (0.48, 0.54, 0.33, 18.0, 18),
-            (0.82, 0.76, 0.66, 12.0, 22),
+            (0.16, 0.22, 0.0, 14.0, _a(22)),
+            (0.48, 0.54, 0.33, 18.0, _a(18)),
+            (0.82, 0.76, 0.66, 12.0, _a(22)),
         )
         for idx, (y_start_ratio, y_end_ratio, offset, stroke_w, alpha) in enumerate(ribbon_specs):
             wave = math.sin((phase + offset) * math.tau)
@@ -1067,7 +1192,7 @@ class CyberGlassBackdropController(QObject):
             r_grad = QLinearGradient(p0, p3)
             for s in range(5):
                 st = s / 4.0
-                r_grad.setColorAt(st, sample_cyber_rainbow(phase + offset + st * 0.8 + idx * 0.1, alpha))
+                r_grad.setColorAt(st, sample_cyber_rainbow(phase + offset + st * 0.8 + idx * 0.1, alpha, theme=tm))
 
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(QBrush(r_grad), stroke_w * 1.9, Qt.SolidLine, Qt.RoundCap))
@@ -1077,7 +1202,7 @@ class CyberGlassBackdropController(QObject):
             f_grad = QLinearGradient(p0, p3)
             for s in range(5):
                 st = s / 4.0
-                f_grad.setColorAt(st, sample_cyber_rainbow(phase + offset + st * 0.8, min(55, alpha + 20)))
+                f_grad.setColorAt(st, sample_cyber_rainbow(phase + offset + st * 0.8, min(255, alpha + _a(20)), theme=tm))
             painter.setPen(QPen(QBrush(f_grad), 3.0, Qt.SolidLine, Qt.RoundCap))
             painter.drawPath(trail)
 
@@ -1085,7 +1210,7 @@ class CyberGlassBackdropController(QObject):
         sweep_x = ((phase * 1.5) % 1.6 - 0.3) * (w + h)
         sheen = QLinearGradient(sweep_x - 140.0, 0.0, sweep_x + 140.0, h * 0.65)
         sheen.setColorAt(0.0, QColor(255, 255, 255, 0))
-        sheen.setColorAt(0.5, QColor(186, 230, 253, 18))
+        sheen.setColorAt(0.5, QColor(255, 255, 255, 52) if is_light else QColor(186, 230, 253, _a(18)))
         sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.fillRect(rect, QBrush(sheen))
 
@@ -1093,8 +1218,8 @@ class CyberGlassBackdropController(QObject):
         if self._cursor_pos is not None and self._hover_intensity > 0.01:
             spot_r = max(140.0, min(w, h) * 0.32)
             spot = QRadialGradient(self._cursor_pos, spot_r)
-            inner = sample_cyber_rainbow(phase + 0.15, int(44 * self._hover_intensity))
-            mid = sample_cyber_rainbow(phase + 0.55, int(20 * self._hover_intensity))
+            inner = sample_cyber_rainbow(phase + 0.15, _a(44 * self._hover_intensity), theme=tm)
+            mid = sample_cyber_rainbow(phase + 0.55, _a(20 * self._hover_intensity), theme=tm)
             spot.setColorAt(0.0, inner)
             spot.setColorAt(0.45, mid)
             spot.setColorAt(1.0, QColor(0, 0, 0, 0))
@@ -1106,9 +1231,9 @@ class CyberGlassBackdropController(QObject):
             progress = float(ripple["progress"])
             hue_off = float(ripple["hue_offset"])
             radius = 12.0 + progress * 115.0
-            fade = max(0, int(130 * (1.0 - progress) ** 1.4))
+            fade = max(0, _a(130 * (1.0 - progress) ** 1.4))
             if isinstance(origin, QPointF) and fade > 0:
-                col = sample_cyber_rainbow(hue_off + progress * 0.45, fade)
+                col = sample_cyber_rainbow(hue_off + progress * 0.45, fade, theme=tm)
                 painter.setBrush(QColor(col.red(), col.green(), col.blue(), max(0, fade // 4)))
                 painter.setPen(QPen(col, 2.0))
                 painter.drawEllipse(origin, radius, radius)

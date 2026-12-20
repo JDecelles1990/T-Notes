@@ -28,6 +28,9 @@ The **History Drawer** is a collapsible side panel (`QDockWidget`) that stores c
     - Created timestamp (UTC)
     - Archived timestamp (UTC)
     - Total Active Troubleshooting duration in seconds
+- **Two-Mode Drawer Switch (`🕰️ History` / `🧭 Similar`):** At the top of `HistoryDrawer`, a compact two-pill switch toggles between the chronological archive search view (`🕰️ History`) and the **Similar Solved Tickets** view (`🧭 Similar`, also opened directly via `Ctrl+Alt+S` or the editor context menu in both `TechPadMainWindow` and `DetachedTicketWindow`).
+  - **Engine & Fallback (`src/services/similar_tickets_service.py`):** Builds a normalized `TicketContext` via `TicketContextBuilder`, skips short/empty notes (`< 12` meaningful chars), excludes the active `ticket_id`, runs Tier 1 offline FTS5 + deterministic entity-overlap (`Entity`) and `RESOLVED` boosts (`mode="offline_fts"`), and when Ollama is online (`qwen3-embedding:0.6b`, `num_ctx=2048`), fuses semantic hits via `search_history_hybrid` RRF (`mode="hybrid_rrf"`) with silent fallback to `offline_fts` on any timeout or error.
+  - **Async Debounce & On-Demand `✨` Recap (`src/ui/components/similar_tickets_worker.py`):** When `HistoryDrawer` is visible in `🧭 Similar` mode, active tab changes and edits trigger a `1200 ms` debounced `SimilarTicketsWorker` lookup gated by `compute_signature()` and a monotonic `request_seq` guard (pausing automatically while hidden or in `🕰️ History` mode). Each Neon Glass card provides `◫` (**Open in Split View**) and an on-demand `✨` (**2-Bullet Fix Recap**) button running `ResolutionRecapWorker` (`qwen3.5:4b` with `think=False`, `num_ctx=4096`, `temperature=0.1` when online, or deterministic `[x]`/`RESOLVED` line extraction when offline).
 - **Action Buttons:**
   - `Restore Tab`: Re-opens the selected ticket as an active tab.
   - `Delete`: Prompts for permanent deletion of the ticket and its images.

@@ -83,6 +83,12 @@ class FindReplaceBar(QFrame):
         self._setup_ui()
         self.hide()
 
+    def apply_theme(self, theme_mode: str) -> None:
+        """Restyles FindReplaceBar for 'dark' or 'light' mode."""
+        from src.ui.styles.theme_qss import build_find_replace_stylesheet
+
+        self.setStyleSheet(build_find_replace_stylesheet(theme_mode))
+
     def _setup_ui(self) -> None:
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(6, 6, 6, 6)
@@ -327,7 +333,10 @@ class FindReplaceBar(QFrame):
             sel.format = curr_fmt if i == self._current_match_index else other_fmt
             extra_selections.append(sel)
 
-        self.editor.setExtraSelections(extra_selections)
+        if hasattr(self.editor, "set_find_extra_selections"):
+            self.editor.set_find_extra_selections(extra_selections)
+        else:
+            self.editor.setExtraSelections(extra_selections)
         self.editor.viewport().update()
 
         # Move editor cursor and scroll into view without stealing focus from Find/Replace inputs
@@ -347,7 +356,10 @@ class FindReplaceBar(QFrame):
                 prev_focus.setFocus(Qt.OtherFocusReason)
 
     def _clear_highlights(self) -> None:
-        self.editor.setExtraSelections([])
+        if hasattr(self.editor, "set_find_extra_selections"):
+            self.editor.set_find_extra_selections([])
+        else:
+            self.editor.setExtraSelections([])
         self.editor.viewport().update()
 
     def replace_current(self) -> None:

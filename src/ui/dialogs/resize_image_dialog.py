@@ -38,7 +38,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from src.core.iridescent_fx import (
+    VisualEffectsConfig,
+    get_fx_multipliers,
+    sanitize_visual_effects_config,
+)
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome, pick_cyber_color
 from src.ui.components.glow_effect import apply_glow_to_buttons, apply_glow_to_inputs
+from src.ui.components.neon_scrollbar import get_global_visual_effects_config
 from src.ui.components.panel_transition import animate_dialog_show
 from src.ui.dialogs.image_editor_cyber_fx import (
     CYBER_RAINBOW_STOPS,
@@ -109,15 +116,55 @@ class TextAnnotationDialog(QDialog):
         font_size: int = 18,
         color: QColor = QColor("#ff3b30"),
         parent: Optional[QWidget] = None,
+        visual_effects_config: Optional[VisualEffectsConfig] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Add Text to Image")
         self.resize(420, 290)
         self.setModal(True)
-        self._cyber_clock = CyberNeonClock(self)
+        fx_cfg = sanitize_visual_effects_config(
+            visual_effects_config if visual_effects_config is not None else get_global_visual_effects_config()
+        )
+        mult = get_fx_multipliers(fx_cfg)
+        self._fx_config = fx_cfg
+        self._cyber_clock = CyberNeonClock(
+            self,
+            enabled=bool(fx_cfg.image_editor_neon_enabled),
+            speed_scale=mult["phase_speed_scale"],
+        )
         self._glass_backdrop = CyberGlassBackdropController(self, self._cyber_clock)
         self._shown_once = False
         self._setup_ui(rect, font_size, color)
+        self.apply_visual_effects(fx_cfg)
+
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies VisualEffectsConfig to this dialog's clock, backdrop, click shine, and glow."""
+        sanitized = sanitize_visual_effects_config(config)
+        mult = get_fx_multipliers(sanitized)
+        self._fx_config = sanitized
+        neon_on = bool(sanitized.image_editor_neon_enabled)
+        self._cyber_clock.set_speed_scale(mult["phase_speed_scale"])
+        self._cyber_clock.set_enabled(neon_on)
+        self._glass_backdrop.apply_visual_effects(sanitized)
+        for child in self.findChildren(QWidget):
+            shine = getattr(child, "_cyber_click_shine", None)
+            if shine is not None and hasattr(shine, "set_enabled"):
+                shine.set_enabled(neon_on)
+            for anim_attr in ("_glow_animator", "_input_glow_animator"):
+                anim = getattr(child, anim_attr, None)
+                if anim is not None and hasattr(anim, "apply_visual_effects"):
+                    anim.apply_visual_effects(sanitized)
+        self.apply_theme(sanitized.theme_mode)
+        self.update()
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Applies 'dark' or 'light' theme styling to TextAnnotationDialog."""
+        mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        self._glass_backdrop._theme_mode = mode
+        chrome = getattr(self, "_cyber_popup_chrome", None)
+        if chrome is not None and hasattr(chrome, "apply_theme"):
+            chrome.apply_theme(mode)
+        self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
@@ -281,6 +328,7 @@ class TextAnnotationDialog(QDialog):
         install_cyber_input_halos([self], self._cyber_clock)
         apply_cyber_click_shine([self])
         self._glass_backdrop.install_chrome_tracking([self], exclude=[self.text_edit])
+        install_cyber_popup_chrome(self, icon="🔤", use_underlay=False)
 
     def get_text(self) -> str:
         return self.text_edit.toPlainText().strip()
@@ -1750,6 +1798,7 @@ class ResizeImageDialog(QDialog):
         max_pane_width: int = 800,
         image: Optional[QImage] = None,
         parent: Optional[QWidget] = None,
+        visual_effects_config: Optional[VisualEffectsConfig] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Image Editor")
@@ -1769,7 +1818,16 @@ class ResizeImageDialog(QDialog):
         self._updating = False
         self._has_shown = False
         self.canvas: Optional[ImageAnnotationCanvas] = None
-        self._cyber_clock = CyberNeonClock(self)
+        fx_cfg = sanitize_visual_effects_config(
+            visual_effects_config if visual_effects_config is not None else get_global_visual_effects_config()
+        )
+        mult = get_fx_multipliers(fx_cfg)
+        self._fx_config = fx_cfg
+        self._cyber_clock = CyberNeonClock(
+            self,
+            enabled=bool(fx_cfg.image_editor_neon_enabled),
+            speed_scale=mult["phase_speed_scale"],
+        )
         self._glass_backdrop = CyberGlassBackdropController(self, self._cyber_clock)
 
         if self._image and not self._image.isNull():
@@ -1781,6 +1839,42 @@ class ResizeImageDialog(QDialog):
 
         self._setup_ui()
         self._apply_styling()
+        install_cyber_popup_chrome(self, icon="🖼️", use_underlay=False)
+        for btn in getattr(self, "_toolbar_text_buttons", []):
+            btn.setMinimumWidth(btn.sizeHint().width())
+        self.apply_visual_effects(fx_cfg)
+
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies VisualEffectsConfig to the Image Editor clock, neon trails, ripples, and glows."""
+        sanitized = sanitize_visual_effects_config(config)
+        mult = get_fx_multipliers(sanitized)
+        self._fx_config = sanitized
+        neon_on = bool(sanitized.image_editor_neon_enabled)
+        self._cyber_clock.set_speed_scale(mult["phase_speed_scale"])
+        self._cyber_clock.set_enabled(neon_on)
+        self._glass_backdrop.apply_visual_effects(sanitized)
+        for child in self.findChildren(QWidget):
+            shine = getattr(child, "_cyber_click_shine", None)
+            if shine is not None and hasattr(shine, "set_enabled"):
+                shine.set_enabled(neon_on)
+            for anim_attr in ("_glow_animator", "_input_glow_animator"):
+                anim = getattr(child, anim_attr, None)
+                if anim is not None and hasattr(anim, "apply_visual_effects"):
+                    anim.apply_visual_effects(sanitized)
+        self.apply_theme(sanitized.theme_mode)
+        self.update()
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Applies 'dark' or 'light' theme styling to ResizeImageDialog."""
+        mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        self._glass_backdrop._theme_mode = mode
+        self._apply_styling(mode)
+        chrome = getattr(self, "_cyber_popup_chrome", None)
+        if chrome is not None and hasattr(chrome, "apply_theme"):
+            chrome.apply_theme(mode)
+        for btn in getattr(self, "_toolbar_text_buttons", []):
+            btn.setMinimumWidth(btn.sizeHint().width())
+        self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         """Paints animated shining glass backdrop, flowing rainbow trails, hover spotlight, and click ripples."""
@@ -1909,8 +2003,9 @@ class ResizeImageDialog(QDialog):
 
             for hex_color, name in ImageAnnotationCanvas.COLOR_PALETTE:
                 btn_c = QToolButton()
-                btn_c.setFixedSize(17, 17)
+                btn_c.setFixedSize(19, 19)
                 btn_c.setCheckable(True)
+                btn_c.setProperty("cyberColorBox", True)
                 btn_c.setToolTip(f"{name} ({hex_color})")
                 btn_c.setStyleSheet(f"""
                     QToolButton {{
@@ -2437,7 +2532,7 @@ class ResizeImageDialog(QDialog):
         if not self.canvas:
             return
         initial = self.canvas._current_color
-        chosen = QColorDialog.getColor(initial, self, "Choose Custom Annotation Color")
+        chosen = pick_cyber_color(initial, self, "Choose Custom Annotation Color")
         if chosen.isValid():
             self._set_canvas_color(chosen)
 
@@ -2521,122 +2616,11 @@ class ResizeImageDialog(QDialog):
             self.btn_tool_text.setChecked(True)
         self._update_cyber_hud_status(tool_name)
 
-    def _apply_styling(self) -> None:
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #050311;
-                color: #f1f5f9;
-            }
-            QLabel {
-                color: #e2e8f0;
-                background: transparent;
-            }
-            QFrame#cyberInspectorPanel {
-                background: transparent;
-                border: none;
-            }
-            QFrame#annotationToolbar {
-                background: transparent;
-                border: none;
-            }
-            QSpinBox {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #31126b,
-                    stop: 0.45 #0e3163,
-                    stop: 1 #520f5e
-                );
-                color: #7df9ff;
-                font-weight: 700;
-                font-family: Consolas, 'Segoe UI', monospace;
-                border: 2px solid transparent;
-                border-radius: 6px;
-                padding: 4px 8px;
-                selection-background-color: #ff007f;
-                selection-color: #ffffff;
-            }
-            QSpinBox:hover {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #3f1885,
-                    stop: 0.5 #113e7d,
-                    stop: 1 #661475
-                );
-                color: #ffffff;
-            }
-            QSpinBox:focus {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #4d1ca3,
-                    stop: 0.5 #134a94,
-                    stop: 1 #7a188c
-                );
-                color: #ffffff;
-            }
-            QSpinBox::up-button, QSpinBox::down-button {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #ff007f,
-                    stop: 1 #4361ee
-                );
-                border: none;
-                border-radius: 3px;
-                width: 16px;
-                margin: 1px;
-            }
-            QSpinBox::up-button:hover, QSpinBox::down-button:hover {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 0, y2: 1,
-                    stop: 0 #00f0ff,
-                    stop: 1 #ff00e5
-                );
-            }
-            QSpinBox::up-arrow, QSpinBox::down-arrow {
-                image: none;
-                width: 0px;
-                height: 0px;
-            }
-            QFrame#annotationToolbar QSpinBox {
-                padding: 3px 5px;
-                font-size: 8.5pt;
-            }
-            QCheckBox {
-                color: #e0f2fe;
-                spacing: 7px;
-                background: transparent;
-            }
-            QCheckBox::indicator {
-                width: 16px;
-                height: 16px;
-                border-radius: 4px;
-                border: 1.5px solid #00f0ff;
-                background: #120b2c;
-            }
-            QCheckBox::indicator:hover {
-                border-color: #ff00e5;
-            }
-            QCheckBox::indicator:checked {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #ff007f,
-                    stop: 0.5 #9d4edd,
-                    stop: 1 #00f0ff
-                );
-                border-color: #ffffff;
-            }
-            QToolTip {
-                background: qlineargradient(
-                    x1: 0, y1: 0, x2: 1, y2: 1,
-                    stop: 0 #090d24,
-                    stop: 0.45 #180d34,
-                    stop: 1 #082131
-                );
-                color: #e0f2fe;
-                border: 1.5px solid #00f5ff;
-                border-radius: 9px;
-                padding: 6px 10px;
-            }
-        """)
+    def _apply_styling(self, theme_mode: Optional[str] = None) -> None:
+        from src.ui.styles.theme_qss import build_resize_image_dialog_stylesheet
+
+        mode = theme_mode if theme_mode is not None else getattr(getattr(self, "_fx_config", None), "theme_mode", "dark")
+        self.setStyleSheet(build_resize_image_dialog_stylesheet(mode))
         for btn in getattr(self, "_toolbar_text_buttons", []):
             btn.setMinimumWidth(btn.sizeHint().width())
 

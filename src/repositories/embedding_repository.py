@@ -73,9 +73,30 @@ class EmbeddingRepository:
     def __init__(self, db_manager: DatabaseManager):
         self.db = db_manager
 
+    @staticmethod
+    def _load_ocr_map(conn) -> dict[int, str]:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(scratchpad_images)").fetchall()}
+        if "ocr_summary" not in cols or "ocr_text" not in cols:
+            return {}
+        rows = conn.execute(
+            """
+            SELECT scratchpad_id, COALESCE(ocr_summary, '') AS ocr_summary, COALESCE(ocr_text, '') AS ocr_text
+            FROM scratchpad_images
+            WHERE trim(COALESCE(ocr_summary, '')) != '' OR trim(COALESCE(ocr_text, '')) != ''
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        grouped: dict[int, list[str]] = {}
+        for row in rows:
+            seg = " ".join(p.strip() for p in (row["ocr_summary"], row["ocr_text"]) if p and p.strip())
+            if seg:
+                grouped.setdefault(int(row["scratchpad_id"]), []).append(seg)
+        return {sid: "\n".join(parts) for sid, parts in grouped.items()}
+
     def count_pending(self, embed_model: str) -> int:
         """Counts non-deleted scratchpads missing an up-to-date embedding for embed_model."""
         conn = self.db.get_connection()
+        ocr_map = self._load_ocr_map(conn)
         rows = conn.execute(
             """
             SELECT s.id, s.title, s.content_html,
@@ -88,7 +109,11 @@ class EmbeddingRepository:
 
         pending = 0
         for row in rows:
+            sid = int(row["id"])
             plain = html_to_plain_text(row["content_html"] or "")
+            ocr_extra = ocr_map.get(sid, "")
+            if ocr_extra:
+                plain = f"{plain}\n{ocr_extra}".strip() if plain else ocr_extra
             title = row["title"] or ""
             if not (title.strip() or plain.strip()):
                 continue
@@ -102,6 +127,7 @@ class EmbeddingRepository:
         if limit <= 0:
             return []
         conn = self.db.get_connection()
+        ocr_map = self._load_ocr_map(conn)
         rows = conn.execute(
             """
             SELECT s.id, s.ticket_number, s.client_name, s.title, s.content_html,
@@ -115,7 +141,11 @@ class EmbeddingRepository:
 
         pending: List[Tuple[int, str, str]] = []
         for row in rows:
+            sid = int(row["id"])
             plain = html_to_plain_text(row["content_html"] or "")
+            ocr_extra = ocr_map.get(sid, "")
+            if ocr_extra:
+                plain = f"{plain}\n{ocr_extra}".strip() if plain else ocr_extra
             title = row["title"] or ""
             if not (title.strip() or plain.strip()):
                 continue
@@ -127,7 +157,7 @@ class EmbeddingRepository:
                     ticket_number=row["ticket_number"] or "",
                     client_name=row["client_name"] or "",
                 )[:MAX_EMBED_CHARS]
-                pending.append((int(row["id"]), expected_hash, text))
+                pending.append((sid, expected_hash, text))
                 if len(pending) >= limit:
                     break
         return pending
@@ -157,6 +187,10 @@ class EmbeddingRepository:
                     continue
 
                 plain = html_to_plain_text(row["content_html"] or "")
+                ocr_map = self._load_ocr_map(conn)
+                ocr_extra = ocr_map.get(int(scratchpad_id), "")
+                if ocr_extra:
+                    plain = f"{plain}\n{ocr_extra}".strip() if plain else ocr_extra
                 current_hash = compute_content_hash(row["title"] or "", plain)
                 if current_hash != content_hash:
                     # Note changed while async embedding ran; skip stale write.

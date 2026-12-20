@@ -73,6 +73,62 @@ KAOMOJI_CHAR_COLORS: dict[str, str] = {
     "▫": "#262A33",
 }
 
+LIGHT_KAOMOJI_CHAR_COLORS: dict[str, str] = {
+    # Deep Gold (#B45309)
+    "✧": "#B45309",
+    "☆": "#B45309",
+    "★": "#B45309",
+    "✦": "#B45309",
+    "φ": "#B45309",
+    "°": "#B45309",
+    # Emerald (#15803D)
+    "◕": "#15803D",
+    "◉": "#15803D",
+    "◎": "#15803D",
+    "•": "#15803D",
+    "●": "#15803D",
+    "≧": "#15803D",
+    "≦": "#15803D",
+    "▽": "#15803D",
+    "º": "#15803D",
+    # Sapphire (#0369A1)
+    "◡": "#0369A1",
+    "‿": "#0369A1",
+    "ω": "#0369A1",
+    "￣": "#0369A1",
+    "ᴥ": "#0369A1",
+    # Royal Blue (#1D4ED8)
+    "*": "#1D4ED8",
+    "＊": "#1D4ED8",
+    # Warm Umber (#92400E)
+    "(": "#92400E",
+    ")": "#92400E",
+    "o": "#92400E",
+    "O": "#92400E",
+    "ʕ": "#92400E",
+    "ʔ": "#92400E",
+    "づ": "#92400E",
+    "ง": "#92400E",
+    "ノ": "#92400E",
+    "┬": "#92400E",
+    "─": "#92400E",
+    "┴": "#92400E",
+    # Deep Purple (#7E22CE)
+    "✿": "#7E22CE",
+    "❀": "#7E22CE",
+    "❁": "#7E22CE",
+    # Rose (#BE185D)
+    "｡": "#BE185D",
+    ".": "#BE185D",
+    ":": "#BE185D",
+    "･": "#BE185D",
+    # Slate (#334155)
+    "■": "#334155",
+    "█": "#334155",
+    "▪": "#334155",
+    "▫": "#334155",
+}
+
 FALLBACK_GRADIENT_PALETTES: tuple[tuple[tuple[int, int, int], ...], ...] = (
     # Cyan -> Violet -> Pink
     ((56, 189, 248), (167, 139, 250), (244, 114, 182)),
@@ -84,6 +140,19 @@ FALLBACK_GRADIENT_PALETTES: tuple[tuple[tuple[int, int, int], ...], ...] = (
     ((251, 191, 36), (45, 212, 191), (139, 92, 246)),
     # Electric Blue -> Cyan -> Emerald
     ((96, 165, 250), (34, 211, 238), (52, 211, 153)),
+)
+
+LIGHT_FALLBACK_GRADIENT_PALETTES: tuple[tuple[tuple[int, int, int], ...], ...] = (
+    # Sapphire -> Vivid Violet -> Magenta
+    ((2, 132, 199), (124, 58, 237), (190, 24, 93)),
+    # Deep Amber -> Crimson -> Deep Purple
+    ((180, 83, 9), (185, 28, 28), (126, 34, 206)),
+    # Emerald -> Sapphire -> Indigo
+    ((21, 128, 61), (3, 105, 161), (67, 56, 202)),
+    # Umber -> Teal -> Royal Violet
+    ((146, 64, 14), (15, 118, 110), (109, 40, 217)),
+    # Royal Blue -> Ocean Teal -> Emerald
+    ((29, 78, 216), (14, 116, 144), (4, 120, 87)),
 )
 
 
@@ -135,18 +204,23 @@ def colorize_kaomoji_line(
     *,
     mode: KaomojiColorMode = KAOMOJI_COLOR_MODE_SEMANTIC,
     rng: Optional[random.Random] = None,
+    theme: Literal["dark", "light"] = "dark",
 ) -> str:
     """Builds grapheme-safe, run-length-merged colored HTML spans for a Kaomoji line."""
     if not text:
         return ""
 
+    is_light = isinstance(theme, str) and theme.strip().lower() == "light"
+    char_colors = LIGHT_KAOMOJI_CHAR_COLORS if is_light else KAOMOJI_CHAR_COLORS
+    palettes = LIGHT_FALLBACK_GRADIENT_PALETTES if is_light else FALLBACK_GRADIENT_PALETTES
+
     resolved_mode = normalize_kaomoji_color_mode(mode)
     chooser = rng if rng is not None else random
     try:
-        palette_idx = chooser.randrange(len(FALLBACK_GRADIENT_PALETTES))
-        palette = FALLBACK_GRADIENT_PALETTES[palette_idx]
+        palette_idx = chooser.randrange(len(palettes))
+        palette = palettes[palette_idx]
     except Exception:
-        palette = FALLBACK_GRADIENT_PALETTES[0]
+        palette = palettes[0]
     clusters = _split_grapheme_clusters(text)
     total = len(clusters)
 
@@ -171,7 +245,7 @@ def colorize_kaomoji_line(
         else:
             t = 0.0 if total <= 1 else idx / (total - 1)
             if resolved_mode == KAOMOJI_COLOR_MODE_SEMANTIC:
-                next_color = KAOMOJI_CHAR_COLORS.get(cluster[0])
+                next_color = char_colors.get(cluster[0])
                 if next_color is None:
                     next_color = _interpolate_palette(palette, t)
             else:

@@ -4,9 +4,10 @@ from pathlib import Path
 from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import QSystemTrayIcon, QWidget
 from src.core.constants import APP_NAME, APP_VERSION
 from src.core.paths import is_frozen, resource_path
+from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
 
 
 def get_or_create_app_icon() -> QIcon:
@@ -56,7 +57,8 @@ class TechPadSystemTray(QSystemTrayIcon):
         self.activated.connect(self._on_activated)
 
     def _build_menu(self) -> None:
-        menu = QMenu()
+        menu = IridescentGlassMenu()
+        self._tray_menu = menu
 
         self.act_toggle = menu.addAction(f"Show / Hide {APP_NAME} (F8)")
         self.act_toggle.triggered.connect(self.toggle_requested.emit)

@@ -163,3 +163,18 @@ Non-secret customer tenant and administrator metadata now persists in `techpad.d
 - `M365CompanyRepository` (`src/repositories/m365_company_repository.py`): owns schema queries, optimistic revision concurrency checks, FK cascading deletes, and full transactional `replace_all` commits.
 - `PersistentCompanyDirectory` (`src/services/m365_company_store.py`): preserves `CompanyDirectory`'s pure validation API for F7Hub reuse while keeping synthetic preview records (`.example` / `.invalid`) strictly in RAM when `techpad.db` contains zero real companies. Saving or merging a real company automatically clears the synthetic preview without writing synthetic IDs into SQLite.
 - **Export & Pre-Backup Atomic Merge:** Technicians can export persisted companies (`format: "m365.company-directory"`, `version: 1`) or merge incoming JSON files directly from the M365 workspace (`Export JSON` / `Merge JSON`). Every Merge creates a verified timestamped pre-merge JSON backup under `<appDataDir>/backups/company-directory` before committing via `replace_all`; validation errors or optimistic revision conflicts roll back atomically. `SettingsDialog.btn_merge` remains intentionally disabled as the earlier UI prototype guard.
+
+---
+
+## Active Ticket ↔ Company ↔ M365 Automation (Main + Detached 1:1 Parity)
+
+The M365 Launcher automates context preparation from the active ticket while preserving fail-closed safety guards for manual switches and live tenant mismatches:
+
+- **Sole-Administrator Auto-Selection (`CompanyContextService.select_company`):** Selects `preferred_administrator_id` if explicitly configured; otherwise auto-selects the sole administrator when a company has exactly 1 saved admin record (stays blank when 2+ admins exist without a default).
+- **Ticket-Linked Company Auto-Confirmation:** When M365 Launcher auto-selects a company explicitly linked to the active ticket (and no conflicting live session is active), `confirm_company()` is called automatically in both **Synthetic** and **Live Pilot** modes (interactive sign-in remains explicitly required; manual dropdown changes and live-session conflict prompts stay fail-closed).
+- **Unambiguous Target UPN / Object ID Auto-Fill & Quick-Pick (`src/core/m365_ticket_context.py`):** Extracts emails and GUIDs from the active ticket note, excluding saved administrator UPNs and the company's own `tenant_id`. Prioritizes emails matching the linked company's `primary_domain`, `onmicrosoft_domain`, and `additional_verified_domains`. A single unambiguous match auto-fills the target field; 2+ candidates never guess and instead surface the compact `Ticket targets` Quick-Pick dropdown in `CompanyContextPanel`. Manual or resolved targets are preserved for the same `(ticket_id, company_id)` and cleared on ticket switches.
+- **Smart M365 Banner Actions (`M365LauncherWidget`):**
+  - `🔗 Link '<Company>' to Active Ticket` — shown when manually selecting a company that differs from (or is absent on) the active ticket; never silently overwrites ticket metadata.
+  - `🔗 Link & Select '<Company>'` — shown on unlinked tickets when note Tenant GUIDs or email domains unambiguously match a company directory record.
+  - `🏢 Edit '<Company>' in Company Directory` — shown when a linked or matched company is missing Tenant ID / Primary Domain (`is_m365_ready=False`), opening that profile directly in `CompanyDirectoryPage`.
+- **Detached Window 1:1 Parity:** All signals, auto-selection, auto-confirmation, target auto-fill/quick-pick, banner actions, and directory jumps behave identically across `TechPadMainWindow` and `DetachedTicketWindow`.

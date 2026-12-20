@@ -41,7 +41,9 @@ from PySide6.QtWidgets import (
 
 from src.core.constants import JPEG_COMPRESSION_QUALITY, LOCAL_IMAGE_URL_PREFIX
 from src.services.image_service import ImageService
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome, pick_cyber_color
 from src.ui.components.glow_effect import apply_glow_to_buttons
+from src.ui.components.iridescent_glass_menu import apply_glass_popups_to_window
 
 
 class TemplateEditor(QTextEdit):
@@ -319,12 +321,13 @@ class AddTemplateDialog(QDialog):
         selector_layout.addWidget(self.btn_new_template)
 
         self.lbl_mode_badge = QLabel("Mode: Create New")
+        self.lbl_mode_badge.setProperty("cyberColorBox", True)
         self.lbl_mode_badge.setStyleSheet("""
             background-color: #1e3a5f;
             color: #60a5fa;
             border: 1px solid #2563eb;
-            border-radius: 3px;
-            padding: 3px 8px;
+            border-radius: 5px;
+            padding: 3px 9px;
             font-size: 9pt;
             font-weight: bold;
         """)
@@ -334,6 +337,7 @@ class AddTemplateDialog(QDialog):
 
         # 2. Section: Title
         lbl_title = QLabel("Title")
+        lbl_title.setProperty("cyberGradientText", True)
         lbl_title.setStyleSheet("font-weight: bold; color: #9cdcfe; font-size: 11pt;")
         layout.addWidget(lbl_title)
 
@@ -502,6 +506,7 @@ class AddTemplateDialog(QDialog):
 
         # 4. Down Section: Template Text Editor
         lbl_template = QLabel("Template Content")
+        lbl_template.setProperty("cyberGradientText", True)
         lbl_template.setStyleSheet("font-weight: bold; color: #9cdcfe; font-size: 11pt;")
         layout.addWidget(lbl_template)
 
@@ -585,6 +590,8 @@ class AddTemplateDialog(QDialog):
         apply_glow_to_buttons([self])
         from src.ui.components.glow_effect import apply_glow_to_inputs
         apply_glow_to_inputs([self])
+        apply_glass_popups_to_window(self)
+        install_cyber_popup_chrome(self, icon="📋")
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -740,7 +747,7 @@ class AddTemplateDialog(QDialog):
         self.editor.setFocus()
 
     def _pick_text_color(self) -> None:
-        color = QColorDialog.getColor(Qt.white, self, "Select Text Color")
+        color = pick_cyber_color(Qt.white, self, "Select Text Color")
         if color.isValid():
             fmt = QTextCharFormat()
             fmt.setForeground(color)
@@ -748,7 +755,7 @@ class AddTemplateDialog(QDialog):
         self.editor.setFocus()
 
     def _pick_highlight_color(self) -> None:
-        color = QColorDialog.getColor(QColor("#264f78"), self, "Select Highlight Color")
+        color = pick_cyber_color(QColor("#264f78"), self, "Select Highlight Color")
         if color.isValid():
             fmt = QTextCharFormat()
             fmt.setBackground(color)

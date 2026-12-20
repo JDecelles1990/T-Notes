@@ -6,6 +6,7 @@ import json
 from typing import Any, Callable, Optional
 from uuid import uuid4
 
+from src.core.company_csv_importer import CsvImportPlan
 from src.repositories.m365_company_repository import M365CompanyRepository
 from src.services.m365_company_service import domain as validate_domain, guid as validate_guid, utc_now
 
@@ -83,12 +84,18 @@ class CompanyService:
         self,
         company_name: str,
         scratchpad_service: Any,
+        *,
+        company_id: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
-        """Returns active and archived tickets associated with company_name via ScratchpadService."""
+        """Returns active and archived tickets linked to company_id / company_name via ScratchpadService."""
         cleaned = (company_name or "").strip()
-        if not cleaned or scratchpad_service is None:
+        cid = (company_id or "").strip()
+        if (not cleaned and not cid) or scratchpad_service is None:
             return {"active": [], "archived": []}
-        tickets = scratchpad_service.get_tickets_by_client(cleaned)
+        if hasattr(scratchpad_service, "get_tickets_for_company"):
+            tickets = scratchpad_service.get_tickets_for_company(company_id=cid, client_name=cleaned)
+        else:
+            tickets = scratchpad_service.get_tickets_by_client(cleaned)
         active = [t for t in tickets if (t.get("status") or "active") != "archived"]
         archived = [t for t in tickets if (t.get("status") or "") == "archived"]
         return {"active": active, "archived": archived}
@@ -105,6 +112,17 @@ class CompanyService:
         if not cleaned:
             return None
         return self.repo.get_company_by_name(cleaned)
+
+    def find_company_by_lookup_key(self, key_type: str, value: str) -> Optional[dict[str, Any]]:
+        """Looks up a company profile by normalized ('tenant_id' | 'domain', value)."""
+        cleaned = (value or "").strip().lower().rstrip(".")
+        if not key_type or not cleaned:
+            return None
+        if key_type == "tenant_id":
+            return self.repo.get_company_by_tenant_id(cleaned)
+        if key_type == "domain":
+            return self.repo.find_company_by_domain(cleaned)
+        return None
 
     @staticmethod
     def _normalize_optional_m365(
@@ -332,3 +350,120 @@ class CompanyService:
         self.repo.delete_company(existing["company_id"])
         self._sync_m365_directory()
         self.notify_changed()
+
+    def apply_csv_import_plan(self, plan: CsvImportPlan) -> dict[str, int]:
+        """Atomically applies a validated CsvImportPlan and broadcasts a single refresh signal."""
+        skipped_count = len(plan.skipped_rows)
+        if not plan.to_create and not plan.to_update:
+            return {"created": 0, "updated": 0, "skipped": skipped_count}
+
+        now = utc_now()
+        batch_rows: list[dict[str, Any]] = []
+        created_count = 0
+        updated_count = 0
+
+        for item in plan.to_create:
+            clean_domain, clean_tenant, clean_onms = self._normalize_optional_m365(
+                item.primary_domain,
+                item.tenant_id,
+                item.onmicrosoft_domain,
+            )
+            meta_json = self._merge_metadata(
+                item.metadata,
+                contact_name=item.contact_name,
+                contact_email=item.contact_email,
+                contact_phone=item.contact_phone,
+            )
+            batch_rows.append(
+                {
+                    "company_id": str(uuid4()),
+                    "display_name": item.display_name.strip(),
+                    "shortcode": item.shortcode.strip(),
+                    "language": (item.language or "FR-CA").strip() or "FR-CA",
+                    "tenant_id": clean_tenant,
+                    "primary_domain": clean_domain,
+                    "onmicrosoft_domain": clean_onms,
+                    "identity_mode": item.identity_mode.strip(),
+                    "preferred_cloud": "Global",
+                    "contact_name": item.contact_name.strip(),
+                    "contact_email": item.contact_email.strip(),
+                    "contact_phone": item.contact_phone.strip(),
+                    "notes": item.notes.strip(),
+                    "metadata_json": meta_json,
+                    "is_vip": bool(item.is_vip),
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+            created_count += 1
+
+        for upd in plan.to_update:
+            existing = self.repo.get_company(upd.company_id)
+            if existing is None:
+                skipped_count += 1
+                continue
+
+            fu = upd.field_updates
+            raw_domain = fu.get("primary_domain") if not existing.get("primary_domain") else existing.get("primary_domain", "")
+            raw_tenant = fu.get("tenant_id") if not existing.get("tenant_id") else existing.get("tenant_id", "")
+            raw_onms = (
+                fu.get("onmicrosoft_domain")
+                if not existing.get("onmicrosoft_domain")
+                else existing.get("onmicrosoft_domain", "")
+            )
+            clean_domain, clean_tenant, clean_onms = self._normalize_optional_m365(
+                str(raw_domain or ""),
+                str(raw_tenant or ""),
+                str(raw_onms or ""),
+            )
+
+            existing_meta = existing.get("metadata") or {}
+            safe_meta_updates: dict[str, str] = {}
+            for key, val in upd.metadata_updates.items():
+                if key in ALL_METADATA_KEYS and not str(existing_meta.get(key) or "").strip():
+                    safe_meta_updates[key] = str(val).strip()
+
+            c_name = existing.get("contact_name", "") or str(fu.get("contact_name") or "")
+            c_email = existing.get("contact_email", "") or str(fu.get("contact_email") or "")
+            c_phone = existing.get("contact_phone", "") or str(fu.get("contact_phone") or "")
+            meta_json = self._merge_metadata(
+                safe_meta_updates,
+                existing=existing_meta,
+                contact_name=c_name,
+                contact_email=c_email,
+                contact_phone=c_phone,
+            )
+
+            batch_rows.append(
+                {
+                    "company_id": existing["company_id"],
+                    "display_name": existing["display_name"],
+                    "shortcode": existing.get("shortcode", "") or str(fu.get("shortcode") or ""),
+                    "language": (existing.get("language", "") or str(fu.get("language") or "FR-CA")).strip() or "FR-CA",
+                    "tenant_id": clean_tenant,
+                    "primary_domain": clean_domain,
+                    "onmicrosoft_domain": clean_onms,
+                    "identity_mode": existing.get("identity_mode", "") or str(fu.get("identity_mode") or ""),
+                    "preferred_cloud": existing.get("preferred_cloud", "Global"),
+                    "contact_name": c_name.strip(),
+                    "contact_email": c_email.strip(),
+                    "contact_phone": c_phone.strip(),
+                    "notes": existing.get("notes", "") or str(fu.get("notes") or ""),
+                    "metadata_json": meta_json,
+                    "is_vip": bool(existing.get("is_vip", False) or fu.get("is_vip", False)),
+                    "created_at": existing["created_at"],
+                    "updated_at": now,
+                }
+            )
+            updated_count += 1
+
+        if batch_rows:
+            self.repo.batch_upsert_msp_companies(batch_rows)
+            self._sync_m365_directory()
+            self.notify_changed()
+
+        return {
+            "created": created_count,
+            "updated": updated_count,
+            "skipped": skipped_count,
+        }

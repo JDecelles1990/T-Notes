@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
-    QMenu,
     QSizePolicy,
     QSlider,
     QToolBar,
@@ -18,7 +17,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from src.core.constants import LOG_BADGES, TICKET_SKELETONS
+from src.ui.components.cyber_popup_chrome import pick_cyber_color
+from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
 from src.ui.components.stopwatch_widget import TicketStopwatchWidget
+from src.ui.components.table_grid_picker import TableGridPickerPopup
 
 
 class TechPadToolBar(QToolBar):
@@ -42,6 +44,7 @@ class TechPadToolBar(QToolBar):
     send_default_email_requested = Signal()    # Emits to open default email client for active ticket
     summary_dialog_requested = Signal()        # Emits to open interactive summary dialog
     code_block_requested = Signal()
+    table_requested = Signal(int, int, bool)  # Emits (rows, cols, has_header)
     checklist_requested = Signal()      # Emits when checklist button clicked
     split_view_requested = Signal()     # Emits when split view toggle clicked
     mini_hud_requested = Signal()       # Emits when Always-on-Top Mini-HUD toggle clicked
@@ -54,6 +57,8 @@ class TechPadToolBar(QToolBar):
     translate_requested = Signal(bool)   # Emits append_below flag (True on Shift+Click)
     ocr_requested = Signal()             # Emits when 📷 Screenshot OCR is clicked
     kaomoji_requested = Signal(bool)     # Emits alternate_mode flag (True on Shift+Click for opposite color mode)
+    next_steps_requested = Signal(bool)  # Emits offline_only flag (True on Shift+Click)
+    pii_scrubber_requested = Signal(bool) # Emits instant_copy flag (True on Shift+Click)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__("Formatting", parent)
@@ -62,6 +67,7 @@ class TechPadToolBar(QToolBar):
         self._current_editor = None
         self._is_compact: bool = False
         self._history_button_mode: str = "history"
+        self._table_picker_popup: Optional[TableGridPickerPopup] = None
 
         # Row 2 Toolbar: Ticket Workflow, Stopwatch & System Tools
         self.secondary_toolbar = QToolBar("Workflow & Tools", parent)
@@ -77,7 +83,7 @@ class TechPadToolBar(QToolBar):
 
     def update_templates_menu(self, custom_templates: Optional[list] = None) -> None:
         """Populates the Template dropdown menu with skeletons, custom templates, and the add action."""
-        menu = QMenu(self.btn_skeleton)
+        menu = IridescentGlassMenu(parent=self.btn_skeleton)
 
         for name in TICKET_SKELETONS.keys():
             act = menu.addAction(name)
@@ -116,6 +122,16 @@ class TechPadToolBar(QToolBar):
         super().resizeEvent(event)
         self._suppress_extension_buttons()
         self.check_responsive_mode(self.width())
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Updates opacity label and stopwatch styling for 'dark' or 'light' mode without altering layout sizes."""
+        from src.core.theme_tokens import get_theme_tokens
+
+        t = get_theme_tokens(theme_mode)
+        if hasattr(self, "lbl_opacity"):
+            self.lbl_opacity.setStyleSheet(f"color: {t.text_heading}; font-size: 11px; padding-right: 2px;")
+        if hasattr(self, "stopwatch") and self.stopwatch is not None and hasattr(self.stopwatch, "apply_theme"):
+            self.stopwatch.apply_theme(theme_mode)
 
     def _setup_actions(self) -> None:
         # Standard formatting: Bold, Italic, Underline
@@ -158,13 +174,21 @@ class TechPadToolBar(QToolBar):
         self.act_code.setShortcut(QKeySequence("Ctrl+Alt+C"))
         self.act_code.triggered.connect(self._insert_or_toggle_code_block)
 
+        # Insert Rich Table Grid Picker Button (⊞ / Ctrl+Alt+Shift+T)
+        self.btn_table = QToolButton(self)
+        self.btn_table.setText("⊞")
+        self.btn_table.setToolTip("Insert Table (Ctrl+Alt+Shift+T)")
+        self.btn_table.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+        self.btn_table.clicked.connect(self._open_table_picker)
+        self.act_table_btn = self.addWidget(self.btn_table)
+
         # Log Triage Badges Menu / Quick Buttons
         self.sep_badge = self.addSeparator()
         self.btn_badge = QToolButton(self)
         self.btn_badge.setText("🏷️ Tag")
         self.btn_badge.setPopupMode(QToolButton.InstantPopup)
         self.btn_badge.setToolTip("Insert Log Triage Badge (Alt+1..4)")
-        self.badge_menu = QMenu(self.btn_badge)
+        self.badge_menu = IridescentGlassMenu(parent=self.btn_badge)
 
         badge_shortcuts = {
             "PASS": "Alt+1",
@@ -240,7 +264,7 @@ class TechPadToolBar(QToolBar):
         self.btn_more.setObjectName("btnToolbarMore")
         self.btn_more.setToolTip("Additional formatting and insertion tools")
         self.btn_more.setPopupMode(QToolButton.InstantPopup)
-        self.menu_more = QMenu(self.btn_more)
+        self.menu_more = IridescentGlassMenu(parent=self.btn_more)
 
         badge_sub = self.menu_more.addMenu("🏷️ Log Badges")
         for tag_key, info in LOG_BADGES.items():
@@ -252,6 +276,8 @@ class TechPadToolBar(QToolBar):
             act.triggered.connect(lambda checked=False, k=tag_key: self._insert_badge(k))
 
         self.menu_more.addSeparator()
+        act_more_table = self.menu_more.addAction("⊞ Insert Table (3×3) (Ctrl+Alt+Shift+T)")
+        act_more_table.triggered.connect(lambda: self.table_requested.emit(3, 3, True))
         self.menu_more.addAction(self.act_timestamp)
         self.menu_more.addAction(self.act_image)
         self.menu_more.addSeparator()
@@ -293,7 +319,7 @@ class TechPadToolBar(QToolBar):
         self.btn_copy_note.setToolTip("Copy Note: Click to copy rich formatted note with images & colors (Ctrl+Shift+C), or open menu for clean PSA export (Ctrl+Alt+N)")
         self.btn_copy_note.setStyleSheet("padding: 2px 6px;")
 
-        copy_menu = QMenu(self.btn_copy_note)
+        copy_menu = IridescentGlassMenu(parent=self.btn_copy_note)
 
         self.act_copy_formatted = QAction("📋 Copy Formatted Note (Rich Text & Images)", self.secondary_toolbar)
         self.act_copy_formatted.setShortcut(QKeySequence("Ctrl+Shift+C"))
@@ -499,6 +525,26 @@ class TechPadToolBar(QToolBar):
         self.btn_kaomoji.clicked.connect(self._on_kaomoji_clicked)
         self.secondary_toolbar.addWidget(self.btn_kaomoji)
 
+        # 11. Adaptive Next-Step Checklist Generator Button (☑️ / Ctrl+Alt+Shift+L)
+        self.btn_next_steps = QToolButton(self.secondary_toolbar)
+        self.btn_next_steps.setText("☑️")
+        self.btn_next_steps.setToolTip(
+            "Suggest Next Checklist Steps — Ctrl+Alt+Shift+L | Shift+Click for Offline Playbook"
+        )
+        self.btn_next_steps.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+        self.btn_next_steps.clicked.connect(self._on_next_steps_clicked)
+        self.secondary_toolbar.addWidget(self.btn_next_steps)
+
+        # 12. PII Scrubber & Clean KB Exporter Button (🛡️ / Ctrl+Alt+P)
+        self.btn_pii_scrubber = QToolButton(self.secondary_toolbar)
+        self.btn_pii_scrubber.setText("🛡️")
+        self.btn_pii_scrubber.setToolTip(
+            "Scrub PII & Copy Clean KB Note — Ctrl+Alt+P | Click for Preview, Shift+Click for Instant Scrub & Copy"
+        )
+        self.btn_pii_scrubber.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+        self.btn_pii_scrubber.clicked.connect(self._on_pii_scrubber_clicked)
+        self.secondary_toolbar.addWidget(self.btn_pii_scrubber)
+
     @property
     def is_compact(self) -> bool:
         """Returns True if the toolbar is currently displayed in compact mode."""
@@ -526,6 +572,8 @@ class TechPadToolBar(QToolBar):
 
         # Row 2: Compact controls sizing
         if compact:
+            if hasattr(self, "btn_table"):
+                self.btn_table.setStyleSheet("font-size: 12px; padding: 2px 2px;")
             self.btn_copy_note.setText("📋 Copy")
             self.btn_skeleton.setText("Template")
             self.slider_opacity.setFixedWidth(40)
@@ -542,6 +590,8 @@ class TechPadToolBar(QToolBar):
                 btn.setStyleSheet("font-size: 12px; padding: 2px 2px;")
 
         else:
+            if hasattr(self, "btn_table"):
+                self.btn_table.setStyleSheet("font-size: 14px; padding: 2px 3px;")
             self.btn_copy_note.setText("📋 Copy Note")
             self.btn_skeleton.setText("📋 Template")
             self.slider_opacity.setFixedWidth(64)
@@ -637,6 +687,19 @@ class TechPadToolBar(QToolBar):
         if hasattr(self, "btn_ocr"):
             self.btn_ocr.setEnabled(not active)
 
+    def _on_next_steps_clicked(self) -> None:
+        offline_only = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self.next_steps_requested.emit(offline_only)
+
+    def set_next_steps_busy_state(self, active: bool) -> None:
+        """Disables the ☑️ button while an async next-steps job is in flight."""
+        if hasattr(self, "btn_next_steps"):
+            self.btn_next_steps.setEnabled(not active)
+
+    def _on_pii_scrubber_clicked(self) -> None:
+        instant_copy = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self.pii_scrubber_requested.emit(instant_copy)
+
     def _on_opacity_changed(self, value: int) -> None:
         prefix = "" if self.is_compact else "👁️ "
         self.lbl_opacity.setText(f"{prefix}{value}%")
@@ -678,7 +741,7 @@ class TechPadToolBar(QToolBar):
             return
         ed = self._current_editor
         cursor = ed.textCursor()
-        color = QColorDialog.getColor(Qt.white, self, "Select Text Color")
+        color = pick_cyber_color(Qt.white, self, "Select Text Color")
         if color.isValid():
             fmt = QTextCharFormat()
             fmt.setForeground(color)
@@ -690,15 +753,26 @@ class TechPadToolBar(QToolBar):
             return
         ed = self._current_editor
         cursor = ed.textCursor()
-        color = QColorDialog.getColor(QColor("#264f78"), self, "Select Highlight Color")
+        color = pick_cyber_color(QColor("#264f78"), self, "Select Highlight Color")
         if color.isValid():
             fmt = QTextCharFormat()
             fmt.setBackground(color)
             self._apply_char_format(ed, cursor, fmt)
             ed.setFocus()
 
+    def _open_table_picker(self) -> None:
+        """Opens the frameless 8x8 neon grid picker anchored below the ⊞ toolbar button."""
+        popup = TableGridPickerPopup(self)
+        popup.table_configured.connect(self.table_requested.emit)
+        self._table_picker_popup = popup
+        popup.show_below(self.btn_table)
+
     def _insert_or_toggle_code_block(self) -> None:
         if not self._current_editor:
+            return
+        if hasattr(self._current_editor, "_insert_code_block"):
+            self._current_editor._insert_code_block()
+            self._current_editor.setFocus()
             return
         cursor = self._current_editor.textCursor()
         selected = cursor.selectedText()

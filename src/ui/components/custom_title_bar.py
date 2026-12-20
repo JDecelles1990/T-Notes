@@ -105,7 +105,8 @@ class CustomTitleBar(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setMouseTracking(True)
         self.setFixedHeight(36)
-        self.setStyleSheet(_TITLE_BAR_QSS)
+        from src.ui.components.neon_scrollbar import get_global_visual_effects_config
+        self.apply_theme(get_global_visual_effects_config().theme_mode)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 0, 6, 0)
@@ -157,6 +158,13 @@ class CustomTitleBar(QWidget):
     def _target_window(self) -> Optional[QWidget]:
         """Returns the top-level window controlled by this title bar."""
         return self._target_window_ref if self._target_window_ref is not None else self.window()
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Updates the frameless title bar stylesheet for 'dark' or 'light' mode."""
+        from src.ui.styles.theme_qss import build_title_bar_stylesheet
+
+        self._theme_mode = str(theme_mode).strip().lower()
+        self.setStyleSheet(build_title_bar_stylesheet(self._theme_mode))
 
     def set_title(self, text: str) -> None:
         """Updates the title label displayed on the left side of the bar."""

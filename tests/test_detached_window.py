@@ -473,6 +473,72 @@ def test_detached_inline_split_picker_four_concurrent_panes_and_origin_dock_back
         assert scratch_service.get_ticket(tid)["status"] == "active"
 
 
+def test_detached_m365_bottom_bar_parity(isolated_main_window, qapp):
+    """DetachedTicketWindow mirrors Main T-Notes M365 bottom bar: no Categories button, 👉 Active Ticket toggle."""
+    win, _scratch, _session = isolated_main_window
+    tid = win.tab_widget.get_scratchpad_id_at(0)
+    detached = win.detach_active_ticket(tid)
+    assert detached is not None
+    qapp.processEvents()
+
+    assert not hasattr(detached, "btn_m365_categories")
+    assert detached.btn_m365_active_ticket.text() == "👉"
+    assert detached.btn_m365_active_ticket.isVisible() is False
+
+    assert detached.show_m365_workspace() is True
+    qapp.processEvents()
+    launcher = detached.m365_workspace
+    assert launcher is not None
+    assert detached.btn_toggle_split.isVisible() is False
+    assert detached.btn_toggle_drawer.isVisible() is True
+    assert detached.btn_toggle_drawer.isEnabled() is True
+    assert detached.btn_toggle_drawer.text() == "🕰️"
+    assert detached.btn_companies.isVisible() is True
+    assert detached.btn_companies.text() == "🏢"
+    assert detached.btn_dock_back.isVisible() is True
+    assert detached.btn_dock_back.text() == "↩"
+    assert detached.btn_m365_active_ticket.isVisible() is True
+    assert detached.btn_m365_active_ticket.text() == "👉"
+    assert (
+        detached.btn_status_hud.x()
+        < detached.btn_m365.x()
+        < detached.btn_toggle_drawer.x()
+        < detached.btn_companies.x()
+        < detached.btn_dock_back.x()
+        < detached.btn_m365_active_ticket.x()
+    )
+    assert detached.btn_m365_active_ticket.isChecked() is True
+
+    # Status messages must not re-show hidden Split button in M365 mode
+    detached.status_bar.showMessage("Temp M365 notice", 1000)
+    qapp.processEvents()
+    assert detached.btn_toggle_split.isVisible() is False
+    assert detached.btn_toggle_drawer.isVisible() is True
+    assert detached.btn_companies.isVisible() is True
+    assert detached.btn_dock_back.isVisible() is True
+    assert detached.btn_m365_active_ticket.isVisible() is True
+
+    # Clicking 👉 collapses/expands the right Active Ticket sidebar bidirectionally
+    detached.btn_m365_active_ticket.click()
+    qapp.processEvents()
+    assert launcher.ticket_sidebar.isHidden() is True
+    assert launcher.ticket_panel_toggle.isChecked() is False
+
+    launcher.ticket_panel_toggle.setChecked(True)
+    qapp.processEvents()
+    assert detached.btn_m365_active_ticket.isChecked() is True
+    assert launcher.ticket_sidebar.isVisible() is True
+
+    # Returning to Notes hides 👉 and restores normal bottom-bar controls
+    detached.show_notes_workspace()
+    qapp.processEvents()
+    assert detached.btn_m365_active_ticket.isVisible() is False
+    assert detached.btn_toggle_split.isVisible() is True
+    assert detached.btn_toggle_drawer.isVisible() is True
+    assert detached.btn_companies.isVisible() is True
+    assert detached.btn_dock_back.isVisible() is True
+
+
 def test_detached_modules_contain_no_sqlite3_or_raw_sql():
     root = Path(__file__).resolve().parent.parent
     raw_sql_re = re.compile(

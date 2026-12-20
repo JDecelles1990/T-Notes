@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.services.m365_preflight_service import M365PreflightService, PreflightReport
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
 
 
 class M365AuthWorker(QThread):
@@ -108,11 +109,12 @@ class M365DeviceCodeDialog(QDialog):
         layout.addWidget(header)
 
         self.lbl_code = QLabel("Code: Waiting for Microsoft sign-in prompt...", self)
+        self.lbl_code.setProperty("cyberColorBox", True)
         self.lbl_code.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.lbl_code.setStyleSheet(
             "font-family: Consolas, 'Courier New', monospace; font-size: 16px; font-weight: bold; "
-            "padding: 8px; background-color: #161b22; border: 1px solid #30363d; border-radius: 4px; "
-            "color: #58a6ff;"
+            "padding: 9px 12px; background-color: rgba(14, 21, 46, 0.82); border-radius: 7px; "
+            "color: #67e8f9;"
         )
         layout.addWidget(self.lbl_code)
 
@@ -138,6 +140,7 @@ class M365DeviceCodeDialog(QDialog):
         self.btn_cancel = QPushButton("Cancel Sign-In", self)
         self.btn_cancel.clicked.connect(self._request_cancel)
         layout.addWidget(self.btn_cancel)
+        install_cyber_popup_chrome(self, icon="🔐")
 
     def handle_worker_event(self, frame: dict) -> None:
         event_kind = frame.get("event")
@@ -218,6 +221,7 @@ class M365PreflightDialog(QDialog):
             self.refresh_report()
         else:
             self._render_report(self._report)
+        install_cyber_popup_chrome(self, icon="🛡️")
 
     def refresh_report(self) -> PreflightReport:
         self._report = self._service.run_check()

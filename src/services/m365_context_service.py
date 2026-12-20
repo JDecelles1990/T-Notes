@@ -182,6 +182,8 @@ class CompanyContextService:
         self.administrator_upn = ""
         if company and company.preferred_administrator_id:
             self.select_administrator(company.preferred_administrator_id)
+        elif company and len(company.administrators) == 1:
+            self.select_administrator(company.administrators[0].administrator_id)
 
     def select_administrator(self, administrator_id):
         company = self.company

@@ -14,9 +14,23 @@ def match_global_shortcut(
     has_shift: bool,
     has_alt: bool,
 ) -> Optional[str]:
-    """Maps global Ctrl+P / Ctrl+Shift+P / Ctrl+Shift+N / Ctrl+Alt+T shortcuts to action names."""
-    if has_ctrl and has_alt and not has_shift and key == Qt.Key_T:
-        return "translate_selection"
+    """Maps global Ctrl+P / Ctrl+Shift+P / Ctrl+Shift+N / Ctrl+Alt+T / Ctrl+Alt+S / Ctrl+Alt+D / Ctrl+Alt+P / Ctrl+Alt+Shift+L / Ctrl+Alt+Shift+T."""
+    if has_ctrl and has_alt and has_shift:
+        if key == Qt.Key_L:
+            return "suggest_next_steps"
+        if key == Qt.Key_T:
+            return "insert_default_table"
+        return None
+    if has_ctrl and has_alt and not has_shift:
+        if key == Qt.Key_T:
+            return "translate_selection"
+        if key == Qt.Key_S:
+            return "open_similar_tickets"
+        if key == Qt.Key_D:
+            return "suggest_m365_diagnostics"
+        if key == Qt.Key_P:
+            return "open_pii_scrubber"
+        return None
     if not has_ctrl or has_alt:
         return None
     if key == Qt.Key_P:

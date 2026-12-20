@@ -14,7 +14,8 @@ Stores active and archived ticket records.
 | :--- | :--- | :--- | :--- |
 | `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | Unique identifier for the scratchpad. |
 | `ticket_number` | `TEXT` | `NOT NULL` | Ticket reference number (e.g., `INC-4092`, `#10293`). |
-| `client_name` | `TEXT` | `DEFAULT ''` | Client, department, or organization name. |
+| `client_name` | `TEXT` | `DEFAULT ''` | Client, department, or organization display name (kept in sync with `m365_companies.display_name` when linked). |
+| `company_id` | `TEXT` | `DEFAULT NULL`, `FOREIGN KEY REFERENCES m365_companies(company_id) ON DELETE SET NULL` | Relational link to the shared MSP company profile driving M365 Launcher auto-selection, Company Directory linking, and rename propagation. |
 | `title` | `TEXT` | `DEFAULT ''` | Ticket subject or brief summary. |
 | `tags` | `TEXT` | `DEFAULT ''` | Optional comma-separated search tags indexed by FTS5. |
 | `content_html` | `TEXT` | `DEFAULT ''` | Full rich-text document HTML markup. |
@@ -28,6 +29,7 @@ Stores active and archived ticket records.
 **Indexes:**
 ```sql
 CREATE INDEX IF NOT EXISTS idx_scratchpads_status_order ON scratchpads(status, tab_order);
+CREATE INDEX IF NOT EXISTS idx_scratchpads_company_id ON scratchpads(company_id);
 ```
 
 ---
@@ -42,6 +44,10 @@ Dedicated binary storage for inline and attached screenshot JPEGs.
 | `image_name` | `TEXT` | `NOT NULL` | Unique file name referenced in HTML (e.g. `550e8400.jpg`). |
 | `image_data` | `BLOB` | `NOT NULL` | Compressed JPEG binary bytes (quality factor 85). |
 | `mime_type` | `TEXT` | `DEFAULT 'image/jpeg'` | MIME type of the stored image. |
+| `ocr_summary` | `TEXT` | `NOT NULL DEFAULT ''` | 1–2 sentence on-demand Vision OCR triage caption (`qwen3.5:4b`). |
+| `ocr_text` | `TEXT` | `NOT NULL DEFAULT ''` | Verbatim Vision OCR extracted text, error codes, UPNs, and hostnames. |
+| `ocr_model` | `TEXT` | `NOT NULL DEFAULT ''` | Local Ollama model name used for OCR indexing (e.g. `qwen3.5:4b`). |
+| `ocr_updated_at` | `TEXT` | `NOT NULL DEFAULT ''` | ISO-8601 UTC timestamp of the last OCR scan. |
 | `created_at` | `DATETIME` | `DEFAULT CURRENT_TIMESTAMP` | UTC timestamp of image ingestion. |
 
 **Indexes:**
@@ -257,6 +263,9 @@ Database migrations are managed idempotently in `src/database/migrations.py`. On
 
 8. **Local AI Scratchpad Embeddings (`scratchpad_embeddings` & `app_settings`)**:
    - Idempotently creates `scratchpad_embeddings` and `idx_scratchpad_embeddings_model` inside `init_database()` (`src/database/migrations.py`) and seeds `ai_vram_profile = 'gpu16k_cpu_embed'` and `ai_indexing_paused = 'false'` in `app_settings` via `INSERT OR IGNORE`, preserving all existing tables (including `ticket_embeddings`).
+
+9. **On-Demand Screenshot Vision OCR (`scratchpad_images` & `scratchpad_images_ocr_fts`)**:
+   - `_migrate_screenshot_ocr_fts()` in `src/database/migrations.py` inspects `PRAGMA table_info(scratchpad_images)` and adds missing `ocr_summary`, `ocr_text`, `ocr_model`, and `ocr_updated_at` columns (`TEXT NOT NULL DEFAULT ''`), creates `scratchpad_images_ocr_fts` (`unicode61 remove_diacritics 2`, `prefix='2 3'`) plus `scratchpad_images_ocr_ai` / `ad` / `au` triggers, and rebuilds the FTS index on creation.
 
 ---
 

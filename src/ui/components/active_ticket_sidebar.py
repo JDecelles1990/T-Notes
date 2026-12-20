@@ -15,14 +15,15 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
-    QMenu,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from src.core.constants import LOG_BADGES, TICKET_SKELETONS
+from src.ui.components.cyber_popup_chrome import pick_cyber_color
 from src.ui.components.editor import TechPadEditor
+from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
 
 
 class HoverToolButton(QToolButton):
@@ -132,7 +133,7 @@ class ActiveTicketSidebar(QGroupBox):
             "Copy Note: Click to copy rich note (Ctrl+Shift+C), or open menu for clean PSA export (Ctrl+Alt+N)"
         )
         self.btn_copy_note.setStyleSheet(corner_btn_style)
-        copy_menu = QMenu(self.btn_copy_note)
+        copy_menu = IridescentGlassMenu(parent=self.btn_copy_note)
         act_copy_rich = copy_menu.addAction("📋 Copy Formatted Note (Rich Text & Images)")
         act_copy_rich.triggered.connect(self._copy_formatted_note)
         act_copy_clean = copy_menu.addAction("📤 Copy Clean Note for Ticket Tool")
@@ -152,7 +153,7 @@ class ActiveTicketSidebar(QGroupBox):
         self.btn_more.setPopupMode(QToolButton.InstantPopup)
         self.btn_more.setToolTip("Text Features & Formatting (Click or Hover)")
         self.btn_more.setStyleSheet(corner_btn_style)
-        self.menu_text_features = QMenu(self.btn_more)
+        self.menu_text_features = IridescentGlassMenu(parent=self.btn_more)
         self.btn_more.setMenu(self.menu_text_features)
         id_client_row.addWidget(self.btn_more)
 
@@ -193,11 +194,10 @@ class ActiveTicketSidebar(QGroupBox):
 
         self.menu_text_features.addSeparator()
 
-        self.menu_badge = QMenu("🏷️ Log Badges", self.menu_text_features)
+        self.menu_badge = self.menu_text_features.addMenu("🏷️ Log Badges")
         for tag_key, info in LOG_BADGES.items():
             b_act = self.menu_badge.addAction(info["label"])
             b_act.triggered.connect(lambda checked=False, k=tag_key: self._insert_badge(k))
-        self.menu_text_features.addMenu(self.menu_badge)
 
         self.menu_text_features.addSeparator()
 
@@ -291,6 +291,30 @@ class ActiveTicketSidebar(QGroupBox):
 
         if not lazy_editor:
             self.ensure_ticket_editor()
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Restyles ActiveTicketSidebar header card, labels, buttons, and stopwatch for theme."""
+        from src.ui.styles.theme_qss import build_active_ticket_sidebar_stylesheets
+
+        styles = build_active_ticket_sidebar_stylesheets(theme_mode)
+        if hasattr(self, "ticket_header_card"):
+            self.ticket_header_card.setStyleSheet(styles["header_card"])
+        if hasattr(self, "lbl_ticket_id"):
+            self.lbl_ticket_id.setStyleSheet(styles["ticket_id"])
+        if hasattr(self, "lbl_ticket_client"):
+            self.lbl_ticket_client.setStyleSheet(styles["ticket_client"])
+        if hasattr(self, "lbl_ticket_subject"):
+            self.lbl_ticket_subject.setStyleSheet(styles["ticket_subject"])
+        if hasattr(self, "lbl_sidebar_stopwatch"):
+            self.lbl_sidebar_stopwatch.setStyleSheet(styles["stopwatch_lbl"])
+        if hasattr(self, "btn_sidebar_stopwatch_toggle"):
+            self.btn_sidebar_stopwatch_toggle.setStyleSheet(styles["btn_sw_toggle"])
+        if hasattr(self, "btn_sidebar_stopwatch_reset"):
+            self.btn_sidebar_stopwatch_reset.setStyleSheet(styles["btn_sw_reset"])
+        for attr in ("btn_template", "btn_copy_note", "btn_more", "btn_close"):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setStyleSheet(styles["corner_btn"])
 
     @property
     def ticket_editor(self) -> Optional[TechPadEditor]:
@@ -507,7 +531,7 @@ class ActiveTicketSidebar(QGroupBox):
     def _pick_text_color(self) -> None:
         ed = self.ensure_ticket_editor()
         cursor = ed.textCursor()
-        color = QColorDialog.getColor(Qt.white, self, "Select Text Color")
+        color = pick_cyber_color(Qt.white, self, "Select Text Color")
         if color.isValid():
             fmt = QTextCharFormat()
             fmt.setForeground(color)
@@ -518,7 +542,7 @@ class ActiveTicketSidebar(QGroupBox):
     def _pick_highlight_color(self) -> None:
         ed = self.ensure_ticket_editor()
         cursor = ed.textCursor()
-        color = QColorDialog.getColor(QColor("#264f78"), self, "Select Highlight Color")
+        color = pick_cyber_color(QColor("#264f78"), self, "Select Highlight Color")
         if color.isValid():
             fmt = QTextCharFormat()
             fmt.setBackground(color)
@@ -528,15 +552,7 @@ class ActiveTicketSidebar(QGroupBox):
 
     def _insert_code_block(self) -> None:
         ed = self.ensure_ticket_editor()
-        cursor = ed.textCursor()
-        selected = cursor.selectedText()
-        content = selected if selected else "# CLI / PowerShell Output"
-        snippet = (
-            '<div style="background-color: #252526; border: 1px solid #3c3c3c; '
-            'border-radius: 4px; padding: 6px; font-family: Consolas, monospace; color: #9cdcfe;">'
-            f"<code>{content}</code></div><br>"
-        )
-        cursor.insertHtml(snippet)
+        ed._insert_code_block()
         ed.setFocus()
 
     def _insert_badge(self, tag_key: str) -> None:
@@ -594,7 +610,7 @@ class ActiveTicketSidebar(QGroupBox):
         """Updates the sidebar template menu with built-in and custom templates."""
         if not hasattr(self, "btn_template"):
             return
-        template_menu = QMenu(self.btn_template)
+        template_menu = IridescentGlassMenu(parent=self.btn_template)
         for name in TICKET_SKELETONS.keys():
             act = template_menu.addAction(name)
             act.triggered.connect(lambda checked=False, n=name: self._insert_template(n))

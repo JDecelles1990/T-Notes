@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -18,11 +19,20 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 from src.core.constants import APP_NAME
+from src.core.iridescent_fx import (
+    VisualEffectsConfig,
+    preset_calm_screenshare,
+    preset_full_prism,
+    preset_minimal_classic,
+    sanitize_visual_effects_config,
+    visual_effects_config_to_settings,
+)
 from src.core.kaomoji_colorizer import (
     KAOMOJI_COLOR_MODE_GRADIENT,
     KAOMOJI_COLOR_MODE_SEMANTIC,
@@ -33,9 +43,31 @@ from src.services.ai.ollama_helper import (
     PROFILE_GPU16K_CPU_EMBED,
 )
 from src.services.ollama_client import OllamaClient
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
+from src.ui.components.iridescent_glass_menu import apply_glass_popups_to_window
+from src.ui.components.neon_scrollbar import install_iridescent_scrollbars
 from src.services.translation_service import TranslationService
 from src.ui.components.glow_effect import apply_glow_to_buttons
 from src.ui.components.translation_worker import ArgosInstallWorker
+
+
+class _LegacyIridescentToggleProxy:
+    """Backward-compatible proxy mimicking QCheckBox for legacy chk_iridescent_fx callers."""
+
+    def __init__(self, dialog: "SettingsDialog") -> None:
+        self._dialog = dialog
+
+    def isChecked(self) -> bool:
+        return bool(
+            self._dialog.chk_fx_caret.isChecked()
+            or self._dialog.chk_fx_scrollbars.isChecked()
+        )
+
+    def setChecked(self, checked: bool) -> None:
+        flag = bool(checked)
+        self._dialog.chk_fx_caret.setChecked(flag)
+        self._dialog.chk_fx_sparks.setChecked(flag)
+        self._dialog.chk_fx_scrollbars.setChecked(flag)
 
 
 class SettingsDialog(QDialog):
@@ -51,22 +83,62 @@ class SettingsDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle(f"{APP_NAME} Preferences")
-        self.setMinimumWidth(480)
+        self.setMinimumSize(500, 480)
+        self.resize(560, 660)
         self.setModal(True)
 
         self._settings = current_settings
+        init_fx = sanitize_visual_effects_config(self._settings)
+        self._theme_mode = init_fx.theme_mode
+        self._legacy_iridescent_proxy = _LegacyIridescentToggleProxy(self)
         self.autostart_service = autostart_service
         self.backup_service = backup_service
         self._ai_status_text = ai_status_text
         self._setup_ui()
+        self.apply_theme(self._theme_mode)
+        apply_glass_popups_to_window(self)
+        install_cyber_popup_chrome(self, title=f"⚙️ {APP_NAME} Preferences")
+
+    @property
+    def chk_iridescent_fx(self) -> _LegacyIridescentToggleProxy:
+        """Backward-compatible proxy reflecting combined caret/scrollbar toggle state."""
+        return self._legacy_iridescent_proxy
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setSpacing(14)
-        layout.setContentsMargins(20, 20, 20, 20)
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setSpacing(10)
+        outer_layout.setContentsMargins(16, 12, 16, 14)
 
-        form = QFormLayout()
-        form.setSpacing(12)
+        self.hdr_label = QLabel(f"⚙️ {APP_NAME} Preferences", self)
+        self.hdr_label.setObjectName("HeaderTitle")
+        self.hdr_label.setStyleSheet("font-size: 12.5pt; font-weight: 800; color: #67e8f9;")
+        outer_layout.addWidget(self.hdr_label)
+
+        self.scroll_area = QScrollArea(self)
+        self.scroll_area.setObjectName("preferencesScrollArea")
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.setStyleSheet(
+            "QScrollArea#preferencesScrollArea { background: transparent; border: none; }"
+            "QWidget#preferencesScrollContent { background: transparent; }"
+        )
+        install_iridescent_scrollbars(
+            self.scroll_area,
+            horizontal_policy=Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+            vertical_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+        )
+
+        content_widget = QWidget(self.scroll_area)
+        content_widget.setObjectName("preferencesScrollContent")
+        layout = QVBoxLayout(content_widget)
+        layout.setSpacing(10)
+        layout.setContentsMargins(2, 2, 6, 2)
+        self.scroll_area.setWidget(content_widget)
+        outer_layout.addWidget(self.scroll_area, 1)
+
+        general_group = QGroupBox("General & Workspace", content_widget)
+        form = QFormLayout(general_group)
+        form.setSpacing(8)
 
         # 1. Ticket Prefix
         self.txt_prefix = QLineEdit(self._settings.get("ticket_prefix", "INC-"))
@@ -119,24 +191,6 @@ class SettingsDialog(QDialog):
         self.chk_smart_restore.setChecked(self._settings.get("smart_restore_enabled", "true") == "true")
         form.addRow("Session Recovery:", self.chk_smart_restore)
 
-        # 7b. Animated Iridescent Caret & Scrollbars
-        self.chk_iridescent_fx = QCheckBox("Animated Iridescent Caret & Scrollbars")
-        iridescent_raw = self._settings.get("iridescent_fx_enabled", "true").strip().lower()
-        self.chk_iridescent_fx.setChecked(iridescent_raw in ("true", "1", "yes"))
-        form.addRow("Visual Effects:", self.chk_iridescent_fx)
-
-        # 7c. Kaomoji Line Colors
-        self.combo_kaomoji_color_mode = QComboBox()
-        self.combo_kaomoji_color_mode.addItem("Semantic Per-Character (Default)", KAOMOJI_COLOR_MODE_SEMANTIC)
-        self.combo_kaomoji_color_mode.addItem("Random 3-Color Neon Gradient", KAOMOJI_COLOR_MODE_GRADIENT)
-        curr_kaomoji_mode = normalize_kaomoji_color_mode(
-            self._settings.get("kaomoji_color_mode", KAOMOJI_COLOR_MODE_SEMANTIC)
-        )
-        self.combo_kaomoji_color_mode.setCurrentIndex(
-            1 if curr_kaomoji_mode == KAOMOJI_COLOR_MODE_GRADIENT else 0
-        )
-        form.addRow("Kaomoji Line Colors:", self.combo_kaomoji_color_mode)
-
         # 8. Technician Name & Email (for summaries & sign-offs)
         self.txt_technician_name = QLineEdit(self._settings.get("technician_name", ""))
         self.txt_technician_name.setPlaceholderText("e.g. Jonathan Decelles")
@@ -154,10 +208,110 @@ class SettingsDialog(QDialog):
         self.combo_default_language.setCurrentIndex(1 if curr_lang == "fr" else 0)
         form.addRow("Default Summary Language:", self.combo_default_language)
 
-        layout.addLayout(form)
+        layout.addWidget(general_group)
+
+        # Appearance & Visual Effects Group (Granular Control Center)
+        self.appearance_group = QGroupBox("Appearance & Visual Effects", content_widget)
+        self.appearance_group.setObjectName("appearanceEffectsGroup")
+        self.appearance_group.setStyleSheet("""
+            QGroupBox {
+                color: #9cdcfe;
+                font-weight: bold;
+                border: 1px solid #3c3c3c;
+                border-radius: 4px;
+                margin-top: 8px;
+                padding-top: 10px;
+            }
+        """)
+        fx_layout = QVBoxLayout(self.appearance_group)
+        fx_layout.setSpacing(6)
+
+        # Theme Mode Selector (top of Appearance & Visual Effects)
+        theme_row = QFormLayout()
+        theme_row.setSpacing(6)
+        self.combo_theme_mode = QComboBox(self.appearance_group)
+        self.combo_theme_mode.setObjectName("comboThemeMode")
+        self.combo_theme_mode.addItem("🌙 Cyber Neon Aurora (Dark)", "dark")
+        self.combo_theme_mode.addItem("☀️ Prism Glass (Light)", "light")
+        self.combo_theme_mode.currentIndexChanged.connect(self._on_theme_combo_changed)
+        theme_row.addRow("Theme:", self.combo_theme_mode)
+        fx_layout.addLayout(theme_row)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        self.btn_preset_full_prism = QPushButton("✨ Full Prism", self.appearance_group)
+        self.btn_preset_full_prism.setToolTip("Enable all visual effects at normal intensity and speed")
+        self.btn_preset_full_prism.clicked.connect(
+            lambda: self._apply_visual_effects_to_controls(preset_full_prism(self._theme_mode))
+        )
+
+        self.btn_preset_calm = QPushButton("🌊 Calm (Screen-Share)", self.appearance_group)
+        self.btn_preset_calm.setToolTip("Subtle, slow caret & scrollbars only; disable sparks, aurora glow & image neon")
+        self.btn_preset_calm.clicked.connect(
+            lambda: self._apply_visual_effects_to_controls(preset_calm_screenshare(self._theme_mode))
+        )
+
+        self.btn_preset_minimal = QPushButton("⚡ Minimal / Classic", self.appearance_group)
+        self.btn_preset_minimal.setToolTip("Disable all animated visual effects (native caret & clean static scrollbars)")
+        self.btn_preset_minimal.clicked.connect(
+            lambda: self._apply_visual_effects_to_controls(preset_minimal_classic(self._theme_mode))
+        )
+
+        preset_row.addWidget(self.btn_preset_full_prism)
+        preset_row.addWidget(self.btn_preset_calm)
+        preset_row.addWidget(self.btn_preset_minimal)
+        fx_layout.addLayout(preset_row)
+
+        self.chk_fx_caret = QCheckBox("Animated Iridescent Caret", self.appearance_group)
+        self.chk_fx_sparks = QCheckBox("Typing Sparks & Keystroke Glow", self.appearance_group)
+        self.chk_fx_scrollbars = QCheckBox("Animated Iridescent Scrollbars", self.appearance_group)
+        self.chk_fx_aurora_glow = QCheckBox("Aurora Borders & Glow Accents", self.appearance_group)
+        self.chk_fx_image_editor_neon = QCheckBox("Image Editor Neon Trails & Ripples", self.appearance_group)
+        self.chk_glass_context_menu = QCheckBox("Animated Translucent Glass Context Menu", self.appearance_group)
+
+        self.chk_fx_caret.toggled.connect(self._sync_sparks_checkbox_state)
+
+        for chk in (
+            self.chk_fx_caret,
+            self.chk_fx_sparks,
+            self.chk_fx_scrollbars,
+            self.chk_fx_aurora_glow,
+            self.chk_fx_image_editor_neon,
+            self.chk_glass_context_menu,
+        ):
+            fx_layout.addWidget(chk)
+
+        fx_form = QFormLayout()
+        fx_form.setSpacing(6)
+
+        self.combo_fx_intensity = QComboBox(self.appearance_group)
+        self.combo_fx_intensity.addItem("Subtle", "subtle")
+        self.combo_fx_intensity.addItem("Normal", "normal")
+        self.combo_fx_intensity.addItem("Vivid", "vivid")
+        fx_form.addRow("Effect Intensity:", self.combo_fx_intensity)
+
+        self.combo_fx_speed = QComboBox(self.appearance_group)
+        self.combo_fx_speed.addItem("Slow", "slow")
+        self.combo_fx_speed.addItem("Normal", "normal")
+        self.combo_fx_speed.addItem("Fast", "fast")
+        fx_form.addRow("Animation Speed:", self.combo_fx_speed)
+
+        self.combo_kaomoji_color_mode = QComboBox(self.appearance_group)
+        self.combo_kaomoji_color_mode.addItem("Semantic Per-Character (Default)", KAOMOJI_COLOR_MODE_SEMANTIC)
+        self.combo_kaomoji_color_mode.addItem("Random 3-Color Neon Gradient", KAOMOJI_COLOR_MODE_GRADIENT)
+        fx_form.addRow("Kaomoji Line Colors:", self.combo_kaomoji_color_mode)
+
+        fx_layout.addLayout(fx_form)
+        layout.addWidget(self.appearance_group)
+
+        # Initialize all visual effect controls from sanitized persisted settings
+        self._apply_visual_effects_to_controls(sanitize_visual_effects_config(self._settings))
+        glass_menu_raw = self._settings.get("fx_glass_context_menu_enabled", "true").strip().lower()
+        self.chk_glass_context_menu.setChecked(glass_menu_raw in ("true", "1", "yes"))
 
         # Translation (FR -> EN) Group
-        translation_group = QGroupBox("Translation (FR → EN)")
+        self.translation_group = QGroupBox("Translation (FR → EN)")
+        translation_group = self.translation_group
         translation_group.setStyleSheet("""
             QGroupBox {
                 color: #9cdcfe;
@@ -210,7 +364,8 @@ class SettingsDialog(QDialog):
         layout.addWidget(translation_group)
 
         # Local AI (Ollama) Group
-        ai_group = QGroupBox("Local AI (Ollama)")
+        self.ai_group = QGroupBox("Local AI (Ollama)")
+        ai_group = self.ai_group
         ai_group.setStyleSheet("""
             QGroupBox {
                 color: #9cdcfe;
@@ -264,7 +419,8 @@ class SettingsDialog(QDialog):
         layout.addWidget(ai_group)
 
         # Backup & Export Group
-        backup_group = QGroupBox("Data Safety & Notes Export")
+        self.backup_group = QGroupBox("Data Safety & Notes Export")
+        backup_group = self.backup_group
         backup_group.setStyleSheet("""
             QGroupBox {
                 color: #9cdcfe;
@@ -305,25 +461,114 @@ class SettingsDialog(QDialog):
         self.merge_status.setWordWrap(True)
         layout.addWidget(self.merge_status)
 
-        # Dialog Buttons
+        # Dialog Buttons (pinned beneath scroll area)
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
 
-        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel = QPushButton("Cancel", self)
         self.btn_cancel.setObjectName("btnCancel")
         self.btn_cancel.clicked.connect(self.reject)
 
-        self.btn_save = QPushButton("Save Preferences")
+        self.btn_save = QPushButton("Save Preferences", self)
         self.btn_save.setDefault(True)
         self.btn_save.clicked.connect(self._on_save_clicked)
 
         btn_layout.addWidget(self.btn_cancel)
         btn_layout.addWidget(self.btn_save)
-        layout.addLayout(btn_layout)
+        outer_layout.addLayout(btn_layout)
 
         apply_glow_to_buttons([self])
         from src.ui.components.glow_effect import apply_glow_to_inputs
         apply_glow_to_inputs([self])
+
+    def _on_theme_combo_changed(self, _index: int) -> None:
+        val = str(self.combo_theme_mode.currentData() or "dark").strip().lower()
+        self._theme_mode = "light" if val == "light" else "dark"
+        self.apply_theme(self._theme_mode)
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Restyles Preferences labels and group boxes for 'dark' or 'light' mode."""
+        from src.core.theme_tokens import get_theme_tokens
+
+        mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        t = get_theme_tokens(mode)
+        if hasattr(self, "hdr_label"):
+            self.hdr_label.setStyleSheet(f"font-size: 12.5pt; font-weight: 800; color: {t.text_accent};")
+        gb_qss = (
+            f"QGroupBox {{ color: {t.text_heading}; font-weight: bold; "
+            f"border: 1px solid {t.border_hex}; border-radius: 4px; "
+            f"margin-top: 10px; padding-top: 12px; }}"
+        )
+        for attr in ("appearance_group", "translation_group", "ai_group", "backup_group"):
+            grp = getattr(self, attr, None)
+            if grp is not None:
+                grp.setStyleSheet(gb_qss)
+        for lbl_attr in ("lbl_argos_status", "lbl_ai_status"):
+            lbl = getattr(self, lbl_attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(f"color: {t.text_heading}; font-size: 9pt;")
+        if hasattr(self, "merge_status"):
+            self.merge_status.setStyleSheet(f"color: {t.text_secondary}; font-size: 9pt;")
+        chrome = getattr(self, "_cyber_popup_chrome", None)
+        if chrome is not None and hasattr(chrome, "apply_theme"):
+            chrome.apply_theme(mode)
+
+    def _sync_sparks_checkbox_state(self, caret_checked: bool) -> None:
+        """Auto-unchecks and disables Typing Sparks when Iridescent Caret is unchecked."""
+        if not caret_checked:
+            self.chk_fx_sparks.setChecked(False)
+            self.chk_fx_sparks.setEnabled(False)
+        else:
+            self.chk_fx_sparks.setEnabled(True)
+
+    @staticmethod
+    def _set_combo_by_data(combo: QComboBox, value: str) -> None:
+        idx = combo.findData(value)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def _apply_visual_effects_to_controls(self, config: VisualEffectsConfig) -> None:
+        """Updates all Appearance & Visual Effects controls immediately from config."""
+        cfg = sanitize_visual_effects_config(config)
+        self._theme_mode = cfg.theme_mode
+        if hasattr(self, "combo_theme_mode"):
+            self.combo_theme_mode.blockSignals(True)
+            self._set_combo_by_data(self.combo_theme_mode, cfg.theme_mode)
+            self.combo_theme_mode.blockSignals(False)
+        self.chk_fx_caret.setChecked(bool(cfg.iridescent_caret_enabled))
+        self.chk_fx_sparks.setEnabled(bool(cfg.iridescent_caret_enabled))
+        self.chk_fx_sparks.setChecked(bool(cfg.typing_sparks_enabled))
+        self.chk_fx_scrollbars.setChecked(bool(cfg.iridescent_scrollbars_enabled))
+        self.chk_fx_aurora_glow.setChecked(bool(cfg.aurora_glow_enabled))
+        self.chk_fx_image_editor_neon.setChecked(bool(cfg.image_editor_neon_enabled))
+        self._set_combo_by_data(self.combo_fx_intensity, cfg.intensity)
+        self._set_combo_by_data(self.combo_fx_speed, cfg.speed)
+        self._set_combo_by_data(self.combo_kaomoji_color_mode, cfg.kaomoji_color_mode)
+
+    def get_visual_effects_config(self) -> VisualEffectsConfig:
+        """Builds a sanitized VisualEffectsConfig from the current Preferences controls."""
+        caret_on = self.chk_fx_caret.isChecked()
+        sparks_on = self.chk_fx_sparks.isChecked() if caret_on else False
+        selected_theme = (
+            str(self.combo_theme_mode.currentData() or self._theme_mode)
+            if hasattr(self, "combo_theme_mode")
+            else self._theme_mode
+        )
+        return sanitize_visual_effects_config(
+            VisualEffectsConfig(
+                theme_mode=selected_theme,  # type: ignore[arg-type]
+                iridescent_caret_enabled=caret_on,
+                typing_sparks_enabled=sparks_on,
+                iridescent_scrollbars_enabled=self.chk_fx_scrollbars.isChecked(),
+                aurora_glow_enabled=self.chk_fx_aurora_glow.isChecked(),
+                image_editor_neon_enabled=self.chk_fx_image_editor_neon.isChecked(),
+                kaomoji_color_mode=normalize_kaomoji_color_mode(
+                    self.combo_kaomoji_color_mode.currentData()
+                ),
+                intensity=str(self.combo_fx_intensity.currentData() or "normal"),  # type: ignore[arg-type]
+                speed=str(self.combo_fx_speed.currentData() or "normal"),  # type: ignore[arg-type]
+            )
+        )
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -411,7 +656,8 @@ class SettingsDialog(QDialog):
 
     def get_settings(self) -> Dict[str, str]:
         """Returns the dictionary of configured settings."""
-        return {
+        fx_cfg = self.get_visual_effects_config()
+        result: Dict[str, str] = {
             "ticket_prefix": self.txt_prefix.text().strip() or "INC-",
             "auto_save_delay_ms": str(self.spin_debounce.value()),
             "jpeg_quality": str(self.spin_quality.value()),
@@ -419,8 +665,7 @@ class SettingsDialog(QDialog):
             "window_opacity": str(self.spin_opacity.value()),
             "autostart_enabled": "true" if self.chk_autostart.isChecked() else "false",
             "smart_restore_enabled": "true" if self.chk_smart_restore.isChecked() else "false",
-            "iridescent_fx_enabled": "true" if self.chk_iridescent_fx.isChecked() else "false",
-            "kaomoji_color_mode": normalize_kaomoji_color_mode(self.combo_kaomoji_color_mode.currentData()),
+            "fx_glass_context_menu_enabled": "true" if self.chk_glass_context_menu.isChecked() else "false",
             "technician_name": self.txt_technician_name.text().strip(),
             "technician_email": self.txt_technician_email.text().strip(),
             "summary_default_language": self.combo_default_language.currentData() or "en",
@@ -434,3 +679,5 @@ class SettingsDialog(QDialog):
             ),
             "ai_indexing_paused": "true" if self.chk_ai_pause_indexing.isChecked() else "false",
         }
+        result.update(visual_effects_config_to_settings(fx_cfg))
+        return result

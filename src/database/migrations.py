@@ -137,6 +137,9 @@ def init_database(db_manager: DatabaseManager) -> None:
     # 8b. Migrate m365_companies to allow optional tenant_id/primary_domain + MSP contact/VIP fields
     _migrate_m365_companies(conn)
 
+    # 8c. Ensure scratchpads.company_id FK exists and backfill exact case-insensitive matches
+    _migrate_scratchpads_company_link(conn)
+
     # 9. Apply versioned history FTS5 migration, sync triggers, and initial backfill
     migrate_history_fts(conn)
     with conn:
@@ -162,6 +165,113 @@ def init_database(db_manager: DatabaseManager) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_scratchpad_embeddings_model ON scratchpad_embeddings(model);"
         )
+
+    # 12. Ensure additive scratchpad_images Vision OCR columns & companion FTS5 index exist
+    _migrate_screenshot_ocr_fts(conn)
+
+
+def _migrate_screenshot_ocr_fts(conn: sqlite3.Connection) -> None:
+    """Idempotently add Vision OCR columns to scratchpad_images and sync scratchpad_images_ocr_fts."""
+    with conn:
+        img_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(scratchpad_images);").fetchall()}
+        if not img_cols:
+            return
+        for col in ("ocr_summary", "ocr_text", "ocr_model", "ocr_updated_at"):
+            if col not in img_cols:
+                conn.execute(f"ALTER TABLE scratchpad_images ADD COLUMN {col} TEXT NOT NULL DEFAULT '';")
+
+        fts_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scratchpad_images_ocr_fts';"
+        ).fetchone() is not None
+
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS scratchpad_images_ocr_fts USING fts5(
+                ocr_summary,
+                ocr_text,
+                content='scratchpad_images',
+                content_rowid='id',
+                tokenize='unicode61 remove_diacritics 2',
+                prefix='2 3'
+            );
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS scratchpad_images_ocr_ai
+            AFTER INSERT ON scratchpad_images BEGIN
+                INSERT INTO scratchpad_images_ocr_fts(rowid, ocr_summary, ocr_text)
+                VALUES (new.id, coalesce(new.ocr_summary, ''), coalesce(new.ocr_text, ''));
+            END;
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS scratchpad_images_ocr_ad
+            AFTER DELETE ON scratchpad_images BEGIN
+                INSERT INTO scratchpad_images_ocr_fts(scratchpad_images_ocr_fts, rowid, ocr_summary, ocr_text)
+                VALUES ('delete', old.id, coalesce(old.ocr_summary, ''), coalesce(old.ocr_text, ''));
+            END;
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS scratchpad_images_ocr_au
+            AFTER UPDATE OF ocr_summary, ocr_text ON scratchpad_images BEGIN
+                INSERT INTO scratchpad_images_ocr_fts(scratchpad_images_ocr_fts, rowid, ocr_summary, ocr_text)
+                VALUES ('delete', old.id, coalesce(old.ocr_summary, ''), coalesce(old.ocr_text, ''));
+                INSERT INTO scratchpad_images_ocr_fts(rowid, ocr_summary, ocr_text)
+                VALUES (new.id, coalesce(new.ocr_summary, ''), coalesce(new.ocr_text, ''));
+            END;
+            """
+        )
+
+        if not fts_exists:
+            conn.execute("INSERT INTO scratchpad_images_ocr_fts(scratchpad_images_ocr_fts) VALUES('rebuild');")
+
+
+def _migrate_scratchpads_company_link(conn: sqlite3.Connection) -> None:
+    """Idempotently adds scratchpads.company_id FK and backfills matching m365_companies links."""
+    scratch_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(scratchpads);").fetchall()}
+    if not scratch_cols:
+        return
+
+    with conn:
+        if "company_id" not in scratch_cols:
+            conn.execute(
+                "ALTER TABLE scratchpads ADD COLUMN company_id TEXT DEFAULT NULL "
+                "REFERENCES m365_companies(company_id) ON DELETE SET NULL;"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_scratchpads_company_id ON scratchpads(company_id);"
+        )
+
+        has_companies = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'm365_companies';"
+            ).fetchone()
+            is not None
+        )
+        if has_companies:
+            conn.execute(
+                """
+                UPDATE scratchpads
+                SET company_id = (
+                    SELECT c.company_id FROM m365_companies c
+                    WHERE c.display_name = scratchpads.client_name COLLATE NOCASE
+                    LIMIT 1
+                )
+                WHERE (company_id IS NULL OR company_id = '')
+                  AND trim(COALESCE(client_name, '')) != ''
+                  AND EXISTS (
+                      SELECT 1 FROM m365_companies c
+                      WHERE c.display_name = scratchpads.client_name COLLATE NOCASE
+                  );
+                """
+            )
 
 
 def _migrate_m365_companies(conn: sqlite3.Connection) -> None:

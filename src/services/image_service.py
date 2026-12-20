@@ -1,14 +1,25 @@
 """Image processing service for compressing and managing embedded screenshots."""
 
+from datetime import datetime, timezone
 import io
 import re
 import uuid
-from typing import Optional, Set, Tuple, Union
+from typing import Any, Optional, Set, Tuple, Union
 from PIL import Image
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QUrl
 from PySide6.QtGui import QImage, QTextDocument
 from src.core.constants import JPEG_COMPRESSION_QUALITY, LOCAL_IMAGE_URL_PREFIX
+from src.core.ollama_actions import (
+    DEFAULT_OLLAMA_CHAT_MODEL,
+    build_searchable_ocr_text,
+    format_ocr_dialog_text,
+    format_ocr_note_caption,
+)
 from src.repositories.image_repository import ImageRepository
+from src.services.ollama_action_service import (
+    DEFAULT_OLLAMA_BASE_URL,
+    extract_screenshot_ocr,
+)
 
 
 class ImageService:
@@ -137,3 +148,99 @@ class ImageService:
 
         # Delete any images in DB that were removed from the document
         self.repo.delete_unreferenced_images(scratchpad_id, active_names)
+
+    def get_image_ocr(
+        self,
+        image_uuid: str,
+        scratchpad_id: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Reads stored Vision OCR caption/text metadata for an embedded image."""
+        if not self.repo:
+            return None
+        return self.repo.get_image_ocr(image_uuid, scratchpad_id=scratchpad_id)
+
+    def save_image_ocr(
+        self,
+        image_uuid: str,
+        ocr_summary: str,
+        ocr_text: str,
+        ocr_model: str,
+        ocr_updated_at: Optional[str] = None,
+        *,
+        scratchpad_id: Optional[int] = None,
+    ) -> bool:
+        """Persists Vision OCR text onto scratchpad_images, updating scratchpad_images_ocr_fts."""
+        if not self.repo:
+            return False
+        ts = ocr_updated_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return self.repo.update_image_ocr(
+            image_uuid,
+            ocr_summary=ocr_summary,
+            ocr_text=ocr_text,
+            ocr_model=ocr_model,
+            ocr_updated_at=ts,
+            scratchpad_id=scratchpad_id,
+        )
+
+    def index_screenshot_ocr(
+        self,
+        image_uuid: str,
+        base_url: str = DEFAULT_OLLAMA_BASE_URL,
+        model: str = DEFAULT_OLLAMA_CHAT_MODEL,
+        *,
+        scratchpad_id: Optional[int] = None,
+        fallback_bytes: Optional[bytes] = None,
+        timeout_s: float = 45.0,
+        transport: Any = None,
+        client: Any = None,
+    ) -> dict[str, Any]:
+        """Runs on-demand local Ollama Vision OCR on a saved image BLOB and persists FTS5 OCR text."""
+        if not self.repo:
+            raise RuntimeError("Image repository is unavailable.")
+        clean_name = str(image_uuid or "").strip()
+        if clean_name.startswith(LOCAL_IMAGE_URL_PREFIX):
+            clean_name = clean_name[len(LOCAL_IMAGE_URL_PREFIX) :]
+        clean_name = clean_name.strip("/")
+
+        blob = self.repo.get_image_blob(clean_name, scratchpad_id=scratchpad_id)
+        if not blob and fallback_bytes:
+            if scratchpad_id is not None:
+                self.repo.save_image(int(scratchpad_id), clean_name, fallback_bytes, mime_type="image/jpeg")
+            blob = fallback_bytes
+        if not blob:
+            raise ValueError(f"Screenshot BLOB not found for {clean_name!r}.")
+
+        active_model = (
+            getattr(client, "model", None) or model or DEFAULT_OLLAMA_CHAT_MODEL
+        ).strip() or DEFAULT_OLLAMA_CHAT_MODEL
+        result = extract_screenshot_ocr(
+            blob,
+            base_url=base_url,
+            model=active_model,
+            timeout_s=timeout_s,
+            transport=transport,
+            client=client,
+        )
+        ocr_summary = result.caption.strip()
+        ocr_text = build_searchable_ocr_text(result)
+        updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        saved = self.save_image_ocr(
+            clean_name,
+            ocr_summary=ocr_summary,
+            ocr_text=ocr_text,
+            ocr_model=active_model,
+            ocr_updated_at=updated_at,
+            scratchpad_id=scratchpad_id,
+        )
+        return {
+            "image_name": clean_name,
+            "scratchpad_id": scratchpad_id,
+            "ocr_summary": ocr_summary,
+            "ocr_text": ocr_text,
+            "ocr_model": active_model,
+            "ocr_updated_at": updated_at,
+            "saved": bool(saved),
+            "result": result,
+            "dialog_text": format_ocr_dialog_text(result),
+            "note_caption": format_ocr_note_caption(result),
+        }

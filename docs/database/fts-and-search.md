@@ -117,4 +117,14 @@ To support ranked full-text history search across large multi-client ticket arch
 - **Optional Local Semantic Layer & Hybrid RRF (`src/database/semantic_search.py`):** Upgrades to `PRAGMA user_version = 4` with `ticket_embeddings` (`ON DELETE CASCADE`, `float32` L2-normalized BLOBs), `build_semantic_card()`, pluggable `EmbeddingProvider` (`OllamaEmbeddingProvider` targeting `127.0.0.1:11434` with `/api/embed` + `/api/embeddings` 404 fallback, and deterministic `FakeEmbeddingProvider`), thread-safe `EmbeddingIndexWorker` (`QThread` opening its own WAL connection with SHA-256 `content_hash` incremental skips), and `search_history_hybrid()` merging FTS5 and cosine similarity via Reciprocal Rank Fusion (`1/(60+rank)`) across the exact same SQL filters with silent Exact FTS5 fallback when offline or disabled.
 - **Layer Access:** Exposed through `ScratchpadRepository` and `ScratchpadService` (`search_history()`, `search_history_hybrid()`, `find_similar_tickets()`, `list_archived_clients()`, `find_related_history()`, `list_taxonomy_nodes()`, `assign_ticket_taxonomy()`, `get_ticket_taxonomy()`, `suggest_taxonomy_for_text()`).
 
+---
+
+## 7. Screenshot Vision OCR Index (`scratchpad_images_ocr_fts`)
+
+To make pasted troubleshooting screenshots searchable without altering `scratchpads_fts` or blocking screenshot paste:
+
+- **Companion Virtual Table:** `scratchpad_images_ocr_fts USING fts5(ocr_summary, ocr_text, content='scratchpad_images', content_rowid='id', tokenize='unicode61 remove_diacritics 2', prefix='2 3')` created idempotently in `_migrate_screenshot_ocr_fts()` (`src/database/migrations.py`).
+- **Cascade & Sync Triggers:** `scratchpad_images_ocr_ai`, `scratchpad_images_ocr_ad`, and `scratchpad_images_ocr_au` keep FTS entries synchronized across `INSERT`, `UPDATE OF ocr_summary, ocr_text`, explicit image deletion, and parent scratchpad `ON DELETE CASCADE`.
+- **Combined History Search (`search_history()` & `ScratchpadRepository.search()`):** Merges `history_tickets_fts` matches with `scratchpad_images_ocr_fts` matches (plus `instr()` substring fallback for numeric fragments inside error codes such as `50076` inside `AADSTS50076`), deduplicates by `scratchpad_id`, preserves all status/client/date/taxonomy filters and hybrid RRF scores, and populates `HistorySearchResult.matched_in_screenshot` and `HistorySearchResult.ocr_snippet` for `HistorySearchPage` (`Ctrl+Shift+F`) and `HistoryDrawer` (`Alt+H`) to render the `🖼️ Screenshot Match` badge across both Main T-Notes and `DetachedTicketWindow`.
+
 

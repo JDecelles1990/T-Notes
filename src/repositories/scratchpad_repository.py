@@ -1,6 +1,8 @@
 """Repository for scratchpad CRUD and full-text search operations."""
 
 from datetime import datetime, timezone
+import re
+import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 from src.database.connection import DatabaseManager
 from src.database.history_fts import (
@@ -18,8 +20,48 @@ from src.database.history_fts import (
 from src.database.semantic_search import find_similar_tickets, search_history_hybrid
 
 
+_UNSET: Any = object()
+
+
 def _get_utc_now_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _resolve_company_id(
+    conn: sqlite3.Connection,
+    client_name: str,
+    company_id: Any,
+) -> Optional[str]:
+    """Resolves a valid m365_companies.company_id or None (never violates FK)."""
+    has_companies = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'm365_companies';"
+        ).fetchone()
+        is not None
+    )
+    if not has_companies:
+        return None
+
+    if company_id is _UNSET:
+        cleaned_name = (client_name or "").strip()
+        if not cleaned_name:
+            return None
+        row = conn.execute(
+            "SELECT company_id FROM m365_companies WHERE display_name = ? COLLATE NOCASE LIMIT 1",
+            (cleaned_name,),
+        ).fetchone()
+        return str(row["company_id"]) if row else None
+
+    if company_id is None:
+        return None
+    cleaned_id = str(company_id).strip()
+    if not cleaned_id:
+        return None
+    row = conn.execute(
+        "SELECT company_id FROM m365_companies WHERE company_id = ? LIMIT 1",
+        (cleaned_id,),
+    ).fetchone()
+    return str(row["company_id"]) if row else None
 
 
 class ScratchpadRepository:
@@ -37,17 +79,19 @@ class ScratchpadRepository:
         status: str = "active",
         tab_order: int = 0,
         elapsed_seconds: int = 0,
+        company_id: Any = _UNSET,
     ) -> int:
         """Inserts a new scratchpad and returns its generated ID."""
         conn = self.db.get_connection()
         now = _get_utc_now_str()
         with conn:
+            resolved_company_id = _resolve_company_id(conn, client_name, company_id)
             cursor = conn.execute(
                 """
-                INSERT INTO scratchpads (ticket_number, client_name, title, content_html, status, tab_order, elapsed_seconds, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO scratchpads (ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (ticket_number.strip(), client_name.strip(), title.strip(), content_html, status, tab_order, elapsed_seconds, now, now),
+                (ticket_number.strip(), client_name.strip(), resolved_company_id, title.strip(), content_html, status, tab_order, elapsed_seconds, now, now),
             )
             return cursor.lastrowid
 
@@ -56,7 +100,7 @@ class ScratchpadRepository:
         conn = self.db.get_connection()
         row = conn.execute(
             """
-            SELECT id, ticket_number, client_name, title, content_html, status, tab_order, elapsed_seconds, archived_at, created_at, updated_at
+            SELECT id, ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds, archived_at, created_at, updated_at
             FROM scratchpads
             WHERE id = ?
             """,
@@ -72,7 +116,7 @@ class ScratchpadRepository:
         conn = self.db.get_connection()
         rows = conn.execute(
             """
-            SELECT id, ticket_number, client_name, title, status, updated_at
+            SELECT id, ticket_number, client_name, company_id, title, status, updated_at
             FROM scratchpads
             WHERE client_name = ? COLLATE NOCASE AND status != 'deleted'
             ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC, id DESC
@@ -81,12 +125,47 @@ class ScratchpadRepository:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_by_company(self, company_id: str = "", client_name: str = "") -> List[Dict[str, Any]]:
+        """Returns active and archived tickets linked by company_id or unlinked matching client_name."""
+        cid = (company_id or "").strip()
+        cname = (client_name or "").strip()
+        if not cid and not cname:
+            return []
+        conn = self.db.get_connection()
+        if cid and cname:
+            rows = conn.execute(
+                """
+                SELECT id, ticket_number, client_name, company_id, title, status, updated_at
+                FROM scratchpads
+                WHERE status != 'deleted'
+                  AND (
+                      company_id = ?
+                      OR (COALESCE(company_id, '') = '' AND client_name = ? COLLATE NOCASE)
+                  )
+                ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC, id DESC
+                """,
+                (cid, cname),
+            ).fetchall()
+        elif cid:
+            rows = conn.execute(
+                """
+                SELECT id, ticket_number, client_name, company_id, title, status, updated_at
+                FROM scratchpads
+                WHERE status != 'deleted' AND company_id = ?
+                ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC, id DESC
+                """,
+                (cid,),
+            ).fetchall()
+        else:
+            return self.get_by_client_name(cname)
+        return [dict(r) for r in rows]
+
     def get_active(self) -> List[Dict[str, Any]]:
         """Returns all active scratchpads ordered by tab_order ASC."""
         conn = self.db.get_connection()
         rows = conn.execute(
             """
-            SELECT id, ticket_number, client_name, title, content_html, status, tab_order, elapsed_seconds, archived_at, created_at, updated_at
+            SELECT id, ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds, archived_at, created_at, updated_at
             FROM scratchpads
             WHERE status = 'active'
             ORDER BY tab_order ASC, id ASC
@@ -99,7 +178,7 @@ class ScratchpadRepository:
         conn = self.db.get_connection()
         rows = conn.execute(
             """
-            SELECT id, ticket_number, client_name, title, content_html, status, tab_order, elapsed_seconds, archived_at, created_at, updated_at
+            SELECT id, ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds, archived_at, created_at, updated_at
             FROM scratchpads
             WHERE status = 'archived'
             ORDER BY updated_at DESC
@@ -161,18 +240,26 @@ class ScratchpadRepository:
                 [(scratchpad_id, row["image_name"]) for row in stored if row["image_name"] not in active_names],
             )
 
-    def update_metadata(self, scratchpad_id: int, ticket_number: str, client_name: str, title: str) -> None:
-        """Updates the ticket number, client, and summary title."""
+    def update_metadata(
+        self,
+        scratchpad_id: int,
+        ticket_number: str,
+        client_name: str,
+        title: str,
+        company_id: Any = _UNSET,
+    ) -> None:
+        """Updates the ticket number, client, linked company_id, and summary title."""
         conn = self.db.get_connection()
         now = _get_utc_now_str()
         with conn:
+            resolved_company_id = _resolve_company_id(conn, client_name, company_id)
             conn.execute(
                 """
                 UPDATE scratchpads
-                SET ticket_number = ?, client_name = ?, title = ?, updated_at = ?
+                SET ticket_number = ?, client_name = ?, company_id = ?, title = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (ticket_number.strip(), client_name.strip(), title.strip(), now, scratchpad_id),
+                (ticket_number.strip(), client_name.strip(), resolved_company_id, title.strip(), now, scratchpad_id),
             )
 
     def update_tab_orders(self, orders: List[Tuple[int, int]]) -> None:
@@ -240,7 +327,7 @@ class ScratchpadRepository:
 
     def search(self, query: str, status: Optional[str] = None) -> List[Dict[str, Any]]:
         """
-        Performs full-text search using FTS5 with prefix matching.
+        Performs full-text search across tickets AND indexed screenshot Vision OCR text.
         Falls back to LIKE queries if FTS encounters syntax issues.
         """
         clean_query = query.strip()
@@ -248,15 +335,16 @@ class ScratchpadRepository:
             return self.get_archived() if status == "archived" else self.get_active()
 
         conn = self.db.get_connection()
-        # Format query for FTS5 prefix matching
-        # Replace non-alphanumeric chars with spaces to prevent FTS syntax errors
+        fts_expr = sanitize_fts5_query(clean_query)
         sanitized = "".join(ch if ch.isalnum() else " " for ch in clean_query).strip()
-        if not sanitized:
+        if not sanitized and fts_expr is None:
             return []
 
-        tokens = sanitized.split()
-        fts_query = " ".join(f'"{t}"*' for t in tokens)
+        tokens = sanitized.split() if sanitized else []
+        legacy_fts_query = " ".join(f'"{t}"*' for t in tokens) if tokens else (fts_expr or "")
+        ocr_fts_query = fts_expr or legacy_fts_query
 
+        results_by_id: Dict[int, Dict[str, Any]] = {}
         try:
             if status:
                 sql = """
@@ -267,7 +355,7 @@ class ScratchpadRepository:
                     ORDER BY s.updated_at DESC
                     LIMIT 100
                 """
-                rows = conn.execute(sql, (fts_query, status)).fetchall()
+                rows = conn.execute(sql, (legacy_fts_query, status)).fetchall()
             else:
                 sql = """
                     SELECT s.id, s.ticket_number, s.client_name, s.title, s.content_html, s.status, s.tab_order, s.elapsed_seconds, s.archived_at, s.created_at, s.updated_at
@@ -277,10 +365,13 @@ class ScratchpadRepository:
                     ORDER BY s.updated_at DESC
                     LIMIT 100
                 """
-                rows = conn.execute(sql, (fts_query,)).fetchall()
-            return [dict(r) for r in rows]
+                rows = conn.execute(sql, (legacy_fts_query,)).fetchall()
+            for r in rows:
+                d = dict(r)
+                d["matched_in_screenshot"] = False
+                d["ocr_snippet"] = ""
+                results_by_id[int(d["id"])] = d
         except sqlite3.OperationalError:
-            # Fallback to standard LIKE matching
             pattern = f"%{clean_query}%"
             if status:
                 sql = """
@@ -300,7 +391,86 @@ class ScratchpadRepository:
                     LIMIT 100
                 """
                 rows = conn.execute(sql, (pattern, pattern, pattern, pattern)).fetchall()
-            return [dict(r) for r in rows]
+            for r in rows:
+                d = dict(r)
+                d["matched_in_screenshot"] = False
+                d["ocr_snippet"] = ""
+                results_by_id[int(d["id"])] = d
+
+        # Search indexed Vision OCR screenshots in scratchpad_images_ocr_fts
+        has_ocr_fts = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scratchpad_images_ocr_fts';"
+        ).fetchone() is not None
+        if has_ocr_fts:
+            ocr_rows: list[Any] = []
+            try:
+                status_sql = "AND s.status = ?" if status else "AND s.status != 'deleted'"
+                params: list[Any] = [ocr_fts_query]
+                if status:
+                    params.append(status)
+                ocr_rows = conn.execute(
+                    f"""
+                    SELECT s.id, s.ticket_number, s.client_name, s.title, s.content_html, s.status,
+                           s.tab_order, s.elapsed_seconds, s.archived_at, s.created_at, s.updated_at,
+                           snippet(scratchpad_images_ocr_fts, -1, '', '', ' ... ', 14) AS ocr_snip,
+                           COALESCE(si.ocr_summary, '') AS ocr_summary,
+                           COALESCE(si.ocr_text, '') AS ocr_text
+                    FROM scratchpad_images_ocr_fts
+                    JOIN scratchpad_images si ON si.id = scratchpad_images_ocr_fts.rowid
+                    JOIN scratchpads s ON s.id = si.scratchpad_id
+                    WHERE scratchpad_images_ocr_fts MATCH ? {status_sql}
+                    ORDER BY s.updated_at DESC
+                    LIMIT 100
+                    """,
+                    params,
+                ).fetchall()
+            except sqlite3.OperationalError:
+                ocr_rows = []
+
+            clean_single = clean_query.strip('"').strip()
+            if len(clean_single) >= 4 and clean_single.isalnum():
+                status_sql = "AND s.status = ?" if status else "AND s.status != 'deleted'"
+                sub_params: list[Any] = [clean_single]
+                if status:
+                    sub_params.append(status)
+                sub_rows = conn.execute(
+                    f"""
+                    SELECT s.id, s.ticket_number, s.client_name, s.title, s.content_html, s.status,
+                           s.tab_order, s.elapsed_seconds, s.archived_at, s.created_at, s.updated_at,
+                           '' AS ocr_snip,
+                           COALESCE(si.ocr_summary, '') AS ocr_summary,
+                           COALESCE(si.ocr_text, '') AS ocr_text
+                    FROM scratchpad_images si
+                    JOIN scratchpads s ON s.id = si.scratchpad_id
+                    WHERE (COALESCE(si.ocr_text, '') != '' OR COALESCE(si.ocr_summary, '') != '')
+                      AND instr(lower(COALESCE(si.ocr_summary, '') || ' ' || COALESCE(si.ocr_text, '')), lower(?)) > 0
+                      {status_sql}
+                    ORDER BY s.updated_at DESC
+                    LIMIT 100
+                    """,
+                    sub_params,
+                ).fetchall()
+                ocr_rows = list(ocr_rows) + list(sub_rows)
+
+            for r in ocr_rows:
+                d = dict(r)
+                tid = int(d["id"])
+                raw_snip = str(d.pop("ocr_snip", "") or "").strip()
+                summary = str(d.pop("ocr_summary", "") or "").strip()
+                ocr_text = str(d.pop("ocr_text", "") or "").strip()
+                snip = raw_snip or re.sub(r"\s+", " ", f"{summary} {ocr_text}".strip())[:120]
+                if tid in results_by_id:
+                    results_by_id[tid]["matched_in_screenshot"] = True
+                    if not results_by_id[tid].get("ocr_snippet"):
+                        results_by_id[tid]["ocr_snippet"] = snip
+                else:
+                    d["matched_in_screenshot"] = True
+                    d["ocr_snippet"] = snip
+                    results_by_id[tid] = d
+
+        merged = list(results_by_id.values())
+        merged.sort(key=lambda item: (str(item.get("updated_at") or ""), int(item.get("id") or 0)), reverse=True)
+        return merged[:100]
 
     def search_history(
         self,

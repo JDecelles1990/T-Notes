@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
 from src.ui.components.glow_effect import apply_glow_to_buttons, apply_glow_to_inputs
 from src.ui.components.panel_transition import animate_dialog_show
 
@@ -53,6 +54,11 @@ class CommandPaletteDialog(QDialog):
 
         self._setup_ui()
         self._apply_filter("")
+        install_cyber_popup_chrome(self, title="🔍 Quick Command Palette")
+        from src.ui.components.neon_scrollbar import get_global_visual_effects_config
+
+        self.apply_theme(get_global_visual_effects_config().theme_mode)
+        self.txt_search.setFocus()
 
     def _setup_ui(self) -> None:
         self.setObjectName("commandPaletteDialog")
@@ -69,9 +75,10 @@ class CommandPaletteDialog(QDialog):
         layout.setSpacing(10)
 
         top_row = QHBoxLayout()
-        title_lbl = QLabel("🔍 Command Palette")
-        title_lbl.setStyleSheet("font-size: 12pt; font-weight: bold; color: #7dd3fc;")
-        top_row.addWidget(title_lbl)
+        self.title_lbl = QLabel("🔍 Quick Command Palette")
+        self.title_lbl.setObjectName("HeaderTitle")
+        self.title_lbl.setStyleSheet("font-size: 12.5pt; font-weight: 800; color: #7dd3fc;")
+        top_row.addWidget(self.title_lbl)
         top_row.addStretch()
         self.lbl_count = QLabel("")
         self.lbl_count.setStyleSheet("color: #94a3b8; font-size: 9pt;")
@@ -93,9 +100,9 @@ class CommandPaletteDialog(QDialog):
         layout.addWidget(self.result_list, 1)
 
         bottom = QHBoxLayout()
-        hint = QLabel("↑↓ Navigate   •   Enter Run   •   Esc Close")
-        hint.setStyleSheet("color: #64748b; font-size: 9pt;")
-        bottom.addWidget(hint)
+        self.hint_lbl = QLabel("↑↓ Navigate   •   Enter Run   •   Esc Close")
+        self.hint_lbl.setStyleSheet("color: #64748b; font-size: 9pt;")
+        bottom.addWidget(self.hint_lbl)
         bottom.addStretch()
 
         self.btn_run = QPushButton("Run Action")
@@ -113,6 +120,23 @@ class CommandPaletteDialog(QDialog):
         apply_glow_to_buttons([self])
         apply_glow_to_inputs([self])
         self.txt_search.setFocus()
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Restyles CommandPaletteDialog for 'dark' or 'light' mode."""
+        from src.core.theme_tokens import get_theme_tokens
+        from src.ui.styles.theme_qss import build_command_palette_stylesheet
+
+        t = get_theme_tokens(theme_mode)
+        self.setStyleSheet(build_command_palette_stylesheet(theme_mode))
+        if hasattr(self, "title_lbl"):
+            self.title_lbl.setStyleSheet(f"font-size: 12.5pt; font-weight: 800; color: {t.text_heading};")
+        if hasattr(self, "lbl_count"):
+            self.lbl_count.setStyleSheet(f"color: {t.text_secondary}; font-size: 9pt;")
+        if hasattr(self, "hint_lbl"):
+            self.hint_lbl.setStyleSheet(f"color: {t.text_secondary}; font-size: 9pt;")
+        chrome = getattr(self, "_cyber_popup_chrome", None)
+        if chrome is not None and hasattr(chrome, "apply_theme"):
+            chrome.apply_theme(theme_mode)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

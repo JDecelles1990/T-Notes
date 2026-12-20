@@ -44,6 +44,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.core.iridescent_fx import (
+    VisualEffectsConfig,
+    get_fx_multipliers,
+    sanitize_visual_effects_config,
+)
+
 # Deep, low-glare dark-mode jewel stops spanning the full rainbow wheel.
 DARK_RAINBOW_BACKDROP_PALETTE: tuple[str, ...] = (
     "#190a14",  # Deep Ruby Obsidian
@@ -72,6 +78,25 @@ RAINBOW_LIGHT_PALETTE: tuple[str, ...] = (
     "#818cf8",  # Periwinkle Indigo
     "#c084fc",  # Orchid Violet
     "#ec4899",  # Luminous Magenta
+)
+
+# Luminous pastel prism stops for Light Mode (Prism Glass)
+LIGHT_PRISM_BACKDROP_PALETTE: tuple[str, ...] = (
+    "#EEF2F8",
+    "#EAEFF9",
+    "#F0EEF9",
+    "#F4EEF7",
+    "#EAF5F7",
+    "#EAF3F1",
+)
+
+LIGHT_PRISM_LIGHT_PALETTE: tuple[str, ...] = (
+    "#0284C7",
+    "#7C3AED",
+    "#DB2777",
+    "#D97706",
+    "#059669",
+    "#2563EB",
 )
 
 # Compatibility aliases
@@ -165,6 +190,10 @@ class AuroraGlassBackdrop(QObject):
         self._last_painted_spotlight: Optional[QPointF] = None
         self._hovered_panel: Optional[QWidget] = None
         self._last_painted_panel_rect: Optional[QRect] = None
+        self._aurora_enabled: bool = True
+        self._alpha_scale: float = 1.0
+        self._speed_scale: float = 1.0
+        self._theme_mode: str = "dark"
 
         self._backdrop_cache = QImage(BACKDROP_CACHE_W, BACKDROP_CACHE_H, QImage.Format_ARGB32_Premultiplied)
         self._backdrop_dirty: bool = True
@@ -212,13 +241,58 @@ class AuroraGlassBackdrop(QObject):
     def is_active(self) -> bool:
         return self._timer.isActive()
 
+    @property
+    def is_aurora_enabled(self) -> bool:
+        return self._aurora_enabled
+
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies granular aurora glow settings (enable, intensity, speed, theme) to the backdrop."""
+        sanitized = sanitize_visual_effects_config(config)
+        mult = get_fx_multipliers(sanitized)
+        self._theme_mode = sanitized.theme_mode
+        self._aurora_enabled = bool(sanitized.aurora_glow_enabled)
+        self._alpha_scale = mult["alpha_scale"]
+        self._speed_scale = mult["phase_speed_scale"]
+        self._backdrop_dirty = True
+        if not self._aurora_enabled:
+            self._timer.stop()
+            self._hovered = False
+            self._hover_level = 0.0
+            self._hovered_panel = None
+            self._last_painted_spotlight = None
+            self._last_painted_panel_rect = None
+            try:
+                self._overlay.hide()
+                self._window.update()
+            except RuntimeError:
+                pass
+        else:
+            try:
+                self._overlay.show()
+                self._overlay.raise_()
+            except RuntimeError:
+                pass
+            self._backdrop_dirty = True
+            self._sync_timer_state()
+            self._request_full_repaint()
+
     def sample_backdrop_color(self, offset: float = 0.0, alpha: int = 255) -> QColor:
-        """Returns the current HSV-interpolated dark rainbow backdrop color."""
-        return _interpolate_rainbow_hsv(DARK_RAINBOW_BACKDROP_PALETTE, self._phase + offset, alpha=alpha)
+        """Returns the current HSV-interpolated backdrop color for the active theme."""
+        palette = (
+            LIGHT_PRISM_BACKDROP_PALETTE
+            if getattr(self, "_theme_mode", "dark") == "light"
+            else DARK_RAINBOW_BACKDROP_PALETTE
+        )
+        return _interpolate_rainbow_hsv(palette, self._phase + offset, alpha=alpha)
 
     def sample_accent_color(self, offset: float = 0.0, alpha: int = 255) -> QColor:
         """Returns the current HSV-interpolated rainbow light color at normalized offset."""
-        return _interpolate_rainbow_hsv(RAINBOW_LIGHT_PALETTE, self._phase + offset, alpha=alpha)
+        palette = (
+            LIGHT_PRISM_LIGHT_PALETTE
+            if getattr(self, "_theme_mode", "dark") == "light"
+            else RAINBOW_LIGHT_PALETTE
+        )
+        return _interpolate_rainbow_hsv(palette, self._phase + offset, alpha=alpha)
 
     def set_cursor_pos(self, local_pos: QPointF, hovered: bool = True) -> None:
         """Updates spotlight position immediately (used by pointer events and tests)."""
@@ -252,6 +326,8 @@ class AuroraGlassBackdrop(QObject):
                 pass
 
     def _should_animate(self) -> bool:
+        if not self._aurora_enabled:
+            return False
         try:
             return bool(self._window.isVisible() and not self._window.isMinimized())
         except RuntimeError:
@@ -274,7 +350,7 @@ class AuroraGlassBackdrop(QObject):
 
     def _advance_state(self) -> bool:
         """Advances rainbow phase and hover easing; returns True if hover level changed."""
-        self._phase = (self._phase + BACKDROP_PHASE_STEP) % 1.0
+        self._phase = (self._phase + BACKDROP_PHASE_STEP * self._speed_scale) % 1.0
         prev_level = self._hover_level
         target_hover = 1.0 if self._hovered else 0.0
         rate = HOVER_EASE_IN if target_hover > self._hover_level else HOVER_EASE_OUT
@@ -459,11 +535,13 @@ class AuroraGlassBackdrop(QObject):
             (0.80 + 0.14 * math.cos(angle * 0.8), 0.34 + 0.16 * math.sin(angle * 1.1), max(w, h) * 0.56, 0.33, 72),
             (0.46 + 0.20 * math.sin(angle * 1.2 + 1.4), 0.84 + 0.10 * math.cos(angle), max(w, h) * 0.64, 0.67, 64),
         )
+        alpha_factor = 0.30 if getattr(self, "_theme_mode", "dark") == "light" else 1.0
         for cx_frac, cy_frac, radius, hue_off, peak_alpha in blobs:
+            eff_alpha = int(round(peak_alpha * alpha_factor))
             center = QPointF(w * cx_frac, h * cy_frac)
             glow = QRadialGradient(center, radius)
-            glow.setColorAt(0.0, self.sample_accent_color(hue_off, alpha=peak_alpha))
-            glow.setColorAt(0.50, self.sample_accent_color(hue_off + 0.10, alpha=int(peak_alpha * 0.42)))
+            glow.setColorAt(0.0, self.sample_accent_color(hue_off, alpha=eff_alpha))
+            glow.setColorAt(0.50, self.sample_accent_color(hue_off + 0.10, alpha=int(eff_alpha * 0.42)))
             glow.setColorAt(1.0, QColor(0, 0, 0, 0))
             p.fillRect(0, 0, BACKDROP_CACHE_W, BACKDROP_CACHE_H, QBrush(glow))
 
@@ -473,6 +551,12 @@ class AuroraGlassBackdrop(QObject):
     def paint_backdrop(self, painter: QPainter, rect: QRect) -> None:
         """Draws the cached smooth rainbow gradient backdrop upscaled cleanly to *rect*."""
         if rect.width() <= 0 or rect.height() <= 0:
+            return
+        if not self._aurora_enabled:
+            painter.save()
+            flat_bg = "#EEF2F8" if getattr(self, "_theme_mode", "dark") == "light" else "#0b101b"
+            painter.fillRect(rect, QColor(flat_bg))
+            painter.restore()
             return
         if self._backdrop_dirty:
             self._rebuild_backdrop_cache()
@@ -484,28 +568,33 @@ class AuroraGlassBackdrop(QObject):
 
     def paint_glass_overlay(self, painter: QPainter, rect: QRect) -> None:
         """Paints slow rainbow ambient glass sheen and zero-lag cursor-tracking spotlight."""
+        if not self._aurora_enabled:
+            return
         w = float(rect.width())
         h = float(rect.height())
         if w <= 0.0 or h <= 0.0:
             return
 
+        def _a(base_val: float) -> int:
+            return max(0, min(255, int(round(base_val * self._alpha_scale))))
+
         painter.save()
 
         # 1. Slow rainbow-shifting full-window translucent glass ambient wash
         ambient = QLinearGradient(QPointF(0.0, 0.0), QPointF(w, h))
-        ambient.setColorAt(0.00, self.sample_accent_color(0.00, alpha=16))
-        ambient.setColorAt(0.35, self.sample_accent_color(0.22, alpha=12))
-        ambient.setColorAt(0.70, self.sample_accent_color(0.45, alpha=14))
-        ambient.setColorAt(1.00, self.sample_accent_color(0.68, alpha=18))
+        ambient.setColorAt(0.00, self.sample_accent_color(0.00, alpha=_a(16)))
+        ambient.setColorAt(0.35, self.sample_accent_color(0.22, alpha=_a(12)))
+        ambient.setColorAt(0.70, self.sample_accent_color(0.45, alpha=_a(14)))
+        ambient.setColorAt(1.00, self.sample_accent_color(0.68, alpha=_a(18)))
         painter.fillRect(rect, QBrush(ambient))
 
         # 2. Zero-lag interactive cursor-following frosted rainbow spotlight (no drifting borders)
         if self._hover_level > 0.01:
             self._last_painted_spotlight = QPointF(self._spotlight_pos)
             lens = QRadialGradient(self._spotlight_pos, SPOTLIGHT_RADIUS)
-            lens.setColorAt(0.0, self.sample_accent_color(0.08, alpha=int(34 * self._hover_level)))
-            lens.setColorAt(0.42, self.sample_accent_color(0.26, alpha=int(18 * self._hover_level)))
-            lens.setColorAt(0.80, self.sample_accent_color(0.48, alpha=int(6 * self._hover_level)))
+            lens.setColorAt(0.0, self.sample_accent_color(0.08, alpha=_a(34 * self._hover_level)))
+            lens.setColorAt(0.42, self.sample_accent_color(0.26, alpha=_a(18 * self._hover_level)))
+            lens.setColorAt(0.80, self.sample_accent_color(0.48, alpha=_a(6 * self._hover_level)))
             lens.setColorAt(1.0, QColor(255, 255, 255, 0))
             painter.fillRect(rect, QBrush(lens))
 
@@ -517,16 +606,16 @@ class AuroraGlassBackdrop(QObject):
                 painter.setClipRect(panel_rect)
 
                 inner_glow = QRadialGradient(self._spotlight_pos, 180.0)
-                inner_glow.setColorAt(0.0, self.sample_accent_color(0.0, alpha=int(22 * self._hover_level)))
-                inner_glow.setColorAt(0.65, self.sample_accent_color(0.18, alpha=int(9 * self._hover_level)))
+                inner_glow.setColorAt(0.0, self.sample_accent_color(0.0, alpha=_a(22 * self._hover_level)))
+                inner_glow.setColorAt(0.65, self.sample_accent_color(0.18, alpha=_a(9 * self._hover_level)))
                 inner_glow.setColorAt(1.0, QColor(255, 255, 255, 0))
                 painter.fillRect(panel_rect, QBrush(inner_glow))
 
                 bordered = panel_rect.adjusted(0.75, 0.75, -0.75, -0.75)
                 rim_grad = QRadialGradient(self._spotlight_pos, 240.0)
-                rim_grad.setColorAt(0.0, self.sample_accent_color(0.0, alpha=int(190 * self._hover_level)))
-                rim_grad.setColorAt(0.50, self.sample_accent_color(0.22, alpha=int(130 * self._hover_level)))
-                rim_grad.setColorAt(1.0, self.sample_accent_color(0.44, alpha=int(45 * self._hover_level)))
+                rim_grad.setColorAt(0.0, self.sample_accent_color(0.0, alpha=_a(190 * self._hover_level)))
+                rim_grad.setColorAt(0.50, self.sample_accent_color(0.22, alpha=_a(130 * self._hover_level)))
+                rim_grad.setColorAt(1.0, self.sample_accent_color(0.44, alpha=_a(45 * self._hover_level)))
 
                 path = QPainterPath()
                 path.addRoundedRect(bordered, 6.0, 6.0)
@@ -543,7 +632,7 @@ class AuroraGlassBackdrop(QObject):
                 top_highlight.setColorAt(0.0, QColor(255, 255, 255, 0))
                 if cx_norm > 0.08:
                     top_highlight.setColorAt(max(0.0, cx_norm - 0.18), QColor(255, 255, 255, 0))
-                top_highlight.setColorAt(cx_norm, QColor(248, 250, 252, int(120 * self._hover_level)))
+                top_highlight.setColorAt(cx_norm, QColor(248, 250, 252, _a(120 * self._hover_level)))
                 if cx_norm < 0.92:
                     top_highlight.setColorAt(min(1.0, cx_norm + 0.18), QColor(255, 255, 255, 0))
                 top_highlight.setColorAt(1.0, QColor(255, 255, 255, 0))

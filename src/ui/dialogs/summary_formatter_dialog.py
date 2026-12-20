@@ -9,10 +9,12 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
@@ -22,8 +24,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from src.core.constants import APP_NAME
+from src.core.ollama_actions import (
+    DEFAULT_OLLAMA_CHAT_MODEL,
+    MspFormattedOutput,
+    MspSummaryPreset,
+    SummaryLanguageCode,
+    build_offline_msp_preset,
+    resolve_default_summary_language,
+)
 from src.repositories.embedding_repository import html_to_plain_text
 from src.services.ai.schemas import TicketHandoff
+from src.services.ollama_action_service import (
+    DEFAULT_OLLAMA_BASE_URL,
+    generate_msp_summary_preset,
+)
 from src.services.ollama_client import OllamaClient
 from src.services.summary_formatter_service import (
     FormattedSummary,
@@ -36,7 +50,10 @@ from src.services.ticket_context_builder import (
     TicketContextBuilder,
     TicketContextRequest,
 )
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
 from src.ui.components.glow_effect import apply_glow_to_buttons
+from src.ui.components.iridescent_glass_menu import apply_glass_popups_to_window
+from src.ui.components.ollama_worker import OllamaActionWorker, stop_ollama_worker
 from src.ui.components.translation_worker import SummaryWorker
 
 
@@ -57,16 +74,29 @@ class SummaryFormatterDialog(QDialog):
         append_to_note_callback: Optional[Callable[[str], None]] = None,
         ticket_context: Optional[TicketContext] = None,
         ollama_client: Optional[OllamaClient] = None,
+        *,
+        company_service: Optional[Any] = None,
+        note_text: Optional[str] = None,
     ):
         super().__init__(parent)
         self.ticket = ticket
         self.session_service = session_service
+        self.company_service = company_service
         self.ai_bridge = ai_bridge
         self._append_to_note_callback = append_to_note_callback
         self._ticket_context = ticket_context
+        self._raw_note_text: str = (
+            note_text
+            if note_text is not None
+            else html_to_plain_text(self.ticket.get("content_html", "") or "")
+        )
         self._ai_task_seq = 0
         self._active_ai_task_id: Optional[str] = None
         self._active_summary_worker: Optional[SummaryWorker] = None
+        self._summary_worker: Optional[OllamaActionWorker] = None
+        self._summary_request_id: int = 0
+        self._active_msp_preset: MspSummaryPreset = "client_update"
+        self._missing_info_warnings: list[str] = []
         self._current_subject: str = ""
         if self.ai_bridge is not None:
             self.ai_bridge.result_ready.connect(self._on_ai_result_ready)
@@ -74,7 +104,20 @@ class SummaryFormatterDialog(QDialog):
 
         # Read saved settings
         saved_settings = self.session_service.get_settings() if self.session_service else {}
-        self.current_lang = default_lang or saved_settings.get("summary_default_language", "en")
+        pref_lang = saved_settings.get("summary_default_language", "en")
+        if default_lang is not None:
+            self.current_lang = default_lang
+        else:
+            matched_company: Optional[dict[str, Any]] = None
+            client_name = str(self.ticket.get("client_name", "") or "").strip()
+            if (
+                client_name
+                and self.company_service is not None
+                and hasattr(self.company_service, "get_company_by_name")
+            ):
+                matched_company = self.company_service.get_company_by_name(client_name)
+            resolved_lang = resolve_default_summary_language(matched_company, pref_lang)
+            self.current_lang = "fr" if resolved_lang == "FR-CA" else "en"
         self.technician_name = saved_settings.get("technician_name", "")
         self.technician_email = saved_settings.get("technician_email", "")
         self._prefer_ollama = (
@@ -84,11 +127,11 @@ class SummaryFormatterDialog(QDialog):
             self._ollama_client: Optional[OllamaClient] = ollama_client
         elif self.session_service is not None:
             self._ollama_client = OllamaClient(
-                base_url=saved_settings.get("ollama_base_url", "http://127.0.0.1:11434"),
+                base_url=saved_settings.get("ollama_base_url", DEFAULT_OLLAMA_BASE_URL),
                 model=(
                     saved_settings.get("ollama_chat_model")
                     or saved_settings.get("ollama_model")
-                    or "qwen3.5:4b"
+                    or DEFAULT_OLLAMA_CHAT_MODEL
                 ),
             )
         else:
@@ -106,9 +149,67 @@ class SummaryFormatterDialog(QDialog):
         self.setMinimumSize(820, 520)
 
         self._setup_ui()
+        apply_glass_popups_to_window(self)
         self._populate_fields()
         self._update_language_ui()
         self._refresh_preview()
+        install_cyber_popup_chrome(self, icon="✨")
+        from src.ui.components.neon_scrollbar import get_global_visual_effects_config
+
+        self.apply_theme(get_global_visual_effects_config().theme_mode)
+
+    def apply_theme(self, theme_mode: str) -> None:
+        """Restyles SummaryFormatterDialog labels, splitter, banner, and preview for 'dark' or 'light'."""
+        from src.core.theme_tokens import get_theme_tokens
+
+        mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        t = get_theme_tokens(mode)
+        if hasattr(self, "lbl_ticket_info"):
+            self.lbl_ticket_info.setStyleSheet(f"color: {t.info_text}; font-size: 13px;")
+        if hasattr(self, "lbl_preset"):
+            self.lbl_preset.setStyleSheet(f"font-weight: bold; color: {t.warning_text};")
+        if hasattr(self, "lbl_lang"):
+            self.lbl_lang.setStyleSheet(f"font-weight: bold; color: {t.text_heading};")
+        if hasattr(self, "lbl_msp_presets"):
+            self.lbl_msp_presets.setStyleSheet(f"font-weight: bold; color: {t.accent_secondary};")
+        if hasattr(self, "lbl_audience"):
+            self.lbl_audience.setStyleSheet(f"font-weight: bold; color: {t.accent_primary};")
+        if hasattr(self, "lbl_engine_badge"):
+            self.lbl_engine_badge.setStyleSheet(
+                f"color: {t.text_heading}; background-color: {t.card_bg_hex}; border: 1px solid {t.border}; "
+                "border-radius: 4px; padding: 2px 8px; font-size: 9pt;"
+            )
+        for attr in ("lbl_issue", "lbl_work", "lbl_resolution"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(f"font-weight: bold; color: {t.success_text};")
+        for attr in ("lbl_root_cause", "lbl_next_steps"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(f"color: {t.text_secondary};")
+        for attr in ("lbl_tech", "lbl_email"):
+            lbl = getattr(self, attr, None)
+            if lbl is not None:
+                lbl.setStyleSheet(f"color: {t.text_heading}; font-weight: bold;")
+        if hasattr(self, "lbl_preview_title"):
+            self.lbl_preview_title.setStyleSheet(f"font-weight: bold; color: {t.text_heading}; font-size: 12px;")
+        if hasattr(self, "lbl_status"):
+            self.lbl_status.setStyleSheet(f"color: {t.success_text}; font-weight: bold;")
+        if hasattr(self, "preview_edit"):
+            self.preview_edit.setStyleSheet(
+                f"QTextEdit {{ background-color: {t.editor_bg_hex}; color: {t.text_primary}; "
+                f"border: 1px solid {t.border}; border-radius: 4px; padding: 10px; }}"
+            )
+        if hasattr(self, "missing_info_banner"):
+            self.missing_info_banner.setStyleSheet(
+                f"QFrame {{ background-color: {t.warning_bg}; border: 1px solid {t.warning_border}; "
+                "border-radius: 6px; padding: 6px 10px; }}"
+            )
+        if hasattr(self, "lbl_missing_info"):
+            self.lbl_missing_info.setStyleSheet(f"color: {t.warning_text}; font-weight: 600; font-size: 9.5pt;")
+        chrome = getattr(self, "_cyber_popup_chrome", None)
+        if chrome is not None and hasattr(chrome, "apply_theme"):
+            chrome.apply_theme(mode)
 
     def _setup_ui(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -160,6 +261,47 @@ class SummaryFormatterDialog(QDialog):
         header_layout.addLayout(lang_layout)
 
         main_layout.addLayout(header_layout)
+
+        # MSP Preset Segmented Selector Bar (1-click Ollama + Offline Template Presets)
+        msp_bar_layout = QHBoxLayout()
+        msp_bar_layout.setSpacing(8)
+        self.lbl_msp_presets = QLabel("MSP Presets:")
+        self.lbl_msp_presets.setStyleSheet("font-weight: bold; color: #38bdf8;")
+        msp_bar_layout.addWidget(self.lbl_msp_presets)
+
+        self.msp_preset_group = QButtonGroup(self)
+        self.msp_preset_group.setExclusive(True)
+
+        self.btn_preset_halopsa = QPushButton("📋 HaloPSA Internal Note")
+        self.btn_preset_halopsa.setCheckable(True)
+        self.btn_preset_halopsa.setObjectName("btnMspHaloPsa")
+        self.btn_preset_halopsa.clicked.connect(
+            lambda _checked=False: self._on_msp_preset_button_clicked("halopsa_internal")
+        )
+
+        self.btn_preset_l2 = QPushButton("🔺 L2/L3 Escalation Brief")
+        self.btn_preset_l2.setCheckable(True)
+        self.btn_preset_l2.setObjectName("btnMspL2Escalation")
+        self.btn_preset_l2.clicked.connect(
+            lambda _checked=False: self._on_msp_preset_button_clicked("l2_escalation")
+        )
+
+        self.btn_preset_client = QPushButton("💬 Client Update")
+        self.btn_preset_client.setCheckable(True)
+        self.btn_preset_client.setChecked(True)
+        self.btn_preset_client.setObjectName("btnMspClientUpdate")
+        self.btn_preset_client.clicked.connect(
+            lambda _checked=False: self._on_msp_preset_button_clicked("client_update")
+        )
+
+        self.msp_preset_group.addButton(self.btn_preset_halopsa, 0)
+        self.msp_preset_group.addButton(self.btn_preset_l2, 1)
+        self.msp_preset_group.addButton(self.btn_preset_client, 2)
+        msp_bar_layout.addWidget(self.btn_preset_halopsa)
+        msp_bar_layout.addWidget(self.btn_preset_l2)
+        msp_bar_layout.addWidget(self.btn_preset_client)
+        msp_bar_layout.addStretch()
+        main_layout.addLayout(msp_bar_layout)
 
         # Audience & Ollama Enhancement Bar
         ai_bar_layout = QHBoxLayout()
@@ -327,6 +469,22 @@ class SummaryFormatterDialog(QDialog):
         splitter.setSizes([440, 520])
         main_layout.addWidget(splitter, 1)
 
+        # Amber Missing-Info Gatekeeper Banner (hidden when complete, never blocks actions)
+        self.missing_info_banner = QFrame(self)
+        self.missing_info_banner.setObjectName("missingInfoBanner")
+        self.missing_info_banner.setStyleSheet(
+            "QFrame#missingInfoBanner { background: rgba(120, 53, 15, 0.38); "
+            "border: 1px solid #f59e0b; border-radius: 6px; }"
+        )
+        self.missing_info_banner.setVisible(False)
+        banner_layout = QHBoxLayout(self.missing_info_banner)
+        banner_layout.setContentsMargins(10, 6, 10, 6)
+        self.lbl_missing_info = QLabel("", self.missing_info_banner)
+        self.lbl_missing_info.setWordWrap(True)
+        self.lbl_missing_info.setStyleSheet("color: #fde68a; font-weight: 600; font-size: 9.5pt;")
+        banner_layout.addWidget(self.lbl_missing_info, 1)
+        main_layout.addWidget(self.missing_info_banner)
+
         # Bottom Action Bar
         btn_bar = QHBoxLayout()
         btn_bar.setSpacing(10)
@@ -417,12 +575,10 @@ class SummaryFormatterDialog(QDialog):
         self.btn_copy_plain.setText("📋 Copier texte brut" if is_fr else "📋 Copy Plain Text")
         self.btn_copy_rich.setText("📋 Copier texte enrichi" if is_fr else "📋 Copy Rich Text")
         self.btn_send_email.setText("📧 Envoyer au courriel par défaut" if is_fr else "📧 Send to Default Email")
-        self.btn_send_email.setToolTip(
-            "Ouvre votre client de messagerie vers votre courriel par défaut avec ce résumé (copie aussi le résumé dans le presse-papiers)"
-            if is_fr
-            else "Opens your default email client addressed to your Default Email with this summary (also copies summary to clipboard)"
-        )
+        self._update_email_safety_tooltip()
         self.btn_close.setText("Fermer" if is_fr else "Close")
+        if self._missing_info_warnings:
+            self._set_missing_info_warnings(self._missing_info_warnings)
 
         # Update presets combo items
         curr_idx = self.combo_preset.currentIndex()
@@ -450,7 +606,194 @@ class SummaryFormatterDialog(QDialog):
             self.session_service.save_settings({"summary_default_language": self.current_lang})
 
     def _on_preset_changed(self) -> None:
+        preset_idx = self.combo_preset.currentData()
+        if preset_idx == self.PRESET_PSA:
+            self._active_msp_preset = "halopsa_internal"
+            self._sync_msp_preset_buttons("halopsa_internal")
+        elif preset_idx == self.PRESET_ESCALATION:
+            self._active_msp_preset = "l2_escalation"
+            self._sync_msp_preset_buttons("l2_escalation")
+        else:
+            self._active_msp_preset = "client_update"
+            self._sync_msp_preset_buttons("client_update")
+        self._update_email_safety_tooltip()
         self._refresh_preview()
+
+    def _sync_msp_preset_buttons(self, preset_key: MspSummaryPreset) -> None:
+        mapping = {
+            "halopsa_internal": self.btn_preset_halopsa,
+            "l2_escalation": self.btn_preset_l2,
+            "client_update": self.btn_preset_client,
+        }
+        for key, btn in mapping.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == preset_key)
+            btn.blockSignals(False)
+
+    def _update_email_safety_tooltip(self) -> None:
+        is_fr = self.current_lang == "fr"
+        if self.is_internal_preset():
+            self.btn_send_email.setToolTip(
+                "⚠️ Préréglage interne/escalade actif — attention à ne pas envoyer ces notes internes au client."
+                if is_fr
+                else "⚠️ Internal/Escalation preset active — confirm before sending internal notes by email."
+            )
+        else:
+            self.btn_send_email.setToolTip(
+                "Ouvre votre client de messagerie vers votre courriel par défaut avec ce résumé (copie aussi le résumé dans le presse-papiers)"
+                if is_fr
+                else "Opens your default email client addressed to your Default Email with this summary (also copies summary to clipboard)"
+            )
+
+    def is_internal_preset(self) -> bool:
+        """True when an internal HaloPSA or L2/L3 escalation preset is active."""
+        return self._active_msp_preset in ("halopsa_internal", "l2_escalation") or (
+            self.combo_preset.currentIndex() in (self.PRESET_PSA, self.PRESET_ESCALATION)
+        )
+
+    def _set_missing_info_warnings(self, warnings: list[str]) -> None:
+        cleaned = [str(w).strip() for w in (warnings or []) if str(w).strip()]
+        self._missing_info_warnings = cleaned
+        if not cleaned:
+            self.lbl_missing_info.setText("")
+            self.missing_info_banner.setVisible(False)
+            return
+        prefix = (
+            "⚠️ Informations manquantes avant envoi : "
+            if self.current_lang == "fr"
+            else "⚠️ Missing before sending: "
+        )
+        self.lbl_missing_info.setText(f"{prefix}{', '.join(cleaned)}")
+        self.missing_info_banner.setVisible(True)
+
+    def _on_msp_preset_button_clicked(self, preset_key: MspSummaryPreset) -> None:
+        self._active_msp_preset = preset_key
+        self._sync_msp_preset_buttons(preset_key)
+        combo_map = {
+            "client_update": self.PRESET_EMAIL,
+            "halopsa_internal": self.PRESET_PSA,
+            "l2_escalation": self.PRESET_ESCALATION,
+        }
+        target_idx = combo_map.get(preset_key, self.PRESET_EMAIL)
+        self.combo_preset.blockSignals(True)
+        self.combo_preset.setCurrentIndex(target_idx)
+        self.combo_preset.blockSignals(False)
+        self._update_email_safety_tooltip()
+        self.generate_msp_preset(preset_key)
+
+    def _resolve_ollama_endpoint(self) -> tuple[str, str]:
+        if self._ollama_client is not None:
+            url = (self._ollama_client.base_url or DEFAULT_OLLAMA_BASE_URL).strip()
+            model = (self._ollama_client.model or DEFAULT_OLLAMA_CHAT_MODEL).strip()
+            return url, model
+        return DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_CHAT_MODEL
+
+    def _set_msp_preset_buttons_enabled(self, enabled: bool) -> None:
+        self.btn_preset_halopsa.setEnabled(enabled)
+        self.btn_preset_l2.setEnabled(enabled)
+        self.btn_preset_client.setEnabled(enabled)
+
+    def generate_msp_preset(self, preset: Optional[MspSummaryPreset] = None) -> None:
+        """Runs an async MSP preset summary via OllamaActionWorker with instant offline fallback."""
+        chosen_preset: MspSummaryPreset = preset or self._active_msp_preset
+        self._active_msp_preset = chosen_preset
+        self._sync_msp_preset_buttons(chosen_preset)
+
+        stop_ollama_worker(self._summary_worker)
+        self._summary_request_id += 1
+        req_id = self._summary_request_id
+
+        lang_code: SummaryLanguageCode = "FR-CA" if self.current_lang == "fr" else "EN"
+        base_url, model_name = self._resolve_ollama_endpoint()
+        note_text = self._raw_note_text
+        ticket_meta = {
+            "ticket_number": self.sections.ticket_number,
+            "client_name": self.sections.client_name,
+            "title": self.sections.title,
+            "elapsed_seconds": self.sections.elapsed_seconds,
+        }
+
+        if not self.chk_prefer_ollama.isChecked():
+            fallback_out = build_offline_msp_preset(chosen_preset, lang_code, ticket_meta, note_text)
+            self._apply_msp_preset_output(fallback_out, used_ollama=False, model_name=model_name)
+            return
+
+        self._set_msp_preset_buttons_enabled(False)
+        self.lbl_engine_badge.setText(f"⏳ Generating ({model_name})...")
+        self.lbl_status.setText("Generating MSP preset...")
+        client_ref = self._ollama_client
+
+        worker = OllamaActionWorker(
+            req_id,
+            lambda: generate_msp_summary_preset(
+                chosen_preset,
+                lang_code,
+                ticket_meta,
+                note_text,
+                base_url=base_url,
+                model=model_name,
+                client=client_ref,
+            ),
+            parent=self,
+        )
+        self._summary_worker = worker
+        worker.finished.connect(self._on_msp_preset_ready)
+        worker.failed.connect(self._on_msp_preset_failed)
+        worker.start()
+
+    def _apply_msp_preset_output(
+        self,
+        output: MspFormattedOutput,
+        *,
+        used_ollama: bool,
+        model_name: str,
+    ) -> None:
+        plain = output.formatted_text
+        self._current_plain = plain
+        self._current_rich = SummaryFormatterService._text_to_rich_html(
+            plain,
+            title=SummaryFormatterService.build_email_subject(self.sections, lang=self.current_lang),
+        )
+        self.preview_edit.setPlainText(plain)
+        if used_ollama:
+            self.lbl_engine_badge.setText(f"✨ Ollama ({model_name})")
+        else:
+            self.lbl_engine_badge.setText("⚡ Offline Template")
+        self._set_missing_info_warnings(output.missing_info_warnings)
+        self.lbl_status.setText("✓ Preset ready")
+
+    def _on_msp_preset_ready(self, request_id: int, payload: object) -> None:
+        if request_id != self._summary_request_id:
+            return
+        self._summary_worker = None
+        self._set_msp_preset_buttons_enabled(True)
+        if isinstance(payload, tuple) and len(payload) == 2:
+            output, used_ollama = payload
+            if isinstance(output, MspFormattedOutput):
+                _url, model_name = self._resolve_ollama_endpoint()
+                self._apply_msp_preset_output(
+                    output,
+                    used_ollama=bool(used_ollama),
+                    model_name=model_name,
+                )
+
+    def _on_msp_preset_failed(self, request_id: int, _error_msg: str) -> None:
+        if request_id != self._summary_request_id:
+            return
+        self._summary_worker = None
+        self._set_msp_preset_buttons_enabled(True)
+        lang_code: SummaryLanguageCode = "FR-CA" if self.current_lang == "fr" else "EN"
+        ticket_meta = {
+            "ticket_number": self.sections.ticket_number,
+            "client_name": self.sections.client_name,
+            "title": self.sections.title,
+            "elapsed_seconds": self.sections.elapsed_seconds,
+        }
+        fallback_out = build_offline_msp_preset(
+            self._active_msp_preset, lang_code, ticket_meta, self._raw_note_text
+        )
+        _url, model_name = self._resolve_ollama_endpoint()
+        self._apply_msp_preset_output(fallback_out, used_ollama=False, model_name=model_name)
 
     def _on_tech_name_changed(self, text: str) -> None:
         self.technician_name = text.strip()
@@ -590,9 +933,45 @@ class SummaryFormatterDialog(QDialog):
         msg = "✓ Texte enrichi copié !" if self.current_lang == "fr" else "✓ Copied Rich Text!"
         self.lbl_status.setText(msg)
 
-    def _send_to_default_email(self, open_url_fn: Optional[Callable[[QUrl], Any]] = None) -> bool:
+    def _send_to_default_email(
+        self,
+        open_url_fn: Optional[Callable[[QUrl], Any]] = None,
+        *,
+        confirm_internal_fn: Optional[Callable[[], bool]] = None,
+    ) -> bool:
         """Copies formatted summary and launches the system default email client via mailto."""
         is_fr = self.current_lang == "fr"
+        if self.is_internal_preset():
+            if confirm_internal_fn is not None:
+                if not confirm_internal_fn():
+                    self.lbl_status.setText(
+                        "Envoi annulé (préréglage interne)."
+                        if is_fr
+                        else "Email draft cancelled (internal preset)."
+                    )
+                    return False
+            elif open_url_fn is None:
+                reply = QMessageBox.question(
+                    self,
+                    "Internal Note Warning" if not is_fr else "Avertissement — Note interne",
+                    (
+                        "You currently have an internal HaloPSA / L2 escalation preset selected. "
+                        "Open email draft anyway?"
+                        if not is_fr
+                        else "Vous avez actuellement un préréglage interne (HaloPSA / Escalade L2) sélectionné. "
+                        "Ouvrir le brouillon courriel quand même ?"
+                    ),
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    self.lbl_status.setText(
+                        "Envoi annulé (préréglage interne)."
+                        if is_fr
+                        else "Email draft cancelled (internal preset)."
+                    )
+                    return False
+
         recipient = self.txt_email.text().strip() or self.technician_email.strip()
         if not recipient:
             title = "Courriel par défaut" if is_fr else "Default Email Address"
@@ -708,6 +1087,9 @@ class SummaryFormatterDialog(QDialog):
         super().closeEvent(event)
 
     def _cleanup_ai_bridge(self) -> None:
+        self._summary_request_id += 1
+        stop_ollama_worker(self._summary_worker)
+        self._summary_worker = None
         if self.ai_bridge is not None:
             if self._active_ai_task_id:
                 self.ai_bridge.cancel(self._active_ai_task_id)

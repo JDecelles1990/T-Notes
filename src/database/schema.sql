@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS scratchpads (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticket_number TEXT NOT NULL,
     client_name TEXT DEFAULT '',
+    company_id TEXT DEFAULT NULL REFERENCES m365_companies(company_id) ON DELETE SET NULL,
     title TEXT DEFAULT '',
     tags TEXT DEFAULT '',
     content_html TEXT DEFAULT '',
@@ -28,6 +29,10 @@ CREATE TABLE IF NOT EXISTS scratchpad_images (
     image_name TEXT NOT NULL,
     image_data BLOB NOT NULL,
     mime_type TEXT DEFAULT 'image/jpeg',
+    ocr_summary TEXT NOT NULL DEFAULT '',
+    ocr_text TEXT NOT NULL DEFAULT '',
+    ocr_model TEXT NOT NULL DEFAULT '',
+    ocr_updated_at TEXT NOT NULL DEFAULT '',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(scratchpad_id) REFERENCES scratchpads(id) ON DELETE CASCADE
 );

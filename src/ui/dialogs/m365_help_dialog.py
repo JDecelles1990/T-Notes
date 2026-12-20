@@ -13,7 +13,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
 from src.ui.components.glow_effect import install_glow
+from src.ui.components.neon_scrollbar import install_iridescent_scrollbars
 
 
 M365_HELP_GUIDE_HTML = """
@@ -118,45 +120,42 @@ class M365HelpDialog(QDialog):
         self.setObjectName("m365HelpDialog")
         self.setStyleSheet("""
             QDialog#m365HelpDialog {
-                background-color: #1e1e1e;
-                color: #cccccc;
+                background-color: transparent;
+                color: #e2e8f0;
             }
             QTextBrowser#m365HelpBrowser {
-                background-color: #252526;
-                color: #cccccc;
-                border: 1px solid #3c3c3c;
-                border-radius: 4px;
-                padding: 10px;
-                selection-background-color: #264f78;
+                background-color: rgba(11, 16, 38, 0.74);
+                color: #e2e8f0;
+                border: 1.5px solid transparent;
+                border-radius: 8px;
+                padding: 12px;
+                selection-background-color: #ff007f;
                 selection-color: #ffffff;
-            }
-            QPushButton#btnCloseM365Help {
-                background-color: #0e639c;
-                color: #ffffff;
-                border: 1px solid #1177bb;
-                border-radius: 4px;
-                font-weight: bold;
-                padding: 6px 18px;
-            }
-            QPushButton#btnCloseM365Help:hover {
-                background-color: #1177bb;
-            }
-            QPushButton#btnCloseM365Help:pressed {
-                background-color: #094771;
             }
         """)
         self._setup_ui()
+        install_cyber_popup_chrome(self, title="📘 M365 PowerShell Launcher — Help & User Guide")
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
+
+        hdr = QLabel("📘 M365 PowerShell Launcher — Help & User Guide", self)
+        hdr.setObjectName("HeaderTitle")
+        hdr.setStyleSheet("font-size: 12.5pt; font-weight: 800; color: #67e8f9;")
+        layout.addWidget(hdr)
 
         self.help_browser = QTextBrowser(self)
         self.help_browser.setObjectName("m365HelpBrowser")
         self.help_browser.setAccessibleName("M365 PowerShell Launcher User Guide content")
         self.help_browser.setOpenExternalLinks(False)
         self.help_browser.setHtml(M365_HELP_GUIDE_HTML)
+        install_iridescent_scrollbars(
+            self.help_browser,
+            horizontal_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+            vertical_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
+        )
         layout.addWidget(self.help_browser, 1)
 
         footer = QHBoxLayout()

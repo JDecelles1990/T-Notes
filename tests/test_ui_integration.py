@@ -1010,7 +1010,9 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     main_window.show()
     qapp.processEvents()
 
-    # 1. Normal mode in T-Notes: Split and History visible; Categories and Active Ticket hidden
+    # 1. Normal mode in T-Notes: Split and History visible; Categories button removed; Active Ticket (👉) hidden
+    assert not hasattr(main_window, "btn_m365_categories")
+    assert main_window.btn_m365_active_ticket.text() == "👉"
     assert main_window.is_m365_workspace is False
     assert main_window.is_mini_hud is False
     assert main_window.btn_m365.text() == "🪟"
@@ -1018,13 +1020,12 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     assert main_window.btn_m365.isEnabled() is True
     assert main_window.btn_toggle_split.isVisible() is True
     assert main_window.btn_toggle_drawer.isVisible() is True
-    assert main_window.btn_m365_categories.isVisible() is False
     assert main_window.btn_m365_active_ticket.isVisible() is False
     assert main_window.btn_status_hud.x() < main_window.btn_m365.x() < main_window.btn_toggle_split.x() < main_window.btn_toggle_drawer.x()
 
 
 
-    # 2. Toggle to M365 Launcher in normal mode: Split and History hidden; Categories and Active Ticket visible
+    # 2. Toggle to M365 Launcher in normal mode: Split hidden; History, Companies, Detach, and 👉 Active Ticket visible
     main_window.btn_m365.click()
     qapp.processEvents()
     assert main_window.is_m365_workspace is True
@@ -1033,10 +1034,22 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     assert main_window.btn_m365.accessibleName() == "T-Notes"
     assert main_window.btn_m365.isEnabled() is True
     assert main_window.btn_toggle_split.isVisible() is False
-    assert main_window.btn_toggle_drawer.isVisible() is False
-    assert main_window.btn_m365_categories.isVisible() is True
+    assert main_window.btn_toggle_drawer.isVisible() is True
+    assert main_window.btn_toggle_drawer.isEnabled() is True
+    assert main_window.btn_toggle_drawer.text() == "🕰️"
+    assert main_window.btn_companies.isVisible() is True
+    assert main_window.btn_detach_ticket.isVisible() is True
+    assert main_window.btn_detach_ticket.isEnabled() is True
     assert main_window.btn_m365_active_ticket.isVisible() is True
-    assert main_window.btn_status_hud.x() < main_window.btn_m365.x() < main_window.btn_m365_categories.x() < main_window.btn_m365_active_ticket.x()
+    assert main_window.btn_m365_active_ticket.text() == "👉"
+    assert (
+        main_window.btn_status_hud.x()
+        < main_window.btn_m365.x()
+        < main_window.btn_toggle_drawer.x()
+        < main_window.btn_companies.x()
+        < main_window.btn_detach_ticket.x()
+        < main_window.btn_m365_active_ticket.x()
+    )
 
     # 3. Toggle back to T-Notes in normal mode via the transformed button: Split and History restored
     main_window.btn_m365.click()
@@ -1047,7 +1060,6 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     assert main_window.btn_m365.isEnabled() is True
     assert main_window.btn_toggle_split.isVisible() is True
     assert main_window.btn_toggle_drawer.isVisible() is True
-    assert main_window.btn_m365_categories.isVisible() is False
     assert main_window.btn_m365_active_ticket.isVisible() is False
 
     # 4. Toggle into HUD mode
@@ -1059,13 +1071,12 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     assert main_window.btn_m365.isEnabled() is True
     assert main_window.btn_toggle_split.isVisible() is True
     assert main_window.btn_toggle_drawer.isVisible() is True
-    assert main_window.btn_m365_categories.isVisible() is False
     assert main_window.btn_m365_active_ticket.isVisible() is False
     assert main_window.btn_status_hud.x() < main_window.btn_m365.x() < main_window.btn_toggle_split.x() < main_window.btn_toggle_drawer.x()
 
 
 
-    # 5. Toggle to M365 Launcher in HUD mode (stays in HUD mode, replaces Split/History with Categories/Active Ticket)
+    # 5. Toggle to M365 Launcher in HUD mode (stays in HUD mode; Split hidden; History, Companies, Detach, 👉 visible)
     main_window.btn_m365.click()
     qapp.processEvents()
     assert main_window.is_m365_workspace is True
@@ -1074,10 +1085,21 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     assert main_window.btn_m365.isEnabled() is True
     assert "[HUD]" in main_window.windowTitle()
     assert main_window.btn_toggle_split.isVisible() is False
-    assert main_window.btn_toggle_drawer.isVisible() is False
-    assert main_window.btn_m365_categories.isVisible() is True
+    assert main_window.btn_toggle_drawer.isVisible() is True
+    assert main_window.btn_toggle_drawer.isEnabled() is True
+    assert main_window.btn_companies.isVisible() is True
+    assert main_window.btn_detach_ticket.isVisible() is True
+    assert main_window.btn_detach_ticket.isEnabled() is True
     assert main_window.btn_m365_active_ticket.isVisible() is True
-    assert main_window.btn_status_hud.x() < main_window.btn_m365.x() < main_window.btn_m365_categories.x() < main_window.btn_m365_active_ticket.x()
+    assert main_window.btn_m365_active_ticket.text() == "👉"
+    assert (
+        main_window.btn_status_hud.x()
+        < main_window.btn_m365.x()
+        < main_window.btn_toggle_drawer.x()
+        < main_window.btn_companies.x()
+        < main_window.btn_detach_ticket.x()
+        < main_window.btn_m365_active_ticket.x()
+    )
 
     # 6. Toggle back to T-Notes in HUD mode via transformed T-Notes button (stays in HUD mode, restores Split/History)
     main_window.btn_m365.click()
@@ -1089,7 +1111,6 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
     assert "[HUD]" in main_window.windowTitle()
     assert main_window.btn_toggle_split.isVisible() is True
     assert main_window.btn_toggle_drawer.isVisible() is True
-    assert main_window.btn_m365_categories.isVisible() is False
     assert main_window.btn_m365_active_ticket.isVisible() is False
 
     # 7. Exit HUD mode
@@ -1101,53 +1122,48 @@ def test_ui_m365_launcher_and_tnotes_button_transformation(main_window, qapp):
 
 
 def test_ui_m365_bottom_bar_categories_and_active_ticket_toggles(main_window, qapp):
-    """Verifies that Categories and Active Ticket buttons on the bottom bar collapse/expand M365 sidebars."""
+    """Verifies no Categories button on bottom bar and 👉 Active Ticket button toggles the right sidebar."""
     main_window.show()
     main_window.show_m365_workspace()
     qapp.processEvents()
     launcher = main_window.m365_workspace
 
-    # Initial state: sidebars visible, bottom bar buttons checked
+    # Initial state: sidebars visible, 👉 bottom bar button checked, no bottom-bar Categories button
+    assert not hasattr(main_window, "btn_m365_categories")
     assert launcher.navigation.isVisible() is True
     assert launcher.ticket_sidebar.isVisible() is True
-    assert main_window.btn_m365_categories.isChecked() is True
+    assert main_window.btn_m365_active_ticket.text() == "👉"
     assert main_window.btn_m365_active_ticket.isChecked() is True
 
-    # Click Categories button on bottom bar: collapses left sidebar and syncs nav_toggle
-    main_window.btn_m365_categories.click()
-    qapp.processEvents()
-    assert launcher.navigation.isHidden() is True
-    assert launcher.nav_toggle.isChecked() is False
-    assert main_window.btn_m365_categories.isChecked() is False
-
-    # Click Categories button again: expands left sidebar
-    main_window.btn_m365_categories.click()
-    qapp.processEvents()
-    assert launcher.navigation.isVisible() is True
-    assert launcher.nav_toggle.isChecked() is True
-    assert main_window.btn_m365_categories.isChecked() is True
-
-    # Click Active Ticket button on bottom bar: collapses right sidebar and syncs ticket_panel_toggle
+    # Click 👉 Active Ticket button on bottom bar: collapses right sidebar and syncs ticket_panel_toggle
     main_window.btn_m365_active_ticket.click()
     qapp.processEvents()
     assert launcher.ticket_sidebar.isHidden() is True
     assert launcher.ticket_panel_toggle.isChecked() is False
     assert main_window.btn_m365_active_ticket.isChecked() is False
 
-    # Click Active Ticket button again: expands right sidebar
+    # Click 👉 Active Ticket button again: expands right sidebar
     main_window.btn_m365_active_ticket.click()
     qapp.processEvents()
     assert launcher.ticket_sidebar.isVisible() is True
     assert launcher.ticket_panel_toggle.isChecked() is True
     assert main_window.btn_m365_active_ticket.isChecked() is True
 
-    # Toggling launcher.nav_toggle directly also syncs bottom bar button
+    # Toggling launcher.ticket_panel_toggle directly also syncs bottom bar button
+    launcher.ticket_panel_toggle.setChecked(False)
+    qapp.processEvents()
+    assert main_window.btn_m365_active_ticket.isChecked() is False
+    launcher.ticket_panel_toggle.setChecked(True)
+    qapp.processEvents()
+    assert main_window.btn_m365_active_ticket.isChecked() is True
+
+    # Launcher's own control-bar ☰ Categories toggle still collapses/expands the left sidebar
     launcher.nav_toggle.setChecked(False)
     qapp.processEvents()
-    assert main_window.btn_m365_categories.isChecked() is False
+    assert launcher.navigation.isHidden() is True
     launcher.nav_toggle.setChecked(True)
     qapp.processEvents()
-    assert main_window.btn_m365_categories.isChecked() is True
+    assert launcher.navigation.isVisible() is True
 
 
 def test_ui_toolbar_compact_and_normal_responsive_mode(main_window, qapp):

@@ -55,6 +55,8 @@ class HistorySearchResult:
     rank: float | None = None
     taxonomy_slugs: tuple[str, ...] = ()
     match_type: str = "exact"
+    matched_in_screenshot: bool = False
+    ocr_snippet: str = ""
 
 
 def get_taxonomy_seed_path() -> Path:
@@ -578,6 +580,35 @@ def _format_empty_preview(raw_body: str, max_len: int = 160) -> str:
     return html.escape(cleaned)
 
 
+def _extract_alnum_substring_needle(raw_query: str) -> str | None:
+    """Returns clean single alphanumeric token >= 4 chars for substring error-code fallback."""
+    cleaned = (raw_query or "").strip().strip('"').strip()
+    if len(cleaned) >= 4 and cleaned.isalnum():
+        return cleaned
+    return None
+
+
+def _build_substring_ocr_snippet(summary: str, ocr_text: str, needle: str, max_len: int = 160) -> str:
+    combined = " ".join(part.strip() for part in (summary, ocr_text) if part and part.strip())
+    if not combined:
+        return ""
+    idx = combined.lower().find(needle.lower())
+    if idx < 0:
+        return _format_empty_preview(combined, max_len=max_len)
+    start = max(0, idx - 45)
+    end = min(len(combined), idx + len(needle) + 85)
+    prefix = "... " if start > 0 else ""
+    suffix = " ..." if end < len(combined) else ""
+    window = (
+        combined[start:idx]
+        + _SNIPPET_START
+        + combined[idx : idx + len(needle)]
+        + _SNIPPET_END
+        + combined[idx + len(needle) : end]
+    )
+    return _format_snippet_html(f"{prefix}{window}{suffix}")
+
+
 def _fetch_taxonomy_map(conn: sqlite3.Connection, ticket_ids: Sequence[int]) -> dict[int, tuple[str, ...]]:
     if not ticket_ids or not _table_exists(conn, "ticket_taxonomy"):
         return {}
@@ -712,75 +743,177 @@ def search_history(
         return results, total
 
     # Full-text query path
-    where_clauses = ["history_tickets_fts MATCH ?", *filters]
-    where_sql = "WHERE " + " AND ".join(where_clauses)
-    match_params: list[object] = [fts_expr, *filter_params]
-
-    total = conn.execute(
-        f"""
-        SELECT COUNT(*)
-        FROM history_tickets_fts
-        JOIN {table_name} AS h ON h.id = history_tickets_fts.rowid
-        {where_sql}
-        """,
-        match_params,
-    ).fetchone()[0]
-
-    # SQLite bm25() returns negative scores: more negative = better match, so ASC ranks best first.
     boost_clean = (boost_client or "").strip()
     if sort_by == "date":
-        rank_select = "bm25(history_tickets_fts, 10.0, 5.0, 4.0, 2.0, 1.0) AS rank"
-        order_sql = "ORDER BY archived_ts DESC, h.id DESC"
-        select_params: list[object] = [_SNIPPET_START, _SNIPPET_END, *match_params, limit, offset]
+        text_rank_select = "bm25(history_tickets_fts, 10.0, 5.0, 4.0, 2.0, 1.0) AS rank"
+        text_params: list[object] = [_SNIPPET_START, _SNIPPET_END, fts_expr, *filter_params]
     elif boost_clean:
-        rank_select = (
+        text_rank_select = (
             "(bm25(history_tickets_fts, 10.0, 5.0, 4.0, 2.0, 1.0) "
             f"- CASE WHEN lower({client_col}) = lower(?) THEN 15.0 ELSE 0.0 END) AS rank"
         )
-        order_sql = "ORDER BY rank ASC, archived_ts DESC, h.id DESC"
-        select_params = [_SNIPPET_START, _SNIPPET_END, boost_clean, *match_params, limit, offset]
+        text_params = [_SNIPPET_START, _SNIPPET_END, boost_clean, fts_expr, *filter_params]
     else:
-        rank_select = "bm25(history_tickets_fts, 10.0, 5.0, 4.0, 2.0, 1.0) AS rank"
-        order_sql = "ORDER BY rank ASC, archived_ts DESC, h.id DESC"
-        select_params = [_SNIPPET_START, _SNIPPET_END, *match_params, limit, offset]
+        text_rank_select = "bm25(history_tickets_fts, 10.0, 5.0, 4.0, 2.0, 1.0) AS rank"
+        text_params = [_SNIPPET_START, _SNIPPET_END, fts_expr, *filter_params]
 
-    # Weights match the 5 FTS5 columns: ticket_number, client, title, tags, body/content_html
-    rows = conn.execute(
+    where_text_sql = "WHERE " + " AND ".join(["history_tickets_fts MATCH ?", *filters])
+    text_rows = conn.execute(
         f"""
         SELECT
             {select_cols},
             snippet(history_tickets_fts, -1, ?, ?, ' ... ', 18) AS raw_snippet,
-            {rank_select},
+            {text_rank_select},
             {body_col} AS fallback_body
         FROM history_tickets_fts
         JOIN {table_name} AS h ON h.id = history_tickets_fts.rowid
-        {where_sql}
-        {order_sql}
-        LIMIT ? OFFSET ?
+        {where_text_sql}
         """,
-        select_params,
+        text_params,
     ).fetchall()
 
-    tax_map = _fetch_taxonomy_map(conn, [int(row[0]) for row in rows])
-    results: list[HistorySearchResult] = []
-    for row in rows:
-        formatted_snip = _format_snippet_html(row[6])
+    # Companion Screenshot Vision OCR search (scratchpad_images_ocr_fts)
+    ocr_by_ticket: dict[int, tuple[tuple[object, ...], str, float]] = {}
+    if schema_kind == "scratchpads" and _table_exists(conn, "scratchpad_images_ocr_fts"):
+        if boost_clean and sort_by != "date":
+            ocr_rank_select = (
+                "(bm25(scratchpad_images_ocr_fts, 3.0, 1.0) "
+                f"- CASE WHEN lower({client_col}) = lower(?) THEN 15.0 ELSE 0.0 END) AS rank"
+            )
+            ocr_params: list[object] = [_SNIPPET_START, _SNIPPET_END, boost_clean, fts_expr, *filter_params]
+        else:
+            ocr_rank_select = "bm25(scratchpad_images_ocr_fts, 3.0, 1.0) AS rank"
+            ocr_params = [_SNIPPET_START, _SNIPPET_END, fts_expr, *filter_params]
+
+        where_ocr_sql = "WHERE " + " AND ".join(["scratchpad_images_ocr_fts MATCH ?", *filters])
+        ocr_rows = conn.execute(
+            f"""
+            SELECT
+                {select_cols},
+                snippet(scratchpad_images_ocr_fts, -1, ?, ?, ' ... ', 18) AS raw_ocr_snippet,
+                {ocr_rank_select},
+                COALESCE(si.ocr_summary, '') AS ocr_summary,
+                COALESCE(si.ocr_text, '') AS ocr_text
+            FROM scratchpad_images_ocr_fts
+            JOIN scratchpad_images AS si ON si.id = scratchpad_images_ocr_fts.rowid
+            JOIN {table_name} AS h ON h.id = si.scratchpad_id
+            {where_ocr_sql}
+            """,
+            ocr_params,
+        ).fetchall()
+
+        for row in ocr_rows:
+            tid = int(row[0])
+            snip = _format_snippet_html(row[6] or "")
+            if not snip or snip.strip(" .…") == "":
+                combined_ocr = " ".join(p.strip() for p in (row[8], row[9]) if p and p.strip())
+                snip = _format_empty_preview(combined_ocr)
+            rank_val = float(row[7]) if row[7] is not None else 0.0
+            prev = ocr_by_ticket.get(tid)
+            if prev is None or rank_val < prev[2]:
+                ocr_by_ticket[tid] = (row, snip, rank_val)
+
+        # Substring fallback for single alphanumeric fragments inside longer tokens (e.g., '50076' inside 'AADSTS50076')
+        sub_needle = _extract_alnum_substring_needle(query)
+        if sub_needle is not None:
+            sub_clauses = [
+                "(COALESCE(si.ocr_text, '') != '' OR COALESCE(si.ocr_summary, '') != '')",
+                "instr(lower(COALESCE(si.ocr_summary, '') || ' ' || COALESCE(si.ocr_text, '')), lower(?)) > 0",
+                *filters,
+            ]
+            sub_rows = conn.execute(
+                f"""
+                SELECT
+                    {select_cols},
+                    COALESCE(si.ocr_summary, '') AS ocr_summary,
+                    COALESCE(si.ocr_text, '') AS ocr_text
+                FROM scratchpad_images AS si
+                JOIN {table_name} AS h ON h.id = si.scratchpad_id
+                WHERE {' AND '.join(sub_clauses)}
+                """,
+                [sub_needle, *filter_params],
+            ).fetchall()
+            for row in sub_rows:
+                tid = int(row[0])
+                if tid in ocr_by_ticket:
+                    continue
+                snip = _build_substring_ocr_snippet(row[6] or "", row[7] or "", sub_needle)
+                rank_val = -2.0
+                if boost_clean and (row[2] or "").strip().lower() == boost_clean.lower():
+                    rank_val -= 15.0
+                ocr_by_ticket[tid] = (row, snip, rank_val)
+
+    # Deduplicate and merge text + screenshot OCR hits cleanly by ticket ID
+    text_by_ticket: dict[int, tuple[tuple[object, ...], str, float]] = {}
+    for row in text_rows:
+        tid = int(row[0])
+        formatted_snip = _format_snippet_html(row[6] or "")
         if not formatted_snip or formatted_snip.strip(" .…") == "":
             formatted_snip = _format_empty_preview(row[8] or "")
-        results.append(
-            HistorySearchResult(
-                id=row[0],
-                ticket_number=row[1] or "",
-                client=row[2] or "",
-                title=row[3] or "",
-                tags=row[4] or "",
-                archived_at=row[5] or "",
-                snippet_html=formatted_snip,
-                rank=row[7],
-                taxonomy_slugs=tax_map.get(int(row[0]), ()),
-            )
+        rank_val = float(row[7]) if row[7] is not None else 0.0
+        prev = text_by_ticket.get(tid)
+        if prev is None or rank_val < prev[2]:
+            text_by_ticket[tid] = (row, formatted_snip, rank_val)
+
+    all_ids = set(text_by_ticket.keys()) | set(ocr_by_ticket.keys())
+    total = len(all_ids)
+    if total == 0:
+        return [], 0
+
+    tax_map = _fetch_taxonomy_map(conn, list(all_ids))
+    merged_rows: list[tuple[float, str, int, HistorySearchResult]] = []
+    for tid in all_ids:
+        t_hit = text_by_ticket.get(tid)
+        o_hit = ocr_by_ticket.get(tid)
+        if t_hit is not None and o_hit is not None:
+            base_row = t_hit[0]
+            best_rank = min(t_hit[2], o_hit[2])
+            primary_snip = t_hit[1] or o_hit[1]
+            ocr_snip = o_hit[1]
+            matched_shot = True
+        elif t_hit is not None:
+            base_row = t_hit[0]
+            best_rank = t_hit[2]
+            primary_snip = t_hit[1]
+            ocr_snip = ""
+            matched_shot = False
+        else:
+            assert o_hit is not None
+            base_row = o_hit[0]
+            best_rank = o_hit[2]
+            primary_snip = o_hit[1]
+            ocr_snip = o_hit[1]
+            matched_shot = True
+
+        archived_ts = base_row[5] or ""
+        res = HistorySearchResult(
+            id=tid,
+            ticket_number=base_row[1] or "",
+            client=base_row[2] or "",
+            title=base_row[3] or "",
+            tags=base_row[4] or "",
+            archived_at=archived_ts,
+            snippet_html=primary_snip,
+            rank=best_rank,
+            taxonomy_slugs=tax_map.get(tid, ()),
+            matched_in_screenshot=matched_shot,
+            ocr_snippet=ocr_snip,
         )
-    return results, total
+        merged_rows.append((best_rank, archived_ts, tid, res))
+
+    if sort_by == "date":
+        merged_rows.sort(key=lambda entry: (entry[1], entry[2]), reverse=True)
+    else:
+        # Sort by rank ascending, breaking ties with newest archived_ts descending
+        merged_rows.sort(key=lambda entry: (entry[0], entry[2]))
+        if len(merged_rows) > 1:
+            # Fine tie-break: same rank preserves archived_ts DESC, id DESC
+            merged_rows.sort(key=lambda entry: entry[2], reverse=True)
+            merged_rows.sort(key=lambda entry: entry[1], reverse=True)
+            merged_rows.sort(key=lambda entry: entry[0])
+
+    paged = [entry[3] for entry in merged_rows[offset : offset + limit]]
+    return paged, total
 
 
 def list_history_clients(conn: sqlite3.Connection) -> list[str]:

@@ -42,12 +42,17 @@ from PySide6.QtGui import (
     QPen,
     QRadialGradient,
     QShortcut,
+    QTextBlock,
     QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
+    QTextFormat,
+    QTextFrameFormat,
     QTextImageFormat,
+    QTextLength,
     QTextTable,
+    QTextTableCellFormat,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -60,30 +65,70 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QToolTip,
 )
-from src.core.constants import LOCAL_IMAGE_URL_PREFIX
+from src.core.constants import LOCAL_IMAGE_URL_PREFIX, LOG_BADGES
+from src.ui.components.cyber_popup_chrome import pick_cyber_color
 from src.core.editor_performance import compute_telemetry_debounce_ms
 from src.core.iridescent_fx import (
     KeystrokePulse,
     TypingSpark,
+    VisualEffectsConfig,
     build_iridescent_gradient_stops,
     compute_caret_opacity,
     compute_pulse_state,
     compute_spark_state,
     compute_specular_position,
+    get_fx_multipliers,
+    sanitize_visual_effects_config,
     spawn_typing_sparks,
     step_typing_sparks,
 )
 from src.core.kaomoji_bank import format_kaomoji_line, random_single_kaomoji
 from src.core.kaomoji_colorizer import colorize_kaomoji_line, normalize_kaomoji_color_mode
+from src.core.smart_select import compute_next_select_all_action
+from src.core.tts_reader_state import resolve_word_jump_target
+from src.core.table_clipboard import (
+    ParsedTable,
+    build_empty_table,
+    parse_and_sanitize_html_table,
+    parse_plain_text_table,
+    render_external_html_table,
+    render_markdown_table,
+    render_tnotes_table_html,
+    render_tsv_table,
+)
+from src.core.ollama_actions import (
+    DEFAULT_OLLAMA_CHAT_MODEL,
+    EDITOR_SELECTION_AI_ACTION_IDS,
+    ChecklistConversionResult,
+    SelectionSnapshot,
+    get_action_spec,
+    is_selection_snapshot_valid,
+    normalize_qt_text,
+)
 from src.services.image_service import ImageService
+from src.services.ollama_action_service import (
+    convert_selection_to_checklists,
+    run_text_action,
+)
+from src.services.ollama_client import OllamaClient
 from src.ui.components.aurora_tooltip import hide_aurora_tooltip, show_aurora_tooltip
+from src.ui.components.iridescent_glass_menu import (
+    IridescentGlassMenu,
+    is_global_glass_menu_enabled,
+)
 from src.ui.components.neon_scrollbar import (
+    IridescentScrollBar,
     _is_offscreen_qt,
+    get_global_visual_effects_config,
     install_iridescent_scrollbars,
     is_global_iridescent_fx_enabled,
 )
+from src.ui.components.ollama_context_menu import OllamaContextMenuController
+from src.ui.dialogs.ai_selection_preview_dialog import AiSelectionPreviewDialog
 from src.ui.dialogs.resize_image_dialog import ResizeImageDialog
+from src.ui.dialogs.screenshot_ocr_dialog import ScreenshotOcrDialog
 from src.ui.components.find_replace_bar import FindReplaceBar
+from src.ui.components.floating_tts_pill import FloatingTtsPill
 from src.ui.components.selection_mini_bar import SelectionMiniBar
 
 
@@ -110,6 +155,12 @@ class TechPadEditor(QTextEdit):
     }
     ROUNDED_BOX_BORDER_HEX: str = "#38bdf8"
     ROUNDED_BOX_BG_HEX: str = "#1e293b"
+    DATA_TABLE_PROP: int = int(QTextFormat.Property.UserProperty) + 201
+    DATA_TABLE_BG_HEX: str = "#111827"
+    DATA_TABLE_HEADER_BG_HEX: str = "#1e293b"
+    DATA_TABLE_BORDER_HEX: str = "#334155"
+    DATA_TABLE_HEADER_BORDER_HEX: str = "#475569"
+    CLI_CODE_BG_HEX: str = "#252526"
 
     MIN_ZOOM_LEVEL: int = -8
     MAX_ZOOM_LEVEL: int = 25
@@ -135,6 +186,7 @@ class TechPadEditor(QTextEdit):
         self._last_hover_cursor_shape: Optional[Qt.CursorShape] = None
         self._last_hover_tooltip: str = ""
         self._kaomoji_color_mode: Optional[str] = None
+        self._last_ctrl_a_empty_cell: Optional[tuple[int, int, int]] = None
 
         # Coalesce checklist tab-badge scans off keystroke hot paths
         self._checklist_scan_timer = QTimer(self)
@@ -179,16 +231,27 @@ class TechPadEditor(QTextEdit):
         self._keystroke_pulses: list[KeystrokePulse] = []
         self._last_spark_dirty_rect: QRect = QRect()
         self._iridescent_caret_enabled: bool = False
+        self._typing_sparks_enabled: bool = True
+        self._fx_config: VisualEffectsConfig = get_global_visual_effects_config()
+        self._fx_multipliers: dict[str, float] = get_fx_multipliers(self._fx_config)
         self._caret_anim_timer = QTimer(self)
         self._caret_anim_timer.setInterval(33)
         self._caret_anim_timer.timeout.connect(self._on_caret_anim_tick)
-        self.set_iridescent_caret_enabled(
-            is_global_iridescent_fx_enabled() and not _is_offscreen_qt()
-        )
+        self.apply_visual_effects(self._fx_config)
 
         # In-Note Floating Find & Replace Bar
         self._find_in_progress: bool = False
+        self._find_extra_selections: list = []
+        self._tts_extra_selections: list = []
+        self._tts_coordinator: Optional[Any] = None
+        self._tts_pill: Optional[FloatingTtsPill] = None
+        self._tts_user_scroll_pause_until: float = 0.0
+        self._tts_ctrl_hover_active: bool = False
         self.find_replace_bar = FindReplaceBar(self)
+        self._ollama_controller: Optional[OllamaContextMenuController] = None
+        self._ollama_client_factory: Optional[Callable[[], OllamaClient]] = None
+        self._active_ai_preview_dialog: Optional[AiSelectionPreviewDialog] = None
+        self._active_screenshot_ocr_dialog: Optional[ScreenshotOcrDialog] = None
 
         # Keyboard Zoom Shortcuts (Ctrl++, Ctrl+=, Ctrl+-, Ctrl+0)
         QShortcut(QKeySequence("Ctrl++"), self, self.zoom_in, context=Qt.WidgetWithChildrenShortcut)
@@ -274,6 +337,8 @@ class TechPadEditor(QTextEdit):
 
         # 3. Ctrl+Wheel (without Shift) -> Fast vertical scroll (Qt page step)
         # 4. Standard Wheel (no modifiers) -> Normal vertical scroll
+        if event.angleDelta().y() != 0:
+            self._tts_user_scroll_pause_until = time.monotonic() + 2.5
         self.hide_selection_mini_bar()
         super().wheelEvent(event)
 
@@ -281,6 +346,26 @@ class TechPadEditor(QTextEdit):
     def is_iridescent_caret_enabled(self) -> bool:
         """Returns whether the custom animated iridescent caret is enabled."""
         return self._iridescent_caret_enabled
+
+    def is_typing_sparks_enabled(self) -> bool:
+        """Returns whether typing sparks and keystroke glow are enabled."""
+        return bool(self._typing_sparks_enabled)
+
+    def apply_visual_effects(self, config: VisualEffectsConfig) -> None:
+        """Applies granular VisualEffectsConfig to caret, typing sparks, multipliers, and scrollbars."""
+        sanitized = sanitize_visual_effects_config(config)
+        self._fx_config = sanitized
+        self._fx_multipliers = get_fx_multipliers(sanitized)
+        caret_on = bool(sanitized.iridescent_caret_enabled) and not _is_offscreen_qt()
+        self._typing_sparks_enabled = bool(sanitized.typing_sparks_enabled) and caret_on
+        self.set_iridescent_caret_enabled(caret_on)
+        if not self._typing_sparks_enabled:
+            self.clear_typing_sparks()
+        for sb in (self.verticalScrollBar(), self.horizontalScrollBar()):
+            if isinstance(sb, IridescentScrollBar):
+                sb.apply_visual_effects(sanitized)
+        if getattr(self, "_tts_pill", None) is not None:
+            self._tts_pill.apply_theme(sanitized.theme_mode)
 
     def set_iridescent_caret_enabled(self, enabled: bool) -> None:
         """Toggles the custom iridescent caret and suppresses/restores native cursorWidth."""
@@ -332,6 +417,7 @@ class TechPadEditor(QTextEdit):
         """Spawns capped keystroke aura and prism micro-sparks around the current caret."""
         if (
             not getattr(self, "_iridescent_caret_enabled", False)
+            or not getattr(self, "_typing_sparks_enabled", True)
             or self.isReadOnly()
             or _is_offscreen_qt()
         ):
@@ -345,7 +431,16 @@ class TechPadEditor(QTextEdit):
         )
         cx = float(cr.left()) + 1.25
         cy = float(cr.top()) + float(max(12, cr.height())) * 0.5
-        pulse, sparks = spawn_typing_sparks(cx, cy, self._caret_phase, now, count=3)
+        spark_scale = self._fx_multipliers.get("spark_count_scale", 1.0)
+        spark_count = max(1, int(round(3 * spark_scale)))
+        pulse, sparks = spawn_typing_sparks(
+            cx,
+            cy,
+            self._caret_phase,
+            now,
+            count=spark_count,
+            theme=self._fx_config.theme_mode,
+        )
         self._keystroke_pulses.append(pulse)
         self._typing_sparks.extend(sparks)
         if len(self._keystroke_pulses) > self.MAX_KEYSTROKE_PULSES:
@@ -453,7 +548,8 @@ class TechPadEditor(QTextEdit):
         self._typing_sparks, self._keystroke_pulses = step_typing_sparks(
             self._typing_sparks, self._keystroke_pulses, now
         )
-        self._caret_phase = (self._caret_phase + 0.014) % 1.0
+        speed_mult = self._fx_multipliers.get("phase_speed_scale", 1.0)
+        self._caret_phase = (self._caret_phase + 0.014 * speed_mult) % 1.0
         self._request_caret_repaint()
 
     def _paint_iridescent_caret(self, event) -> None:
@@ -490,7 +586,11 @@ class TechPadEditor(QTextEdit):
         idle_s = max(0.0, now - self._last_caret_activity_ts)
         pulse_phase = ((idle_s - 0.45) / 1.4) % 1.0 if idle_s >= 0.45 else 0.0
         opacity = compute_caret_opacity(idle_s, pulse_phase)
-        stops = build_iridescent_gradient_stops(self._caret_phase, stop_count=5)
+        theme_mode = self._fx_config.theme_mode
+        is_light = theme_mode == "light"
+        stops = build_iridescent_gradient_stops(self._caret_phase, stop_count=5, theme=theme_mode)
+        alpha_mult = self._fx_multipliers.get("alpha_scale", 1.0)
+        halo_mult = self._fx_multipliers.get("halo_scale", 1.0)
 
         def _make_vert_grad(target: QRectF, alpha_scale: float) -> QLinearGradient:
             grad = QLinearGradient(target.topLeft(), target.bottomLeft())
@@ -504,50 +604,54 @@ class TechPadEditor(QTextEdit):
         painter.setPen(Qt.NoPen)
 
         # Layer 0: Subtle Keystroke Aura & Prism Micro-Sparks underneath caret
-        for pulse in self._keystroke_pulses:
-            rad, p_alpha = compute_pulse_state(pulse, now)
-            if p_alpha <= 0.005:
-                continue
-            r, g, b = pulse.rgb
-            center = QPointF(pulse.x, pulse.y)
-            p_grad = QRadialGradient(center, rad)
-            p_grad.setColorAt(0.0, QColor(r, g, b, int(round(255.0 * p_alpha))))
-            p_grad.setColorAt(0.55, QColor(r, g, b, int(round(120.0 * p_alpha))))
-            p_grad.setColorAt(1.0, QColor(r, g, b, 0))
-            painter.setBrush(p_grad)
-            painter.drawEllipse(center, rad, rad)
+        if getattr(self, "_typing_sparks_enabled", True):
+            for pulse in self._keystroke_pulses:
+                rad, p_alpha = compute_pulse_state(pulse, now)
+                if p_alpha <= 0.005:
+                    continue
+                r, g, b = pulse.rgb
+                center = QPointF(pulse.x, pulse.y)
+                p_grad = QRadialGradient(center, rad)
+                pulse_boost = 1.15 if is_light else 1.0
+                p_grad.setColorAt(0.0, QColor(r, g, b, max(0, min(255, int(round(255.0 * p_alpha * alpha_mult * pulse_boost))))))
+                p_grad.setColorAt(0.55, QColor(r, g, b, max(0, min(255, int(round(120.0 * p_alpha * alpha_mult * pulse_boost))))))
+                p_grad.setColorAt(1.0, QColor(r, g, b, 0))
+                painter.setBrush(p_grad)
+                painter.drawEllipse(center, rad, rad)
 
-        for spark in self._typing_sparks:
-            sx, sy, dr, s_alpha = compute_spark_state(spark, now)
-            if s_alpha <= 0.005 or dr <= 0.05:
-                continue
-            r, g, b = spark.rgb
-            center = QPointF(sx, sy)
-            glow_r = dr * 2.2
-            s_grad = QRadialGradient(center, glow_r)
-            s_grad.setColorAt(0.0, QColor(r, g, b, int(round(115.0 * s_alpha))))
-            s_grad.setColorAt(1.0, QColor(r, g, b, 0))
-            painter.setBrush(s_grad)
-            painter.drawEllipse(center, glow_r, glow_r)
+            for spark in self._typing_sparks:
+                sx, sy, dr, s_alpha = compute_spark_state(spark, now)
+                if s_alpha <= 0.005 or dr <= 0.05:
+                    continue
+                r, g, b = spark.rgb
+                center = QPointF(sx, sy)
+                glow_r = dr * 2.2 * halo_mult
+                s_grad = QRadialGradient(center, glow_r)
+                s_grad.setColorAt(0.0, QColor(r, g, b, max(0, min(255, int(round((135.0 if is_light else 115.0) * s_alpha * alpha_mult))))))
+                s_grad.setColorAt(1.0, QColor(r, g, b, 0))
+                painter.setBrush(s_grad)
+                painter.drawEllipse(center, glow_r, glow_r)
 
-            painter.setBrush(QColor(r, g, b, int(round(235.0 * s_alpha))))
-            painter.drawEllipse(center, dr, dr)
+                painter.setBrush(QColor(r, g, b, max(0, min(255, int(round(235.0 * s_alpha * alpha_mult))))))
+                painter.drawEllipse(center, dr, dr)
 
-            glint_r = max(0.5, dr * 0.45)
-            painter.setBrush(QColor(255, 255, 255, int(round(190.0 * s_alpha))))
-            painter.drawEllipse(center, glint_r, glint_r)
+                glint_r = max(0.5, dr * 0.45)
+                painter.setBrush(QColor(255, 255, 255, max(0, min(255, int(round(215.0 if is_light else 190.0 * s_alpha * alpha_mult))))))
+                painter.drawEllipse(center, glint_r, glint_r)
 
-        # Layer 1: Outer Halo
-        halo_rect = core_rect.adjusted(-3.0, -2.0, 3.0, 2.0)
+        # Layer 1: Outer Halo (soft pastel bloom in light mode)
+        hx = 3.0 * halo_mult
+        hy = 2.0 * halo_mult
+        halo_rect = core_rect.adjusted(-hx, -hy, hx, hy)
         halo_path = QPainterPath()
         halo_path.addRoundedRect(halo_rect, halo_rect.width() / 2.0, halo_rect.width() / 2.0)
-        painter.fillPath(halo_path, _make_vert_grad(halo_rect, 42.0))
+        painter.fillPath(halo_path, _make_vert_grad(halo_rect, min(255.0, (56.0 if is_light else 42.0) * alpha_mult)))
 
         # Layer 2: Inner Glow
         glow_rect = core_rect.adjusted(-1.0, -1.0, 1.0, 1.0)
         glow_path = QPainterPath()
         glow_path.addRoundedRect(glow_rect, glow_rect.width() / 2.0, glow_rect.width() / 2.0)
-        painter.fillPath(glow_path, _make_vert_grad(glow_rect, 110.0))
+        painter.fillPath(glow_path, _make_vert_grad(glow_rect, min(255.0, (132.0 if is_light else 110.0) * alpha_mult)))
 
         # Layer 3: Core Prism Beam
         core_path = QPainterPath()
@@ -563,7 +667,7 @@ class TechPadEditor(QTextEdit):
         band = 0.20
         low = max(0.0, spec_pos - band)
         high = min(1.0, spec_pos + band)
-        shine_alpha = max(0, min(255, int(round(215.0 * opacity))))
+        shine_alpha = max(0, min(255, int(round(215.0 * opacity * alpha_mult))))
         spec_grad.setColorAt(0.0, QColor(255, 255, 255, 0))
         if low > 0.0:
             spec_grad.setColorAt(low, QColor(255, 255, 255, 0))
@@ -618,6 +722,121 @@ class TechPadEditor(QTextEdit):
         self.sync_document_width()
         if hasattr(self, "find_replace_bar") and self.find_replace_bar and self.find_replace_bar.isVisible():
             self.find_replace_bar.reposition()
+        if getattr(self, "_tts_pill", None) is not None and self._tts_pill.isVisible():
+            self._tts_pill.reposition()
+
+    # -- TTS Ticket Reader Integration (Non-Destructive Highlighting & Pill) ----
+
+    def set_tts_coordinator(self, coordinator: Any) -> None:
+        self._tts_coordinator = coordinator
+
+    def get_tts_coordinator(self) -> Any:
+        if self._tts_coordinator is not None:
+            return self._tts_coordinator
+        win = self.window()
+        if win is not None:
+            return getattr(win, "tts_coordinator", None)
+        return None
+
+    def ensure_tts_pill(self) -> FloatingTtsPill:
+        if self._tts_pill is None:
+            pill = FloatingTtsPill(self)
+            pill.apply_theme(self._fx_config.theme_mode)
+            self._tts_pill = pill
+        return self._tts_pill
+
+    def reset_tts_scroll_pause(self) -> None:
+        self._tts_user_scroll_pause_until = 0.0
+
+    def _apply_merged_extra_selections(self) -> None:
+        merged = list(getattr(self, "_find_extra_selections", ())) + list(
+            getattr(self, "_tts_extra_selections", ())
+        )
+        self.setExtraSelections(merged)
+
+    def set_find_extra_selections(self, selections: list) -> None:
+        self._find_extra_selections = list(selections or ())
+        self._apply_merged_extra_selections()
+
+    def set_tts_highlight(self, doc_start: int, doc_end: int, *, paused: bool = False) -> None:
+        """Highlights a spoken word via ExtraSelection without mutating QTextDocument or undo stack."""
+        doc = self.document()
+        if doc is None:
+            return
+        max_pos = max(0, doc.characterCount() - 1)
+        start = max(0, min(int(doc_start), max_pos))
+        end = max(start, min(int(doc_end), max_pos))
+        if end <= start:
+            self.clear_tts_highlight()
+            return
+
+        temp_cur = QTextCursor(doc)
+        temp_cur.setPosition(start)
+        temp_cur.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+
+        fmt = QTextCharFormat()
+        if paused:
+            fmt.setBackground(QColor(168, 85, 247, 66))  # rgba(168, 85, 247, 0.26)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+            fmt.setUnderlineColor(QColor("#C084FC"))
+        else:
+            fmt.setBackground(QColor(56, 249, 255, 77))  # rgba(56, 249, 255, 0.30)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+            fmt.setUnderlineColor(QColor("#38F9FF"))
+
+        sel = QTextEdit.ExtraSelection()
+        sel.cursor = temp_cur
+        sel.format = fmt
+        self._tts_extra_selections = [sel]
+        self._apply_merged_extra_selections()
+
+        if not paused and time.monotonic() >= self._tts_user_scroll_pause_until:
+            self._scroll_cursor_into_view_non_destructively(temp_cur)
+
+    def _scroll_cursor_into_view_non_destructively(self, cursor: QTextCursor) -> None:
+        vbar = self.verticalScrollBar()
+        if vbar is None or not self.isVisible():
+            return
+        vp = self.viewport()
+        if vp is None or vp.height() <= 0:
+            return
+        rect = self.cursorRect(cursor)
+        vp_h = vp.height()
+        if rect.top() < 12:
+            delta = rect.top() - 24
+            vbar.setValue(max(vbar.minimum(), vbar.value() + delta))
+        elif rect.bottom() > vp_h - 48:
+            delta = rect.bottom() - (vp_h - 56)
+            vbar.setValue(min(vbar.maximum(), vbar.value() + delta))
+
+    def clear_tts_highlight(self) -> None:
+        if getattr(self, "_tts_extra_selections", None):
+            self._tts_extra_selections = []
+            self._apply_merged_extra_selections()
+        if getattr(self, "_tts_ctrl_hover_active", False):
+            self._tts_ctrl_hover_active = False
+            self._set_viewport_cursor_if_changed(Qt.IBeamCursor)
+            self._set_tooltip_if_changed("")
+
+    def _tts_read_selection_action(self) -> None:
+        coord = self.get_tts_coordinator()
+        if coord is None:
+            return
+        cur = self.textCursor()
+        if cur.hasSelection():
+            coord.read_selection(self.scratchpad_id, self, cur.selectionStart(), cur.selectionEnd())
+
+    def _tts_resume_ticket_action(self) -> None:
+        coord = self.get_tts_coordinator()
+        if coord is None:
+            return
+        coord.read_whole_ticket(self.scratchpad_id, self, from_start=False)
+
+    def _tts_read_whole_ticket_action(self) -> None:
+        coord = self.get_tts_coordinator()
+        if coord is None:
+            return
+        coord.read_whole_ticket(self.scratchpad_id, self, from_start=True)
 
     def show_find_replace(self, replace_mode: bool = False) -> None:
         selected = self.textCursor().selectedText()
@@ -659,23 +878,88 @@ class TechPadEditor(QTextEdit):
     _CELL_BLOCK_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
 
     @classmethod
-    def _is_divider_table(cls, table_html: str) -> bool:
-        """Returns True if table_html represents a horizontal divider rule."""
-        match = cls._TABLE_BLOCK_RE.fullmatch(table_html.strip())
-        if not match:
+    def _is_divider_table(cls, target) -> bool:
+        """Returns True if target (HTML string, QTextTable, QTextBlock, or QTextCursor) is a horizontal divider rule."""
+        if target is None:
             return False
-        inner = match.group(1)
-        if "<table" in inner.lower() or "border-bottom" not in inner.lower():
+        if isinstance(target, str):
+            match = cls._TABLE_BLOCK_RE.fullmatch(target.strip())
+            if not match:
+                return False
+            inner = match.group(1)
+            if "<table" in inner.lower() or "border-bottom" not in inner.lower():
+                return False
+            rows = cls._TR_BLOCK_RE.findall(inner)
+            if len(rows) != 1:
+                return False
+            cells = cls._CELL_BLOCK_RE.findall(rows[0])
+            if len(cells) != 1:
+                return False
+            visible_text = re.sub(r"<[^>]+>", "", cells[0])
+            visible_text = visible_text.replace("&nbsp;", "").replace("\xa0", "").strip()
+            return visible_text == ""
+
+        if isinstance(target, QTextCursor):
+            tbl = target.currentTable()
+        elif isinstance(target, QTextBlock):
+            tbl = QTextCursor(target).currentTable() if target.isValid() else None
+        elif isinstance(target, QTextTable):
+            tbl = target
+        else:
             return False
-        rows = cls._TR_BLOCK_RE.findall(inner)
-        if len(rows) != 1:
+
+        if tbl is None or tbl.rows() != 1 or tbl.columns() != 1:
             return False
-        cells = cls._CELL_BLOCK_RE.findall(rows[0])
-        if len(cells) != 1:
+        if cls._find_rounded_box_on_table(tbl) is not None:
             return False
-        visible_text = re.sub(r"<[^>]+>", "", cells[0])
-        visible_text = visible_text.replace("&nbsp;", "").replace("\xa0", "").strip()
+
+        cell = tbl.cellAt(0, 0)
+        cell_fmt = cell.format().toTableCellFormat()
+        if (
+            cell_fmt.bottomBorder() <= 0
+            or cell_fmt.bottomBorderStyle() == QTextFrameFormat.BorderStyle.BorderStyle_None
+            or cell_fmt.topBorder() > 0
+            or cell_fmt.leftBorder() > 0
+            or cell_fmt.rightBorder() > 0
+        ):
+            return False
+
+        blk = cell.firstCursorPosition().block()
+        end_blk_num = cell.lastCursorPosition().block().blockNumber()
+        parts: list[str] = []
+        while blk.isValid() and blk.blockNumber() <= end_blk_num:
+            parts.append(blk.text())
+            blk = blk.next()
+        visible_text = "".join(parts).replace("\xa0", "").strip()
         return visible_text == ""
+
+    @classmethod
+    def _is_divider_block(cls, block: QTextBlock) -> bool:
+        """Returns True if block is a Word-style divider table or an <hr> horizontal ruler block."""
+        if not block.isValid():
+            return False
+        if cls._is_divider_table(block):
+            return True
+        return block.blockFormat().hasProperty(
+            QTextFormat.Property.BlockTrailingHorizontalRulerWidth
+        )
+
+    @staticmethod
+    def _is_empty_root_block(block: QTextBlock) -> bool:
+        """Returns True for an empty paragraph outside any QTextTable."""
+        return (
+            block.isValid()
+            and QTextCursor(block).currentTable() is None
+            and block.text() == ""
+        )
+
+    @staticmethod
+    def _clear_divider_block_format(cursor: QTextCursor) -> None:
+        """Clears any horizontal-ruler block format property from cursor's current block."""
+        bf = cursor.blockFormat()
+        if bf.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth):
+            bf.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
+            cursor.setBlockFormat(bf)
 
     @classmethod
     def _is_rounded_box_table(cls, table_html: str) -> bool:
@@ -701,7 +985,11 @@ class TechPadEditor(QTextEdit):
             return html_content
 
         def _replace(match: re.Match) -> str:
-            if cls._is_divider_table(match.group(0)) or cls._is_rounded_box_table(match.group(0)):
+            if (
+                cls._is_divider_table(match.group(0))
+                or cls._is_rounded_box_table(match.group(0))
+                or cls._is_data_table_html(match.group(0))
+            ):
                 return match.group(0)
             inner = match.group(1)
             if "<table" in inner.lower():
@@ -1032,6 +1320,76 @@ class TechPadEditor(QTextEdit):
         self._checklist_scan_timer.stop()
         self._emit_checklist_stats()
 
+    def insert_checklist_items(self, steps: list[str] | tuple[str, ...]) -> int:
+        """Appends a batch of interactive task://toggle checklist items in one undo block."""
+        cleaned = [" ".join(str(s).split()).strip() for s in steps if str(s).strip()]
+        if not cleaned:
+            return 0
+        cursor = self.textCursor()
+        reset_fmt = QTextCharFormat()
+        reset_fmt.setAnchor(False)
+        reset_fmt.setAnchorHref("")
+        reset_fmt.setFontUnderline(False)
+        reset_fmt.setForeground(QColor("#cccccc"))
+
+        self._is_formatting = True
+        try:
+            cursor.beginEditBlock()
+            cursor.movePosition(QTextCursor.End)
+            doc_text = self.toPlainText()
+            if doc_text.strip() and not doc_text.endswith("\n"):
+                cursor.insertText("\n", reset_fmt)
+            for idx, step in enumerate(cleaned):
+                cursor.insertHtml(self.CHECKBOX_UNCHECKED_HTML)
+                cursor.setCharFormat(reset_fmt)
+                cursor.insertText(step, reset_fmt)
+                if idx < len(cleaned) - 1:
+                    cursor.insertText("\n", reset_fmt)
+            cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(reset_fmt)
+        finally:
+            self._is_formatting = False
+        self._on_text_changed()
+        self._checklist_scan_timer.stop()
+        self._emit_checklist_stats()
+        return len(cleaned)
+
+    def insert_triage_badge(self, tag_key: str) -> bool:
+        """Inserts a LOG_BADGES pill at document top in one atomic undoable edit block."""
+        normalized_key = (tag_key or "").strip().upper()
+        info = LOG_BADGES.get(normalized_key)
+        if not info:
+            return False
+
+        badge_html = (
+            f'<span style="background-color: {info["bg_color"]}; color: {info["text_color"]}; '
+            f'border: 1px solid {info["border_color"]}; border-radius: 5px; padding: 2px 8px; '
+            f'font-weight: bold; font-size: 11px; letter-spacing: 0.3px;">{info["label"]}</span>&nbsp;'
+        )
+        reset_fmt = QTextCharFormat()
+        reset_fmt.setAnchor(False)
+        reset_fmt.setAnchorHref("")
+        reset_fmt.setFontUnderline(False)
+        reset_fmt.setForeground(QColor("#cccccc"))
+
+        cursor = QTextCursor(self.document())
+        self._is_formatting = True
+        try:
+            cursor.beginEditBlock()
+            cursor.movePosition(QTextCursor.Start)
+            cursor.insertHtml(badge_html)
+            cursor.setCharFormat(reset_fmt)
+            if self.toPlainText().strip():
+                cursor.insertText(" ", reset_fmt)
+            cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(reset_fmt)
+        finally:
+            self._is_formatting = False
+        self._on_text_changed()
+        return True
+
     def _toggle_checkbox_at(self, pos: QPoint) -> None:
         """Toggles checklist checkbox [ ] <-> [✔] and updates strikethrough styling."""
         cursor = self.cursorForPosition(pos)
@@ -1134,6 +1492,26 @@ class TechPadEditor(QTextEdit):
                             return
                         except Exception as e:
                             QMessageBox.warning(self, "Image Load Error", f"Could not load image: {e}")
+
+        # Convert inbound Excel / Word / Outlook / web HTML tables to Cyber Neon T-Notes tables
+        if source.hasHtml() and "<table" in source.html().lower():
+            parsed_html_tbl = parse_and_sanitize_html_table(source.html())
+            if parsed_html_tbl is not None:
+                self.insert_table(parsed=parsed_html_tbl, place_caret_in_first_cell=False)
+                self.sync_document_width()
+                return
+
+        # Convert inbound plain-text TSV or Markdown pipe tables when no image is attached
+        if (
+            source.hasText()
+            and not source.hasImage()
+            and not (source.hasHtml() and "<img" in source.html().lower())
+        ):
+            parsed_txt_tbl = parse_plain_text_table(source.text())
+            if parsed_txt_tbl is not None:
+                self.insert_table(parsed=parsed_txt_tbl, place_caret_in_first_cell=False)
+                self.sync_document_width()
+                return
 
         # Sanitize rich HTML paste so narrow fixed-width containers cannot squeeze text
         if source.hasHtml():
@@ -1243,10 +1621,19 @@ class TechPadEditor(QTextEdit):
     def createMimeDataFromSelection(self) -> QMimeData:
         """Generates self-contained clipboard data preserving rich text, colors, and embedded images.
 
-        When highlighting text, formatting, and images, the images are embedded as Base64 data URIs
-        inside the HTML clipboard payload. Raw bitmap data is also populated whenever an image is
-        selected so that chat apps, image viewers, and file-drop targets can paste the image directly.
+        When a data table (or multi-cell range) is selected, emits light-mode HTML for Word/Outlook/
+        Teams/HaloPSA alongside true TSV text for Excel and Google Sheets.
         """
+        extracted_tbl = self._extract_selected_data_table(self.textCursor())
+        if extracted_tbl is not None:
+            rows, html_rows, has_header = extracted_tbl
+            mime_data = QMimeData()
+            mime_data.setHtml(
+                render_external_html_table(rows, has_header=has_header, html_rows=html_rows)
+            )
+            mime_data.setText(render_tsv_table(rows))
+            return mime_data
+
         mime_data = super().createMimeDataFromSelection()
         if not mime_data:
             return mime_data
@@ -1288,6 +1675,12 @@ class TechPadEditor(QTextEdit):
 
         QApplication.clipboard().setMimeData(mime_data)
 
+    def focusNextPrevChild(self, next: bool) -> bool:
+        """Keep Tab / Shift+Tab inside data tables for cell-to-cell navigation."""
+        if not self.isReadOnly() and self._is_data_table(self.textCursor().currentTable()):
+            return False
+        return super().focusNextPrevChild(next)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         """Handles browser-style tab shortcuts and auto-formats typed URLs."""
         self._last_caret_activity_ts = time.monotonic()
@@ -1295,9 +1688,61 @@ class TechPadEditor(QTextEdit):
         mods = event.modifiers()
         has_ctrl = bool(mods & Qt.ControlModifier)
         has_shift = bool(mods & Qt.ShiftModifier)
+        has_alt = bool(mods & Qt.AltModifier)
 
         if event.key() == Qt.Key_Escape:
             self.hide_selection_mini_bar()
+
+        # Plain-text paste bypass (Ctrl+Shift+V): skip HTML/TSV/Markdown table conversion
+        if has_ctrl and has_shift and not has_alt and event.key() == Qt.Key_V and not self.isReadOnly():
+            raw_text = QApplication.clipboard().text()
+            if raw_text:
+                normal_fmt = self._default_body_char_format()
+                cur = self.textCursor()
+                cur.beginEditBlock()
+                cur.insertText(raw_text, normal_fmt)
+                cur.setCharFormat(normal_fmt)
+                cur.endEditBlock()
+                self.setTextCursor(cur)
+                self.setCurrentCharFormat(normal_fmt)
+                if should_spark:
+                    self._emit_typing_spark()
+            event.accept()
+            return
+
+        # Default 3x3 Rich Table shortcut (Ctrl+Alt+Shift+T)
+        if has_ctrl and has_shift and has_alt and event.key() == Qt.Key_T and not self.isReadOnly():
+            self.insert_table(3, 3, has_header=True)
+            event.accept()
+            return
+
+        # Smart Ctrl+A: 2-stage inside boxes/frames/CLI code blocks, 3-stage inside multi-cell data tables
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            self.smart_select_all()
+            event.accept()
+            return
+        elif event.key() not in (Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt, Qt.Key_Meta):
+            self._last_ctrl_a_empty_cell = None
+
+        # Word-like data-table cell navigation (Tab, Shift+Tab / Backtab, Enter)
+        if not self.isReadOnly() and not has_ctrl and not has_alt and not bool(mods & Qt.MetaModifier):
+            tbl_cur = self.textCursor()
+            active_tbl = tbl_cur.currentTable()
+            if self._is_data_table(active_tbl):
+                if event.key() == Qt.Key_Backtab or (event.key() == Qt.Key_Tab and has_shift):
+                    self._move_table_cell(active_tbl, tbl_cur, forward=False)
+                    event.accept()
+                    return
+                if event.key() == Qt.Key_Tab and not has_shift:
+                    self._move_table_cell(active_tbl, tbl_cur, forward=True)
+                    event.accept()
+                    return
+                if mods == Qt.NoModifier and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                    super().keyPressEvent(event)
+                    if should_spark:
+                        self._emit_typing_spark()
+                    event.accept()
+                    return
 
         # Prevent link-bleed when typing immediately after an anchor boundary
         is_delimiter_or_printable = (
@@ -1325,6 +1770,40 @@ class TechPadEditor(QTextEdit):
             elif not has_ctrl and not bool(mods & Qt.AltModifier):
                 self._selected_image_pos = None
                 self.viewport().update()
+
+        # Handle Backspace / Delete removal of Word-style horizontal dividers and <hr> blocks
+        if (
+            event.key() in (Qt.Key_Backspace, Qt.Key_Delete)
+            and not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+            and not self.isReadOnly()
+        ):
+            cur = self.textCursor()
+            if cur.hasSelection():
+                if self._remove_selection_touching_divider(cur):
+                    if should_spark:
+                        self._emit_typing_spark()
+                    event.accept()
+                    return
+            else:
+                handled = False
+                if self._is_divider_block(cur.block()):
+                    handled = self._remove_divider_block(
+                        cur.block(),
+                        prefer_next_caret=(event.key() == Qt.Key_Delete),
+                    )
+                elif event.key() == Qt.Key_Backspace and cur.atBlockStart():
+                    target = self._find_divider_for_backspace(cur)
+                    if target is not None:
+                        handled = self._remove_divider_block(target, prefer_next_caret=True)
+                elif event.key() == Qt.Key_Delete and cur.atBlockEnd():
+                    target = self._find_divider_for_delete(cur)
+                    if target is not None:
+                        handled = self._remove_divider_block(target, prefer_next_caret=False)
+                if handled:
+                    if should_spark:
+                        self._emit_typing_spark()
+                    event.accept()
+                    return
 
         # 0. In-Note Find / Replace: Ctrl+F (Find), Ctrl+H (Replace)
         if has_ctrl and not has_shift and not bool(mods & Qt.AltModifier):
@@ -1572,7 +2051,12 @@ class TechPadEditor(QTextEdit):
         """Inserts a colorized random kaomoji line (or single kaomoji) safely in one undo step."""
         text = random_single_kaomoji(rng=rng) if single else format_kaomoji_line(rng=rng)
         resolved_mode = self._resolve_kaomoji_color_mode(color_mode)
-        colored_html = colorize_kaomoji_line(text, mode=resolved_mode, rng=rng)
+        colored_html = colorize_kaomoji_line(
+            text,
+            mode=resolved_mode,
+            rng=rng,
+            theme=self._fx_config.theme_mode,
+        )
         normal_fmt = self._default_body_char_format()
         cursor = self.textCursor()
 
@@ -1638,6 +2122,248 @@ class TechPadEditor(QTextEdit):
 
         self.ensureCursorVisible()
         self._on_text_changed()
+
+    def _find_divider_for_backspace(self, cursor: QTextCursor) -> Optional[QTextBlock]:
+        """Returns the divider block immediately preceding cursor when cursor is at column 0."""
+        if not cursor.atBlockStart():
+            return None
+        prev = cursor.block().previous()
+        if self._is_divider_block(prev):
+            return prev
+        if self._is_empty_root_block(prev) and self._is_divider_table(prev.previous()):
+            return prev.previous()
+        return None
+
+    def _find_divider_for_delete(self, cursor: QTextCursor) -> Optional[QTextBlock]:
+        """Returns the divider block immediately following cursor when cursor is at block end."""
+        if not cursor.atBlockEnd():
+            return None
+        nxt = cursor.block().next()
+        if self._is_divider_block(nxt):
+            return nxt
+        if self._is_empty_root_block(nxt) and self._is_divider_table(nxt.next()):
+            return nxt.next()
+        return None
+
+    def _remove_divider_block(self, divider_block: QTextBlock, prefer_next_caret: bool = True) -> bool:
+        """Removes a horizontal divider block/table atomically in one undoable edit block."""
+        if not divider_block.isValid() or not self._is_divider_block(divider_block):
+            return False
+
+        doc = self.document()
+        if doc is None:
+            return False
+
+        max_pos = max(0, doc.characterCount() - 1)
+        normal_fmt = self._default_body_char_format()
+        tbl = QTextCursor(divider_block).currentTable()
+
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                cursor = QTextCursor(doc)
+                cursor.beginEditBlock()
+                if tbl is not None and self._is_divider_table(tbl):
+                    tbl_start_boundary = max(0, tbl.firstPosition() - 1)
+                    tbl_end_boundary = min(max_pos, tbl.lastPosition() + 1)
+                    before_blk = doc.findBlock(tbl_start_boundary)
+                    after_blk = doc.findBlock(tbl_end_boundary)
+                    before_is_empty = self._is_empty_root_block(before_blk)
+                    after_is_empty = self._is_empty_root_block(after_blk)
+                    prev_of_before = before_blk.previous()
+                    next_of_after = after_blk.next()
+
+                    if (
+                        before_is_empty
+                        and not prev_of_before.isValid()
+                        and after_is_empty
+                        and not next_of_after.isValid()
+                    ):
+                        # Divider is the only content in the document
+                        cursor.setPosition(0)
+                        cursor.setPosition(max_pos, QTextCursor.KeepAnchor)
+                        cursor.removeSelectedText()
+                        self._clear_divider_block_format(cursor)
+                        cursor.setBlockFormat(QTextBlockFormat())
+                        cursor.setCharFormat(normal_fmt)
+                    elif before_is_empty and not prev_of_before.isValid():
+                        # Divider is at the very top of the document
+                        del_end = (
+                            next_of_after.position()
+                            if (
+                                after_is_empty
+                                and next_of_after.isValid()
+                                and not self._is_divider_block(next_of_after)
+                            )
+                            else tbl_end_boundary
+                        )
+                        cursor.setPosition(0)
+                        cursor.setPosition(del_end, QTextCursor.KeepAnchor)
+                        cursor.removeSelectedText()
+                        self._clear_divider_block_format(cursor)
+                        cursor.setPosition(0)
+                    elif after_is_empty and not next_of_after.isValid():
+                        # Divider is at the very bottom of the document
+                        del_start = (
+                            prev_of_before.position() + len(prev_of_before.text())
+                            if (
+                                before_is_empty
+                                and prev_of_before.isValid()
+                                and not self._is_divider_block(prev_of_before)
+                            )
+                            else tbl_start_boundary
+                        )
+                        cursor.setPosition(del_start)
+                        cursor.setPosition(max_pos, QTextCursor.KeepAnchor)
+                        cursor.removeSelectedText()
+                        self._clear_divider_block_format(cursor)
+                    else:
+                        # Divider sits in the middle of the document
+                        need_block_split = False
+                        if before_is_empty and after_is_empty:
+                            del_start = tbl_start_boundary
+                            del_end = (
+                                next_of_after.position()
+                                if (
+                                    next_of_after.isValid()
+                                    and not self._is_divider_block(next_of_after)
+                                )
+                                else tbl_end_boundary
+                            )
+                        elif before_is_empty and not after_is_empty:
+                            del_start = tbl_start_boundary
+                            del_end = tbl_end_boundary
+                        elif not before_is_empty and after_is_empty:
+                            del_start = tbl_start_boundary
+                            del_end = tbl_end_boundary
+                        else:
+                            del_start = tbl_start_boundary
+                            del_end = tbl_end_boundary
+                            need_block_split = True
+
+                        cursor.setPosition(del_start)
+                        cursor.setPosition(del_end, QTextCursor.KeepAnchor)
+                        cursor.removeSelectedText()
+                        if need_block_split:
+                            cursor.insertBlock(QTextBlockFormat(), normal_fmt)
+                        self._clear_divider_block_format(cursor)
+
+                        if not before_is_empty and after_is_empty and prefer_next_caret:
+                            nxt_surviving = cursor.block().next()
+                            if nxt_surviving.isValid():
+                                cursor.setPosition(nxt_surviving.position())
+                        elif not prefer_next_caret:
+                            prev_surviving = cursor.block().previous()
+                            if prev_surviving.isValid() and not self._is_divider_block(prev_surviving):
+                                cursor.setPosition(
+                                    prev_surviving.position() + len(prev_surviving.text())
+                                )
+                                self._clear_divider_block_format(cursor)
+                else:
+                    # Block-level <hr> divider using BlockTrailingHorizontalRulerWidth
+                    prev_blk = divider_block.previous()
+                    next_blk = divider_block.next()
+                    if not prev_blk.isValid() and not next_blk.isValid():
+                        cursor.setPosition(0)
+                        cursor.setPosition(max_pos, QTextCursor.KeepAnchor)
+                        cursor.removeSelectedText()
+                        cursor.setBlockFormat(QTextBlockFormat())
+                        cursor.setCharFormat(normal_fmt)
+                    elif not prev_blk.isValid():
+                        cursor.setPosition(0)
+                        cursor.setPosition(next_blk.position(), QTextCursor.KeepAnchor)
+                        cursor.removeSelectedText()
+                        self._clear_divider_block_format(cursor)
+                        cursor.setPosition(0)
+                    elif not next_blk.isValid():
+                        del_start = prev_blk.position() + len(prev_blk.text())
+                        cursor.setPosition(del_start)
+                        cursor.setPosition(max_pos, QTextCursor.KeepAnchor)
+                        cursor.removeSelectedText()
+                        self._clear_divider_block_format(cursor)
+                    else:
+                        cursor.setPosition(divider_block.position())
+                        cursor.setPosition(next_blk.position(), QTextCursor.KeepAnchor)
+                        cursor.removeSelectedText()
+                        self._clear_divider_block_format(cursor)
+                        if not prefer_next_caret:
+                            prev_surviving = cursor.block().previous()
+                            if prev_surviving.isValid() and not self._is_divider_block(prev_surviving):
+                                cursor.setPosition(
+                                    prev_surviving.position() + len(prev_surviving.text())
+                                )
+                                self._clear_divider_block_format(cursor)
+
+                if cursor.block().text() == "":
+                    cursor.setCharFormat(normal_fmt)
+                cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(normal_fmt)
+        finally:
+            self._is_formatting = False
+
+        self.ensureCursorVisible()
+        self._on_text_changed()
+        return True
+
+    def _remove_selection_touching_divider(self, cursor: QTextCursor) -> bool:
+        """Removes a selection that spans or touches any divider cleanly without leaving ghost HR formatting."""
+        if not cursor.hasSelection():
+            return False
+        doc = self.document()
+        if doc is None:
+            return False
+
+        sel_start = cursor.selectionStart()
+        sel_end = cursor.selectionEnd()
+        start_blk = doc.findBlock(sel_start)
+        end_blk = doc.findBlock(sel_end)
+
+        touches_divider = False
+        blk = start_blk
+        end_num = end_blk.blockNumber() if end_blk.isValid() else doc.blockCount() - 1
+        while blk.isValid() and blk.blockNumber() <= end_num:
+            if self._is_divider_block(blk):
+                touches_divider = True
+                break
+            blk = blk.next()
+        if not touches_divider:
+            return False
+
+        max_pos = max(0, doc.characterCount() - 1)
+        start_probe = QTextCursor(doc)
+        start_probe.setPosition(sel_start)
+        start_tbl = start_probe.currentTable()
+        if start_tbl is not None and self._is_divider_table(start_tbl):
+            sel_start = max(0, start_tbl.firstPosition() - 1)
+
+        end_probe = QTextCursor(doc)
+        end_probe.setPosition(sel_end)
+        end_tbl = end_probe.currentTable()
+        if end_tbl is not None and self._is_divider_table(end_tbl):
+            sel_end = min(max_pos, end_tbl.lastPosition() + 1)
+
+        normal_fmt = self._default_body_char_format()
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                edit_cur = QTextCursor(doc)
+                edit_cur.beginEditBlock()
+                edit_cur.setPosition(sel_start)
+                edit_cur.setPosition(sel_end, QTextCursor.KeepAnchor)
+                edit_cur.removeSelectedText()
+                self._clear_divider_block_format(edit_cur)
+                if edit_cur.block().text() == "":
+                    edit_cur.setCharFormat(normal_fmt)
+                edit_cur.endEditBlock()
+            self.setTextCursor(edit_cur)
+            self.setCurrentCharFormat(normal_fmt)
+        finally:
+            self._is_formatting = False
+
+        self.ensureCursorVisible()
+        self._on_text_changed()
+        return True
 
     def insert_embedded_image(self, source) -> None:
         """
@@ -1926,6 +2652,7 @@ class TechPadEditor(QTextEdit):
             max_pane_width=avail_w,
             image=info.get("qimage"),
             parent=self,
+            visual_effects_config=self._fx_config,
         )
         if dlg.exec() == QDialog.Accepted:
             annotated = False
@@ -2014,9 +2741,40 @@ class TechPadEditor(QTextEdit):
                 self._set_viewport_cursor_if_changed(Qt.PointingHandCursor)
                 self._set_tooltip_if_changed(f"Open link: {anchor}")
         else:
+            coord = self.get_tts_coordinator()
+            if (
+                coord is not None
+                and coord.is_tab_reader_active(self.scratchpad_id)
+                and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            ):
+                probe = self.cursorForPosition(pos_pt)
+                state = coord.get_tab_state(self.scratchpad_id)
+                if state is not None and resolve_word_jump_target(
+                    self.toPlainText(), probe.position(), state
+                ) is not None:
+                    self._tts_ctrl_hover_active = True
+                    self._set_viewport_cursor_if_changed(Qt.PointingHandCursor)
+                    self._set_tooltip_if_changed("Ctrl+Click to jump reader to this word")
+                    super().mouseMoveEvent(event)
+                    return
+            self._tts_ctrl_hover_active = False
             self._set_viewport_cursor_if_changed(Qt.IBeamCursor)
             self._set_tooltip_if_changed("")
         super().mouseMoveEvent(event)
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key_Control and getattr(self, "_tts_ctrl_hover_active", False):
+            self._tts_ctrl_hover_active = False
+            self._set_viewport_cursor_if_changed(Qt.IBeamCursor)
+            self._set_tooltip_if_changed("")
+        super().keyReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if getattr(self, "_tts_ctrl_hover_active", False):
+            self._tts_ctrl_hover_active = False
+            self._set_viewport_cursor_if_changed(Qt.IBeamCursor)
+            self._set_tooltip_if_changed("")
+        super().leaveEvent(event)
 
     def eventFilter(self, watched, event):
         if watched == self.viewport() and event.type() in (QEvent.MouseButtonPress, QEvent.FocusIn):
@@ -2029,6 +2787,22 @@ class TechPadEditor(QTextEdit):
         self._mark_caret_activity()
         self.editor_focused.emit(self.scratchpad_id)
         if event.button() == Qt.LeftButton:
+            # 0. Ctrl+Click word-jump while TTS reader is active (strict anchor/checklist/image safety)
+            if bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                coord = self.get_tts_coordinator()
+                if coord is not None and coord.is_tab_reader_active(self.scratchpad_id):
+                    click_pt = event.position().toPoint()
+                    click_anchor = self.anchorAt(click_pt)
+                    click_img = self._get_image_info_at_pos(click_pt)
+                    click_cursor = self.cursorForPosition(click_pt)
+                    plain_text = self.toPlainText()
+                    c_pos = click_cursor.position()
+                    is_img_char = 0 <= c_pos < len(plain_text) and plain_text[c_pos] == "\ufffc"
+                    if not click_anchor and click_img is None and not is_img_char:
+                        if coord.jump_to_doc_pos(self.scratchpad_id, self, c_pos):
+                            event.accept()
+                            return
+
             # 1. Check if clicking on the resize handle of an already selected image
             if self._selected_image_pos is not None:
                 img_info = self._get_image_info_at_doc_pos(self._selected_image_pos)
@@ -2204,7 +2978,341 @@ class TechPadEditor(QTextEdit):
     def closeEvent(self, event) -> None:
         self.hide_selection_mini_bar()
         self.stop_caret_animation()
+        if self._active_ai_preview_dialog is not None:
+            try:
+                self._active_ai_preview_dialog.close()
+            except RuntimeError:
+                pass
+            self._active_ai_preview_dialog = None
+        if self._active_screenshot_ocr_dialog is not None:
+            try:
+                self._active_screenshot_ocr_dialog.close()
+            except RuntimeError:
+                pass
+            self._active_screenshot_ocr_dialog = None
+        if self._ollama_controller is not None:
+            self._ollama_controller.shutdown()
         super().closeEvent(event)
+
+    def resolve_ollama_client(self) -> OllamaClient:
+        """Resolve configured OllamaClient from editor factory or parent window without SQL."""
+        if callable(self._ollama_client_factory):
+            return self._ollama_client_factory()
+        parent_win = self.window()
+        if parent_win is not None:
+            if hasattr(parent_win, "_build_ollama_client") and callable(parent_win._build_ollama_client):
+                return parent_win._build_ollama_client()
+            handlers = getattr(parent_win, "_action_handlers", None)
+            if isinstance(handlers, dict):
+                builder = handlers.get("build_ollama_client")
+                if callable(builder):
+                    return builder()
+        return OllamaClient(model=DEFAULT_OLLAMA_CHAT_MODEL)
+
+    @staticmethod
+    def _plain_body_char_format() -> QTextCharFormat:
+        plain_fmt = QTextCharFormat()
+        plain_fmt.setAnchor(False)
+        plain_fmt.setAnchorHref("")
+        plain_fmt.setFontUnderline(False)
+        plain_fmt.clearForeground()
+        plain_fmt.setForeground(QColor("#cccccc"))
+        return plain_fmt
+
+    def _is_selection_snapshot_valid(self, snapshot: SelectionSnapshot) -> bool:
+        max_pos = max(0, self.document().characterCount() - 1)
+        if snapshot.start < 0 or snapshot.end > max_pos or snapshot.end < snapshot.start:
+            return False
+        probe = QTextCursor(self.document())
+        probe.setPosition(snapshot.start)
+        probe.setPosition(snapshot.end, QTextCursor.MoveMode.KeepAnchor)
+        return is_selection_snapshot_valid(probe.selectedText(), snapshot)
+
+    def _insert_checklist_batch_at_cursor(
+        self,
+        cursor: QTextCursor,
+        items: list[str],
+        plain_fmt: QTextCharFormat,
+    ) -> None:
+        cleaned = [" ".join(str(s).split()).strip() for s in items if str(s).strip()]
+        for idx, step in enumerate(cleaned):
+            cursor.insertHtml(self.CHECKBOX_UNCHECKED_HTML)
+            cursor.setCharFormat(plain_fmt)
+            cursor.insertText(step, plain_fmt)
+            if idx < len(cleaned) - 1:
+                cursor.insertText("\n", plain_fmt)
+
+    def _apply_ai_replace_selection(self, snapshot: SelectionSnapshot, result: Any) -> bool:
+        if not self._is_selection_snapshot_valid(snapshot):
+            return False
+        plain_fmt = self._plain_body_char_format()
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(snapshot.start)
+        cursor.setPosition(snapshot.end, QTextCursor.MoveMode.KeepAnchor)
+
+        is_checklist = isinstance(result, ChecklistConversionResult)
+        self._is_formatting = True
+        try:
+            cursor.beginEditBlock()
+            try:
+                cursor.setCharFormat(plain_fmt)
+                if is_checklist:
+                    cursor.removeSelectedText()
+                    self._insert_checklist_batch_at_cursor(cursor, result.items, plain_fmt)
+                else:
+                    cursor.insertText(str(result or "").strip(), plain_fmt)
+            finally:
+                cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(plain_fmt)
+        finally:
+            self._is_formatting = False
+
+        self._on_text_changed()
+        if is_checklist:
+            self._checklist_scan_timer.stop()
+            self._emit_checklist_stats()
+        self.setFocus()
+        return True
+
+    def _apply_ai_insert_below(self, snapshot: SelectionSnapshot, result: Any) -> None:
+        plain_fmt = self._plain_body_char_format()
+        max_pos = max(0, self.document().characterCount() - 1)
+        anchor_pos = min(max(0, snapshot.end), max_pos)
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(anchor_pos)
+        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+
+        is_checklist = isinstance(result, ChecklistConversionResult)
+        self._is_formatting = True
+        try:
+            cursor.beginEditBlock()
+            try:
+                cursor.setCharFormat(plain_fmt)
+                cursor.insertText("\n", plain_fmt)
+                if is_checklist:
+                    self._insert_checklist_batch_at_cursor(cursor, result.items, plain_fmt)
+                else:
+                    cursor.insertText(str(result or "").strip(), plain_fmt)
+            finally:
+                cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(plain_fmt)
+        finally:
+            self._is_formatting = False
+
+        self._on_text_changed()
+        if is_checklist:
+            self._checklist_scan_timer.stop()
+            self._emit_checklist_stats()
+        self.setFocus()
+
+    def trigger_local_ai_selection_action(
+        self,
+        action_id: str,
+        *,
+        show_modal: bool = True,
+    ) -> Optional[AiSelectionPreviewDialog]:
+        """Snapshot the active selection and launch the non-blocking AI preview modal."""
+        cursor = self.textCursor()
+        selected_raw = cursor.selectedText() if cursor.hasSelection() else ""
+        if not cursor.hasSelection() or not normalize_qt_text(selected_raw).strip():
+            self._on_ollama_status_changed("Ollama: select text first.", 3000)
+            return None
+
+        snapshot = SelectionSnapshot(
+            start=cursor.selectionStart(),
+            end=cursor.selectionEnd(),
+            original_text=selected_raw,
+        )
+        spec = get_action_spec(action_id)
+        client = self.resolve_ollama_client()
+        model_name = (client.model or DEFAULT_OLLAMA_CHAT_MODEL).strip() or DEFAULT_OLLAMA_CHAT_MODEL
+
+        if self._active_ai_preview_dialog is not None:
+            try:
+                self._active_ai_preview_dialog.close()
+            except RuntimeError:
+                pass
+            self._active_ai_preview_dialog = None
+        if self._active_screenshot_ocr_dialog is not None:
+            try:
+                self._active_screenshot_ocr_dialog.close()
+            except RuntimeError:
+                pass
+            self._active_screenshot_ocr_dialog = None
+
+        if action_id == "editor_selection_to_checklists":
+            worker_fn = lambda: convert_selection_to_checklists(
+                snapshot.original_text,
+                base_url=client.base_url,
+                model=model_name,
+                client=client,
+            )
+        else:
+            worker_fn = lambda: run_text_action(
+                action_id,
+                snapshot.original_text,
+                base_url=client.base_url,
+                model=model_name,
+                client=client,
+            )
+
+        dlg = AiSelectionPreviewDialog(
+            action_id,
+            spec.label,
+            snapshot,
+            model_name=model_name,
+            worker_fn=worker_fn,
+            is_snapshot_still_valid=self._is_selection_snapshot_valid,
+            on_replace=self._apply_ai_replace_selection,
+            on_insert_below=self._apply_ai_insert_below,
+            auto_start=True,
+            parent=self.window() or self,
+        )
+        self._active_ai_preview_dialog = dlg
+        if show_modal:
+            dlg.exec()
+        else:
+            dlg.show()
+        return dlg
+
+    def get_ollama_controller(self) -> OllamaContextMenuController:
+        """Return lazy-initialized Local Ollama context-menu controller for this editor."""
+        if self._ollama_controller is None:
+            ctrl = OllamaContextMenuController(self, parent=self)
+            ctrl.status_changed.connect(self._on_ollama_status_changed)
+            self._ollama_controller = ctrl
+        return self._ollama_controller
+
+    def _on_ollama_status_changed(self, message: str, timeout_ms: int = 3500) -> None:
+        if parent_win := self.window():
+            if hasattr(parent_win, "status_bar") and parent_win.status_bar is not None:
+                parent_win.status_bar.showMessage(message, timeout_ms)
+
+    def _find_image_doc_pos(self, image_name: str, preferred_pos: int = -1) -> int:
+        doc = self.document()
+        if doc is None:
+            return -1
+        char_count = doc.characterCount()
+        target_raw = image_name.replace(LOCAL_IMAGE_URL_PREFIX, "").split("/")[-1]
+        if 0 <= preferred_pos < char_count:
+            c = self.textCursor()
+            c.setPosition(preferred_pos)
+            c.setPosition(preferred_pos + 1, QTextCursor.KeepAnchor)
+            fmt = c.charFormat()
+            if fmt.isImageFormat():
+                cand = fmt.toImageFormat().name().replace(LOCAL_IMAGE_URL_PREFIX, "").split("/")[-1]
+                if cand == target_raw:
+                    return preferred_pos
+        for pos in range(char_count):
+            c = self.textCursor()
+            c.setPosition(pos)
+            c.setPosition(pos + 1, QTextCursor.KeepAnchor)
+            fmt = c.charFormat()
+            if fmt.isImageFormat():
+                cand = fmt.toImageFormat().name().replace(LOCAL_IMAGE_URL_PREFIX, "").split("/")[-1]
+                if cand == target_raw:
+                    return pos
+        return -1
+
+    def insert_ocr_caption_below_image(
+        self,
+        image_pos: int,
+        image_name: str,
+        caption_text: str,
+    ) -> bool:
+        """Inserts a compact plain-text OCR caption directly below *image_name* in 1 undo step."""
+        clean_caption = normalize_qt_text(caption_text or "").strip()
+        if not clean_caption:
+            return False
+        doc = self.document()
+        if doc is None:
+            return False
+
+        resolved_pos = self._find_image_doc_pos(image_name, preferred_pos=image_pos)
+        insert_pos = min(max(0, resolved_pos + 1), max(0, doc.characterCount() - 1)) if resolved_pos >= 0 else self.textCursor().position()
+
+        cursor = self.textCursor()
+        cursor.setPosition(insert_pos)
+        plain_fmt = self._plain_body_char_format()
+        cursor.beginEditBlock()
+        try:
+            cursor.setCharFormat(plain_fmt)
+            cursor.insertText(f"\n{clean_caption}\n", plain_fmt)
+        finally:
+            cursor.endEditBlock()
+        self.setTextCursor(cursor)
+        self.setCurrentCharFormat(plain_fmt)
+        return True
+
+    def open_screenshot_ocr_dialog(
+        self,
+        img_info: dict,
+        *,
+        show_modal: bool = True,
+        auto_start: bool = True,
+    ) -> Optional[ScreenshotOcrDialog]:
+        """Opens non-destructive Screenshot Vision OCR preview & FTS5 indexer for *img_info*."""
+        if not self.image_service:
+            self._on_ollama_status_changed("Image service unavailable for OCR.", 3000)
+            return None
+
+        img_url = str(img_info.get("name", "") or "")
+        raw_name = img_url.replace(LOCAL_IMAGE_URL_PREFIX, "").split("/")[-1]
+        if not raw_name:
+            return None
+        image_pos = int(img_info.get("pos", -1))
+
+        if self._active_screenshot_ocr_dialog is not None:
+            try:
+                self._active_screenshot_ocr_dialog.close()
+            except RuntimeError:
+                pass
+            self._active_screenshot_ocr_dialog = None
+
+        client = self.resolve_ollama_client()
+        model_name = (client.model or DEFAULT_OLLAMA_CHAT_MODEL).strip() or DEFAULT_OLLAMA_CHAT_MODEL
+        existing_ocr = self.image_service.get_image_ocr(raw_name, scratchpad_id=self.scratchpad_id)
+
+        fallback_bytes = self.in_memory_images.get(raw_name)
+        if not fallback_bytes:
+            qimg = img_info.get("qimage")
+            if isinstance(qimg, QImage) and not qimg.isNull():
+                fallback_bytes = self.image_service.compress_qimage_to_jpeg(qimg)
+
+        def _run_ocr_index() -> dict:
+            return self.image_service.index_screenshot_ocr(
+                raw_name,
+                base_url=client.base_url,
+                model=model_name,
+                scratchpad_id=self.scratchpad_id,
+                fallback_bytes=fallback_bytes,
+                client=client,
+            )
+
+        def _on_indexed(sid: int, img_name: str) -> None:
+            parent_win = self.window()
+            if parent_win is not None and hasattr(parent_win, "_on_screenshot_ocr_indexed"):
+                parent_win._on_screenshot_ocr_indexed(sid, img_name)
+
+        dlg = ScreenshotOcrDialog(
+            raw_name,
+            self.scratchpad_id,
+            existing_ocr=existing_ocr,
+            model_name=model_name,
+            scan_fn=_run_ocr_index,
+            on_insert_caption=lambda text, p=image_pos, n=raw_name: self.insert_ocr_caption_below_image(p, n, text),
+            auto_start=auto_start,
+            parent=self.window() or self,
+        )
+        dlg.ocr_indexed.connect(_on_indexed)
+        self._active_screenshot_ocr_dialog = dlg
+        if show_modal:
+            dlg.exec()
+        else:
+            dlg.show()
+        return dlg
 
     def scrollContentsBy(self, dx: int, dy: int) -> None:
         self.hide_selection_mini_bar()
@@ -2308,14 +3416,14 @@ class TechPadEditor(QTextEdit):
         self._apply_mini_bar_char_format(fmt)
 
     def _pick_selection_text_color(self) -> None:
-        color = QColorDialog.getColor(Qt.white, self, "Select Text Color")
+        color = pick_cyber_color(Qt.white, self, "Select Text Color")
         if color.isValid():
             fmt = QTextCharFormat()
             fmt.setForeground(color)
             self._apply_mini_bar_char_format(fmt)
 
     def _pick_selection_highlight_color(self) -> None:
-        color = QColorDialog.getColor(QColor("#264f78"), self, "Select Highlight Color")
+        color = pick_cyber_color(QColor("#264f78"), self, "Select Highlight Color")
         if color.isValid():
             fmt = QTextCharFormat()
             fmt.setBackground(color)
@@ -2366,11 +3474,11 @@ class TechPadEditor(QTextEdit):
             if hasattr(parent_win, "status_bar"):
                 parent_win.status_bar.showMessage(f"✓ Saved image to {file_path}", 3500)
 
-    def create_custom_context_menu(self, pos: QPoint) -> QMenu:
+    def create_custom_context_menu(self, pos: QPoint) -> IridescentGlassMenu:
         """Constructs curated, context-aware context menu without dead actions."""
         self.hide_selection_mini_bar()
         img_info_full = self._get_image_info_at_pos(pos)
-        menu = QMenu(self)
+        menu = IridescentGlassMenu(parent=self, animated=is_global_glass_menu_enabled())
         cursor = self.textCursor()
         has_selection = cursor.hasSelection()
         in_rounded_box = self.is_selection_or_cursor_in_rounded_box()
@@ -2409,6 +3517,35 @@ class TechPadEditor(QTextEdit):
             act_save_img.setToolTip("Export image to PNG or JPEG file on disk")
             act_save_img.triggered.connect(lambda: self._save_image_to_file(img_url, qimage))
 
+            if self.image_service is not None and (
+                img_url.startswith(LOCAL_IMAGE_URL_PREFIX)
+                or img_url.replace(LOCAL_IMAGE_URL_PREFIX, "").split("/")[-1]
+            ):
+                raw_img_name = img_url.replace(LOCAL_IMAGE_URL_PREFIX, "").split("/")[-1]
+                existing_ocr = self.image_service.get_image_ocr(
+                    raw_img_name,
+                    scratchpad_id=self.scratchpad_id,
+                )
+                has_ocr = bool(
+                    existing_ocr
+                    and (
+                        str(existing_ocr.get("ocr_text", "") or "").strip()
+                        or str(existing_ocr.get("ocr_summary", "") or "").strip()
+                    )
+                )
+                ocr_label = (
+                    "🔎 View / Re-Index Screenshot OCR"
+                    if has_ocr
+                    else "🔎 Index Screenshot Text (Ollama OCR)"
+                )
+                act_ocr = menu.addAction(ocr_label)
+                act_ocr.setToolTip(
+                    "Index visible text in this screenshot into FTS5 History Search using Local Ollama Vision"
+                )
+                act_ocr.triggered.connect(
+                    lambda checked=False, i=img_info_full: self.open_screenshot_ocr_dialog(i)
+                )
+
             menu.addSeparator()
 
         # 2. Context-sensitive anchor (task checkbox / link) and selection / box actions
@@ -2445,13 +3582,33 @@ class TechPadEditor(QTextEdit):
                 act_scrub.triggered.connect(parent_win._scrub_pii_in_selection)
                 added_context_top = True
 
+        # TTS Ticket Reader context menu items (0 ms latency, EN/FR bilingual voice switcher on pill)
+        tts_coord = self.get_tts_coordinator()
+        if tts_coord is not None:
+            has_selected_text = has_selection and bool(
+                normalize_qt_text(cursor.selectedText()).replace("\ufffc", "").strip()
+            )
+            has_ticket_text = bool(self.toPlainText().replace("\ufffc", "").strip())
+            is_paused = tts_coord.is_tab_paused(self.scratchpad_id)
+            if has_selected_text:
+                act_read_sel = menu.addAction("🔊 Read Selected Text")
+                act_read_sel.triggered.connect(self._tts_read_selection_action)
+                added_context_top = True
+            if is_paused:
+                act_resume_tts = menu.addAction("▶ Resume Reading Ticket")
+                act_resume_tts.triggered.connect(self._tts_resume_ticket_action)
+                added_context_top = True
+            if has_ticket_text:
+                act_read_all = menu.addAction("🔊 Read Whole Ticket")
+                act_read_all.triggered.connect(self._tts_read_whole_ticket_action)
+                added_context_top = True
+
         if added_context_top:
             menu.addSeparator()
 
         # 3. Standard text editing actions (Undo, Redo, Cut, Copy, Paste, Delete, Select All)
         standard_menu = self.createStandardContextMenu()
-        for act in standard_menu.actions():
-            menu.addAction(act)
+        menu.populate_from_standard_menu(standard_menu)
 
         if self._zoom_level != 0:
             menu.addSeparator()
@@ -2459,10 +3616,78 @@ class TechPadEditor(QTextEdit):
             act_reset_zoom.setToolTip("Reset editor text size back to 100%")
             act_reset_zoom.triggered.connect(self.reset_zoom)
 
+        if has_selection and bool(normalize_qt_text(cursor.selectedText()).strip()):
+            menu.addSeparator()
+            ai_menu = menu.addMenu("✨ Local AI (Ollama)")
+            for action_id in EDITOR_SELECTION_AI_ACTION_IDS:
+                spec = get_action_spec(action_id)
+                act = ai_menu.addAction(spec.label)
+                act.setData(action_id)
+                act.triggered.connect(
+                    lambda checked=False, aid=action_id: self.trigger_local_ai_selection_action(aid)
+                )
         menu.addSeparator()
 
         # 4. Curated submenus (only actually implemented actions)
+        click_cur = self.cursorForPosition(pos)
+        click_tbl = click_cur.currentTable()
+        if self._is_data_table(click_tbl):
+            ctx_tbl = click_tbl
+            ctx_cell = click_tbl.cellAt(click_cur)
+        elif self._is_data_table(cursor.currentTable()):
+            ctx_tbl = cursor.currentTable()
+            ctx_cell = ctx_tbl.cellAt(cursor)
+        else:
+            ctx_tbl = None
+            ctx_cell = None
+
+        if ctx_tbl is not None and ctx_cell is not None:
+            r_idx = ctx_cell.row()
+            c_idx = ctx_cell.column()
+            table_menu = menu.addMenu("⊞ Table")
+            act_row_above = table_menu.addAction("Insert Row Above")
+            act_row_above.triggered.connect(
+                lambda checked=False, t=ctx_tbl, r=r_idx: self._table_insert_row(t, r, below=False)
+            )
+            act_row_below = table_menu.addAction("Insert Row Below")
+            act_row_below.triggered.connect(
+                lambda checked=False, t=ctx_tbl, r=r_idx: self._table_insert_row(t, r, below=True)
+            )
+            act_col_left = table_menu.addAction("Insert Column Left")
+            act_col_left.triggered.connect(
+                lambda checked=False, t=ctx_tbl, c=c_idx: self._table_insert_column(t, c, right=False)
+            )
+            act_col_right = table_menu.addAction("Insert Column Right")
+            act_col_right.triggered.connect(
+                lambda checked=False, t=ctx_tbl, c=c_idx: self._table_insert_column(t, c, right=True)
+            )
+            table_menu.addSeparator()
+            act_del_row = table_menu.addAction("Delete Row")
+            act_del_row.triggered.connect(
+                lambda checked=False, t=ctx_tbl, r=r_idx: self._table_delete_row(t, r)
+            )
+            act_del_col = table_menu.addAction("Delete Column")
+            act_del_col.triggered.connect(
+                lambda checked=False, t=ctx_tbl, c=c_idx: self._table_delete_column(t, c)
+            )
+            act_del_tbl = table_menu.addAction("Delete Table")
+            act_del_tbl.triggered.connect(
+                lambda checked=False, t=ctx_tbl: self._table_delete(t)
+            )
+            table_menu.addSeparator()
+            act_copy_tbl = table_menu.addAction("Copy Table (Excel / Word)")
+            act_copy_tbl.triggered.connect(
+                lambda checked=False, t=ctx_tbl: self._copy_table_to_clipboard(t, as_markdown=False)
+            )
+            act_copy_md = table_menu.addAction("Copy Table as Markdown")
+            act_copy_md.triggered.connect(
+                lambda checked=False, t=ctx_tbl: self._copy_table_to_clipboard(t, as_markdown=True)
+            )
+            menu.addSeparator()
+
         insert_menu = menu.addMenu("➕ Insert")
+        act_table_ins = insert_menu.addAction("⊞ Table (3×3) (Ctrl+Alt+Shift+T)")
+        act_table_ins.triggered.connect(lambda: self.insert_table(3, 3, has_header=True))
         act_checklist = insert_menu.addAction("☑ Checklist Item (Ctrl+Alt+L)")
         act_checklist.triggered.connect(self.insert_checklist_item)
         act_timestamp = insert_menu.addAction("🕒 Timestamp (F5)")
@@ -2533,7 +3758,10 @@ class TechPadEditor(QTextEdit):
     def contextMenuEvent(self, event) -> None:
         """Surfaces the enhanced context menu at click location."""
         menu = self.create_custom_context_menu(event.pos())
-        menu.exec(event.globalPos())
+        try:
+            menu.exec(event.globalPos())
+        finally:
+            menu.deleteLater()
 
     def _copy_entire_formatted_note_action(self) -> None:
         """Copies the whole formatted note and surfaces a status bar message."""
@@ -2547,8 +3775,637 @@ class TechPadEditor(QTextEdit):
         self.textCursor().insertHtml(f"<strong>[{now_str}]</strong> ")
 
     def _insert_code_block(self) -> None:
+        doc = self.document()
+        if doc is None:
+            return
         cursor = self.textCursor()
+        had_selection = cursor.hasSelection()
         selected = cursor.selectedText()
-        content = selected if selected else "# CLI / PowerShell Log"
-        html = f'<div style="background-color: #252526; border: 1px solid #3c3c3c; border-radius: 4px; padding: 6px; font-family: Consolas, monospace; color: #9cdcfe;"><code>{content}</code></div><br>'
-        cursor.insertHtml(html)
+        if selected:
+            content = html_stdlib.escape(selected).replace("\u2029", "<br>")
+        else:
+            content = "# CLI / PowerShell Output"
+        html = (
+            f'<div style="background-color: {self.CLI_CODE_BG_HEX}; border: 1px solid #3c3c3c; '
+            'border-radius: 4px; padding: 6px; font-family: Consolas, monospace; color: #9cdcfe;">'
+            f"<code>{content}</code></div>"
+        )
+        normal_fmt = self._default_body_char_format()
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                cursor.beginEditBlock()
+                if had_selection:
+                    cursor.removeSelectedText()
+                elif cursor.block().text().strip():
+                    cursor.insertBlock(QTextBlockFormat(), normal_fmt)
+                start_blk_num = cursor.block().blockNumber()
+                cursor.insertHtml(html)
+                end_blk_num = cursor.block().blockNumber()
+                blk = doc.findBlockByNumber(min(start_blk_num, end_blk_num))
+                last_blk_num = max(start_blk_num, end_blk_num)
+                while blk.isValid() and blk.blockNumber() <= last_blk_num:
+                    blk_cur = QTextCursor(blk)
+                    bf = blk_cur.blockFormat()
+                    bf.setBackground(QColor(self.CLI_CODE_BG_HEX))
+                    blk_cur.setBlockFormat(bf)
+                    blk = blk.next()
+                cursor.insertBlock(QTextBlockFormat(), normal_fmt)
+                cursor.setCharFormat(normal_fmt)
+                cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(normal_fmt)
+        finally:
+            self._is_formatting = False
+        self._on_text_changed()
+
+    # -- Rich Data Tables (⊞ Picker, Editing, Navigation, Smart Ctrl+A, Clipboard) --
+
+    @classmethod
+    def _is_data_table_html(cls, table_html: str) -> bool:
+        """Returns True if HTML represents a T-Notes rich data table (including 1-column tables)."""
+        if cls._is_divider_table(table_html) or cls._is_rounded_box_table(table_html):
+            return False
+        compact = re.sub(r"\s+", "", table_html.lower())
+        return (
+            "data-tnotes-table" in compact
+            or f'bgcolor="{cls.DATA_TABLE_BG_HEX}"' in compact
+            or f"background-color:{cls.DATA_TABLE_BG_HEX}" in compact
+            or f"border-color:{cls.DATA_TABLE_BORDER_HEX}" in compact
+        )
+
+    @classmethod
+    def _is_data_table(cls, table: Optional[QTextTable]) -> bool:
+        """Distinguishes rich data tables from horizontal dividers and 1x1 rounded/CLI boxes."""
+        if table is None:
+            return False
+        if cls._is_divider_table(table) or cls._find_rounded_box_on_table(table) is not None:
+            return False
+        tbl_fmt = table.format()
+        if tbl_fmt.boolProperty(cls.DATA_TABLE_PROP):
+            return True
+        if table.rows() > 1 or table.columns() > 1:
+            return True
+        bg_hex = tbl_fmt.background().color().name().lower()
+        border_hex = tbl_fmt.borderBrush().color().name().lower()
+        return bg_hex == cls.DATA_TABLE_BG_HEX or border_hex == cls.DATA_TABLE_BORDER_HEX
+
+    @classmethod
+    def _is_header_row(cls, table: QTextTable, row_idx: int = 0) -> bool:
+        """Returns True if row_idx carries T-Notes header styling (works before and after reload)."""
+        if table.rows() <= row_idx or table.columns() <= 0:
+            return False
+        cell = table.cellAt(row_idx, 0)
+        bg_hex = cell.format().background().color().name().lower()
+        if bg_hex == cls.DATA_TABLE_HEADER_BG_HEX:
+            return True
+        blk = cell.firstCursorPosition().block()
+        it = blk.begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            if frag.isValid():
+                cf = frag.charFormat()
+                if cf.foreground().color().name().lower() == "#38f9ff":
+                    return True
+            it += 1
+        return False
+
+    @classmethod
+    def _make_cell_format(cls, *, is_header: bool = False) -> QTextTableCellFormat:
+        fmt = QTextTableCellFormat()
+        border_hex = cls.DATA_TABLE_HEADER_BORDER_HEX if is_header else cls.DATA_TABLE_BORDER_HEX
+        fmt.setTopBorder(1.0)
+        fmt.setRightBorder(1.0)
+        fmt.setBottomBorder(1.0)
+        fmt.setLeftBorder(1.0)
+        fmt.setTopBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+        fmt.setRightBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+        fmt.setBottomBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+        fmt.setLeftBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+        border_brush = QColor(border_hex)
+        fmt.setTopBorderBrush(border_brush)
+        fmt.setRightBorderBrush(border_brush)
+        fmt.setBottomBorderBrush(border_brush)
+        fmt.setLeftBorderBrush(border_brush)
+        fmt.setTopPadding(6.0)
+        fmt.setBottomPadding(6.0)
+        fmt.setLeftPadding(10.0)
+        fmt.setRightPadding(10.0)
+        if is_header:
+            fmt.setBackground(QColor(cls.DATA_TABLE_HEADER_BG_HEX))
+        else:
+            fmt.setBackground(QColor(cls.DATA_TABLE_BG_HEX))
+        return fmt
+
+    @classmethod
+    def _table_body_char_format(cls, *, is_header: bool = False) -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        fmt.setAnchor(False)
+        fmt.setAnchorHref("")
+        fmt.setFontUnderline(False)
+        if is_header:
+            fmt.setForeground(QColor("#38f9ff"))
+            fmt.setFontWeight(QFont.Bold)
+        else:
+            fmt.setForeground(QColor("#f1f5f9"))
+            fmt.setFontWeight(QFont.Normal)
+        return fmt
+
+    def _find_table_near_cursor(self, cursor: QTextCursor, *, search_start: int = 0) -> Optional[QTextTable]:
+        if (tbl := cursor.currentTable()) is not None:
+            return tbl
+        doc = self.document()
+        if doc is None:
+            return None
+        char_count = doc.characterCount()
+        for delta in (-1, -2, -3, 1, 2):
+            pos = cursor.position() + delta
+            if 0 <= pos < char_count:
+                probe = QTextCursor(doc)
+                probe.setPosition(pos)
+                if (tbl := probe.currentTable()) is not None:
+                    return tbl
+        # Fallback: scan blocks starting at search_start (handles Qt keeping cursor at start inside beginEditBlock)
+        blk = doc.findBlock(max(0, min(search_start, max(0, char_count - 1))))
+        while blk.isValid():
+            probe = QTextCursor(blk)
+            if (tbl := probe.currentTable()) is not None:
+                return tbl
+            blk = blk.next()
+        return None
+
+    def insert_table(
+        self,
+        rows: int = 3,
+        cols: int = 3,
+        *,
+        has_header: bool = True,
+        parsed: Optional[ParsedTable] = None,
+        place_caret_in_first_cell: bool = True,
+    ) -> Optional[QTextTable]:
+        """Inserts a Cyber Neon dark-themed table atomically in one Ctrl+Z-undoable step."""
+        table_model = parsed if parsed is not None else build_empty_table(rows, cols, has_header=has_header)
+        table_html = render_tnotes_table_html(table_model)
+        normal_fmt = self._default_body_char_format()
+        doc = self.document()
+        if doc is None:
+            return None
+
+        cursor = self.textCursor()
+        insert_start = cursor.selectionStart()
+        inserted_tbl: Optional[QTextTable] = None
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                cursor.beginEditBlock()
+                if cursor.hasSelection():
+                    cursor.removeSelectedText()
+                cursor.insertHtml(table_html)
+                # Qt defers QTextTable instantiation until endEditBlock(); close & join
+                # so the entire insertion + property/trailing-paragraph fix stays 1 undo step.
+                cursor.endEditBlock()
+
+                cursor.joinPreviousEditBlock()
+                inserted_tbl = self._find_table_near_cursor(cursor, search_start=insert_start)
+                if inserted_tbl is not None:
+                    tbl_fmt = inserted_tbl.format()
+                    tbl_fmt.setProperty(self.DATA_TABLE_PROP, True)
+                    inserted_tbl.setFormat(tbl_fmt)
+
+                    # Ensure a clean editable paragraph exists immediately after the table
+                    after_pos = inserted_tbl.lastPosition() + 1
+                    needs_trailing_block = after_pos >= doc.characterCount()
+                    if not needs_trailing_block:
+                        after_probe = QTextCursor(doc)
+                        after_probe.setPosition(after_pos)
+                        if after_probe.currentTable() is not None:
+                            needs_trailing_block = True
+                    if needs_trailing_block:
+                        cursor.setPosition(min(after_pos, max(0, doc.characterCount() - 1)))
+                        cursor.insertBlock(QTextBlockFormat(), normal_fmt)
+                    else:
+                        cursor.setPosition(after_pos)
+                        cursor.setCharFormat(normal_fmt)
+
+                    if place_caret_in_first_cell:
+                        cursor = inserted_tbl.cellAt(0, 0).firstCursorPosition()
+                        cursor.setCharFormat(
+                            self._table_body_char_format(is_header=table_model.has_header)
+                        )
+                    else:
+                        # Reset cursor on the clean trailing paragraph so zero table styling bleeds
+                        trailing_pos = inserted_tbl.lastPosition() + 1
+                        cursor.setPosition(min(trailing_pos, max(0, doc.characterCount() - 1)))
+                        cursor.setCharFormat(normal_fmt)
+                cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(
+                self._table_body_char_format(is_header=table_model.has_header)
+                if (inserted_tbl is not None and place_caret_in_first_cell)
+                else normal_fmt
+            )
+        finally:
+            self._is_formatting = False
+
+        self.ensureCursorVisible()
+        self._on_text_changed()
+        return inserted_tbl
+
+    def _move_table_cell(self, tbl: QTextTable, cur: QTextCursor, *, forward: bool) -> None:
+        cell = tbl.cellAt(cur)
+        r, c = cell.row(), cell.column()
+        rows, cols = tbl.rows(), tbl.columns()
+        if forward:
+            if c + 1 < cols:
+                target_r, target_c = r, c + 1
+            elif r + 1 < rows:
+                target_r, target_c = r + 1, 0
+            else:
+                self._append_table_row_and_focus(tbl)
+                return
+        else:
+            if c - 1 >= 0:
+                target_r, target_c = r, c - 1
+            elif r - 1 >= 0:
+                target_r, target_c = r - 1, cols - 1
+            else:
+                target_r, target_c = 0, 0
+
+        dest = tbl.cellAt(target_r, target_c).firstCursorPosition()
+        is_hdr = target_r == 0 and self._is_header_row(tbl)
+        self.setTextCursor(dest)
+        self.setCurrentCharFormat(self._table_body_char_format(is_header=is_hdr))
+        self.ensureCursorVisible()
+
+    def _append_table_row_and_focus(self, tbl: QTextTable) -> None:
+        """Appends one styled body row to tbl inside a single undo step and focuses its first cell."""
+        new_row_idx = tbl.rows()
+        body_cell_fmt = self._make_cell_format(is_header=False)
+        body_char_fmt = self._table_body_char_format(is_header=False)
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                edit_cur = QTextCursor(self.document())
+                edit_cur.beginEditBlock()
+                tbl.appendRows(1)
+                for col in range(tbl.columns()):
+                    cell = tbl.cellAt(new_row_idx, col)
+                    cell.setFormat(body_cell_fmt)
+                    cc = cell.firstCursorPosition()
+                    cc.setCharFormat(body_char_fmt)
+                edit_cur.endEditBlock()
+            dest = tbl.cellAt(new_row_idx, 0).firstCursorPosition()
+            self.setTextCursor(dest)
+            self.setCurrentCharFormat(body_char_fmt)
+        finally:
+            self._is_formatting = False
+        self.ensureCursorVisible()
+        self._on_text_changed()
+
+    def _table_insert_row(self, tbl: QTextTable, row_idx: int, *, below: bool) -> None:
+        if not self._is_data_table(tbl):
+            return
+        insert_at = row_idx + 1 if below else max(0, row_idx)
+        body_cell_fmt = self._make_cell_format(is_header=False)
+        body_char_fmt = self._table_body_char_format(is_header=False)
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                edit_cur = QTextCursor(self.document())
+                edit_cur.beginEditBlock()
+                tbl.insertRows(insert_at, 1)
+                for col in range(tbl.columns()):
+                    cell = tbl.cellAt(insert_at, col)
+                    cell.setFormat(body_cell_fmt)
+                    cc = cell.firstCursorPosition()
+                    cc.setCharFormat(body_char_fmt)
+                edit_cur.endEditBlock()
+            self.setTextCursor(tbl.cellAt(insert_at, 0).firstCursorPosition())
+            self.setCurrentCharFormat(body_char_fmt)
+        finally:
+            self._is_formatting = False
+        self._on_text_changed()
+
+    def _table_insert_column(self, tbl: QTextTable, col_idx: int, *, right: bool) -> None:
+        if not self._is_data_table(tbl):
+            return
+        insert_at = col_idx + 1 if right else max(0, col_idx)
+        has_hdr = self._is_header_row(tbl)
+        hdr_cell_fmt = self._make_cell_format(is_header=True)
+        body_cell_fmt = self._make_cell_format(is_header=False)
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                edit_cur = QTextCursor(self.document())
+                edit_cur.beginEditBlock()
+                tbl.insertColumns(insert_at, 1)
+                for r in range(tbl.rows()):
+                    is_hdr = has_hdr and r == 0
+                    cell = tbl.cellAt(r, insert_at)
+                    cell.setFormat(hdr_cell_fmt if is_hdr else body_cell_fmt)
+                    cc = cell.firstCursorPosition()
+                    cc.setCharFormat(self._table_body_char_format(is_header=is_hdr))
+                edit_cur.endEditBlock()
+            self.setTextCursor(tbl.cellAt(0, insert_at).firstCursorPosition())
+            self.setCurrentCharFormat(self._table_body_char_format(is_header=has_hdr))
+        finally:
+            self._is_formatting = False
+        self._on_text_changed()
+
+    def _table_delete_row(self, tbl: QTextTable, row_idx: int) -> None:
+        if not self._is_data_table(tbl):
+            return
+        if tbl.rows() <= 1:
+            self._table_delete(tbl)
+            return
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                edit_cur = QTextCursor(self.document())
+                edit_cur.beginEditBlock()
+                tbl.removeRows(row_idx, 1)
+                edit_cur.endEditBlock()
+            safe_r = min(row_idx, tbl.rows() - 1)
+            self.setTextCursor(tbl.cellAt(safe_r, 0).firstCursorPosition())
+        finally:
+            self._is_formatting = False
+        self._on_text_changed()
+
+    def _table_delete_column(self, tbl: QTextTable, col_idx: int) -> None:
+        if not self._is_data_table(tbl):
+            return
+        if tbl.columns() <= 1:
+            self._table_delete(tbl)
+            return
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                edit_cur = QTextCursor(self.document())
+                edit_cur.beginEditBlock()
+                tbl.removeColumns(col_idx, 1)
+                edit_cur.endEditBlock()
+            safe_c = min(col_idx, tbl.columns() - 1)
+            self.setTextCursor(tbl.cellAt(0, safe_c).firstCursorPosition())
+        finally:
+            self._is_formatting = False
+        self._on_text_changed()
+
+    def _table_delete(self, tbl: QTextTable) -> None:
+        doc = self.document()
+        if doc is None or tbl is None:
+            return
+        max_pos = max(0, doc.characterCount() - 1)
+        start_pos = max(0, tbl.firstPosition() - 1)
+        end_pos = min(max_pos, tbl.lastPosition() + 1)
+        normal_fmt = self._default_body_char_format()
+        self._is_formatting = True
+        try:
+            with QSignalBlocker(self):
+                edit_cur = QTextCursor(doc)
+                edit_cur.beginEditBlock()
+                edit_cur.setPosition(start_pos)
+                edit_cur.setPosition(end_pos, QTextCursor.KeepAnchor)
+                edit_cur.removeSelectedText()
+                self._clear_divider_block_format(edit_cur)
+                edit_cur.setCharFormat(normal_fmt)
+                edit_cur.endEditBlock()
+            self.setTextCursor(edit_cur)
+            self.setCurrentCharFormat(normal_fmt)
+        finally:
+            self._is_formatting = False
+        self._on_text_changed()
+
+    def _extract_table_cells(
+        self,
+        tbl: QTextTable,
+        *,
+        row_start: int = 0,
+        row_count: Optional[int] = None,
+        col_start: int = 0,
+        col_count: Optional[int] = None,
+    ) -> tuple[list[list[str]], list[list[str]], bool]:
+        doc = self.document()
+        r_end = tbl.rows() if row_count is None else min(tbl.rows(), row_start + row_count)
+        c_end = tbl.columns() if col_count is None else min(tbl.columns(), col_start + col_count)
+        plain_rows: list[list[str]] = []
+        html_rows: list[list[str]] = []
+        for r in range(row_start, r_end):
+            p_row: list[str] = []
+            h_row: list[str] = []
+            for c in range(col_start, c_end):
+                cell = tbl.cellAt(r, c)
+                sel = QTextCursor(doc)
+                sel.setPosition(cell.firstPosition())
+                sel.setPosition(cell.lastPosition(), QTextCursor.KeepAnchor)
+                plain_txt = sel.selectedText().replace("\u2029", "\n").replace("\xa0", " ").strip()
+                raw_frag = self._extract_html_body_fragment(sel.selection().toHtml()) if plain_txt else ""
+                p_row.append(plain_txt)
+                h_row.append(raw_frag)
+            plain_rows.append(p_row)
+            html_rows.append(h_row)
+        has_header = row_start == 0 and self._is_header_row(tbl)
+        return plain_rows, html_rows, has_header
+
+    def _extract_selected_data_table(
+        self,
+        cur: QTextCursor,
+    ) -> Optional[tuple[list[list[str]], list[list[str]], bool]]:
+        if not cur.hasSelection():
+            return None
+        first_r, num_r, first_c, num_c = cur.selectedTableCells()
+        if first_r >= 0 and num_r >= 1 and num_c >= 1:
+            tbl = cur.currentTable()
+            if self._is_data_table(tbl):
+                return self._extract_table_cells(
+                    tbl,
+                    row_start=first_r,
+                    row_count=num_r,
+                    col_start=first_c,
+                    col_count=num_c,
+                )
+
+        # Handle selection spanning [tbl.firstPosition()-1 .. tbl.lastPosition()+1]
+        doc = self.document()
+        if doc is None:
+            return None
+        sel_start = cur.selectionStart()
+        sel_end = cur.selectionEnd()
+        probe = QTextCursor(doc)
+        start_blk = doc.findBlock(sel_start)
+        end_blk = doc.findBlock(sel_end)
+        found_tbl: Optional[QTextTable] = None
+        blk = start_blk
+        end_num = end_blk.blockNumber() if end_blk.isValid() else doc.blockCount() - 1
+        while blk.isValid() and blk.blockNumber() <= end_num:
+            probe.setPosition(blk.position())
+            t = probe.currentTable()
+            if t is not None and self._is_data_table(t):
+                if found_tbl is None:
+                    found_tbl = t
+                elif t.firstPosition() != found_tbl.firstPosition():
+                    return None  # Multiple distinct tables selected
+            elif blk.text().replace("\xa0", "").strip() != "":
+                return None  # Mixed prose + table selected
+            blk = blk.next()
+
+        if found_tbl is None:
+            return None
+        if sel_start <= found_tbl.firstPosition() and sel_end >= found_tbl.lastPosition():
+            return self._extract_table_cells(found_tbl)
+        return None
+
+    def _copy_table_to_clipboard(self, tbl: QTextTable, *, as_markdown: bool = False) -> None:
+        if tbl is None:
+            return
+        rows, html_rows, has_header = self._extract_table_cells(tbl)
+        mime = QMimeData()
+        if as_markdown:
+            mime.setText(render_markdown_table(rows))
+        else:
+            mime.setHtml(render_external_html_table(rows, has_header=has_header, html_rows=html_rows))
+            mime.setText(render_tsv_table(rows))
+        QApplication.clipboard().setMimeData(mime)
+        if parent_win := self.window():
+            if hasattr(parent_win, "status_bar") and parent_win.status_bar is not None:
+                label = "Markdown" if as_markdown else "Excel / Word (HTML + TSV)"
+                parent_win.status_bar.showMessage(f"✓ Copied table as {label}", 2500)
+
+    def _find_cli_code_block_range(self, block: QTextBlock) -> Optional[tuple[int, int]]:
+        """Returns (start, end) range of a contiguous CLI code block (#252526 background)."""
+        def _is_cli_block(blk: QTextBlock) -> bool:
+            if not blk.isValid() or QTextCursor(blk).currentTable() is not None:
+                return False
+            bf = blk.blockFormat()
+            if (
+                bf.hasProperty(QTextFormat.Property.BackgroundBrush)
+                and bf.background().color().name().lower() == self.CLI_CODE_BG_HEX
+            ):
+                return True
+            it = blk.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                if frag.isValid():
+                    cf = frag.charFormat()
+                    if (
+                        cf.hasProperty(QTextFormat.Property.BackgroundBrush)
+                        and cf.background().color().name().lower() == self.CLI_CODE_BG_HEX
+                    ):
+                        return True
+                it += 1
+            return False
+
+        if not _is_cli_block(block):
+            return None
+        first_blk = block
+        while _is_cli_block(first_blk.previous()):
+            first_blk = first_blk.previous()
+        last_blk = block
+        while _is_cli_block(last_blk.next()):
+            last_blk = last_blk.next()
+        start = first_blk.position()
+        end = last_blk.position() + len(last_blk.text())
+        return start, end
+
+    def _resolve_box_span_at_cursor(self, cursor: QTextCursor) -> Optional[tuple[int, int]]:
+        """Resolves the (start, end) span of the box enclosing a single cursor position."""
+        doc = self.document()
+        if doc is None:
+            return None
+        tbl = cursor.currentTable()
+        if tbl is not None:
+            if self._is_divider_table(tbl):
+                return None
+            cell = tbl.cellAt(cursor)
+            if cell.isValid():
+                return cell.firstCursorPosition().position(), cell.lastCursorPosition().position()
+            return None
+        frame = cursor.currentFrame()
+        if frame is not None and frame != doc.rootFrame():
+            return frame.firstPosition(), frame.lastPosition()
+        return self._find_cli_code_block_range(cursor.block())
+
+    def _get_enclosing_box_span(self, cursor: QTextCursor) -> Optional[tuple[int, int]]:
+        """Returns the enclosing box (start, end) span if cursor/selection stays strictly inside one box."""
+        doc = self.document()
+        if doc is None:
+            return None
+        if not cursor.hasSelection():
+            return self._resolve_box_span_at_cursor(cursor)
+        start_probe = QTextCursor(doc)
+        start_probe.setPosition(cursor.selectionStart())
+        end_probe = QTextCursor(doc)
+        end_probe.setPosition(cursor.selectionEnd())
+        start_span = self._resolve_box_span_at_cursor(start_probe)
+        if start_span is None:
+            return None
+        end_span = self._resolve_box_span_at_cursor(end_probe)
+        return start_span if end_span == start_span else None
+
+    def smart_select_all(self) -> None:
+        """2-stage Ctrl+A inside boxes/frames/CLI code blocks; 3-stage inside multi-cell data tables."""
+        doc = self.document()
+        if doc is None:
+            return
+        cur = self.textCursor()
+        max_pos = max(0, doc.characterCount() - 1)
+        if cur.hasSelection() and cur.selectionStart() == 0 and cur.selectionEnd() >= max_pos:
+            self._last_ctrl_a_empty_cell = None
+            return
+
+        tbl = cur.currentTable()
+        if tbl is not None and self._is_data_table(tbl) and (tbl.rows() > 1 or tbl.columns() > 1):
+            if cur.hasSelection() and (
+                cur.selectionStart() < tbl.firstPosition() or cur.selectionEnd() > tbl.lastPosition()
+            ):
+                self._last_ctrl_a_empty_cell = None
+                self.selectAll()
+                return
+
+            first_r, num_r, first_c, num_c = cur.selectedTableCells()
+            entire_table_selected = (
+                (first_r == 0 and num_r == tbl.rows() and first_c == 0 and num_c == tbl.columns())
+                or (cur.selectionStart() <= tbl.firstPosition() and cur.selectionEnd() >= tbl.lastPosition())
+            )
+            if entire_table_selected:
+                # Stage 3 -> entire ticket
+                self._last_ctrl_a_empty_cell = None
+                self.selectAll()
+                return
+
+            cell = tbl.cellAt(cur)
+            cell_start = cell.firstPosition()
+            cell_end = cell.lastPosition()
+            cell_key = (tbl.firstPosition(), cell.row(), cell.column())
+            cell_already_selected = (
+                cur.hasSelection()
+                and cur.selectionStart() == cell_start
+                and cur.selectionEnd() == cell_end
+            ) or (cell_start == cell_end and self._last_ctrl_a_empty_cell == cell_key)
+            if cell_already_selected:
+                # Stage 2 -> entire table
+                self._last_ctrl_a_empty_cell = None
+                sel = QTextCursor(doc)
+                sel.setPosition(tbl.firstPosition())
+                sel.setPosition(tbl.lastPosition(), QTextCursor.KeepAnchor)
+                self.setTextCursor(sel)
+                return
+
+            # Stage 1 -> active cell
+            sel = QTextCursor(doc)
+            sel.setPosition(cell_start)
+            sel.setPosition(cell_end, QTextCursor.KeepAnchor)
+            self.setTextCursor(sel)
+            self._last_ctrl_a_empty_cell = cell_key if cell_start == cell_end else None
+            return
+
+        self._last_ctrl_a_empty_cell = None
+        box_span = self._get_enclosing_box_span(cur)
+        action = compute_next_select_all_action(cur.selectionStart(), cur.selectionEnd(), box_span)
+        if action == "select_box" and box_span is not None:
+            sel = QTextCursor(doc)
+            sel.setPosition(box_span[0])
+            sel.setPosition(box_span[1], QTextCursor.MoveMode.KeepAnchor)
+            self.setTextCursor(sel)
+            return
+
+        self.selectAll()
