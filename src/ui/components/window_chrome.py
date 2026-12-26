@@ -289,3 +289,47 @@ def build_status_bar_pills(
     apply_status_bar_pills_theme(lbl_save_status, lbl_telemetry, btn_related_history, lbl_active_info, theme_mode)
 
     return lbl_save_status, lbl_telemetry, btn_related_history, lbl_active_info
+
+
+def build_vip_badge_pill(status_bar: QStatusBar) -> QLabel:
+    """Creates and attaches a subtle gold ⭐ VIP status-bar badge (hidden by default)."""
+    lbl = QLabel("⭐ VIP")
+    lbl.setObjectName("lblVipBadge")
+    lbl.setToolTip("VIP requester on the active ticket")
+    lbl.setStyleSheet(
+        "color: #fde047; font-weight: 700; font-size: 8.5pt; "
+        "padding: 1px 7px; margin-left: 6px; "
+        "background-color: rgba(234, 179, 8, 0.18); "
+        "border: 1px solid rgba(250, 204, 21, 0.65); border-radius: 8px;"
+    )
+    lbl.setVisible(False)
+    status_bar.addPermanentWidget(lbl)
+    return lbl
+
+
+def update_vip_badge_pill(label: Optional[QLabel], is_vip: bool) -> None:
+    """Toggles visibility of the subtle gold ⭐ VIP status-bar pill."""
+    if label is not None:
+        label.setVisible(bool(is_vip))
+
+
+def build_active_ticket_toggle_button(
+    status_bar: QStatusBar,
+    *,
+    accessible_name: str = "Toggle active ticket panel",
+    tooltip: str = "Show or hide the active ticket sidebar",
+    checked: bool = False,
+) -> QPushButton:
+    """Creates and attaches a compact 👉 bottom-bar toggle button for the Active Ticket sidebar."""
+    btn = QPushButton("👉")
+    btn.setObjectName("btnSecondary")
+    btn.setFlat(True)
+    btn.setStyleSheet("padding: 2px 6px;")
+    btn.setCheckable(True)
+    btn.setChecked(bool(checked))
+    btn.setToolTip(tooltip)
+    btn.setAccessibleName(accessible_name)
+    btn.setFocusPolicy(Qt.StrongFocus)
+    btn.setVisible(False)
+    status_bar.addWidget(btn)
+    return btn

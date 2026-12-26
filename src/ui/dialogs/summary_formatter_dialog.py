@@ -24,6 +24,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from src.core.constants import APP_NAME
+from src.core.contacts_model import (
+    TicketContactRef,
+    TicketContactsBundle,
+    resolve_summary_mailto_recipients,
+)
 from src.core.ollama_actions import (
     DEFAULT_OLLAMA_CHAT_MODEL,
     MspFormattedOutput,
@@ -77,11 +82,20 @@ class SummaryFormatterDialog(QDialog):
         *,
         company_service: Optional[Any] = None,
         note_text: Optional[str] = None,
+        scratchpad_service: Optional[Any] = None,
+        contacts_bundle: Optional[TicketContactsBundle] = None,
     ):
         super().__init__(parent)
         self.ticket = ticket
         self.session_service = session_service
         self.company_service = company_service
+        self.scratchpad_service = scratchpad_service
+        self._contacts_bundle = self._resolve_contacts_bundle(
+            ticket,
+            scratchpad_service=scratchpad_service,
+            explicit_bundle=contacts_bundle,
+        )
+        self._prefill_to, self._prefill_cc = resolve_summary_mailto_recipients(self._contacts_bundle)
         self.ai_bridge = ai_bridge
         self._append_to_note_callback = append_to_note_callback
         self._ticket_context = ticket_context
@@ -424,6 +438,26 @@ class SummaryFormatterDialog(QDialog):
         tech_row.addWidget(self.txt_email, 1)
         left_layout.addLayout(tech_row)
 
+        # Mailto To / CC Row (auto-populated from ticket contacts, manually overridable)
+        mailto_row = QHBoxLayout()
+        mailto_row.setSpacing(8)
+        self.lbl_mailto_to = QLabel("To:")
+        self.lbl_mailto_to.setStyleSheet("color: #6ee7b7; font-weight: bold;")
+        mailto_row.addWidget(self.lbl_mailto_to)
+        self.txt_mailto_to = QLineEdit(self._prefill_to)
+        self.txt_mailto_to.setObjectName("txtMailtoTo")
+        self.txt_mailto_to.setPlaceholderText("Main Contact / Creator email (auto-filled)")
+        mailto_row.addWidget(self.txt_mailto_to, 1)
+
+        self.lbl_mailto_cc = QLabel("CC:")
+        self.lbl_mailto_cc.setStyleSheet("color: #c4b5fd; font-weight: bold;")
+        mailto_row.addWidget(self.lbl_mailto_cc)
+        self.txt_mailto_cc = QLineEdit(self._prefill_cc)
+        self.txt_mailto_cc.setObjectName("txtMailtoCc")
+        self.txt_mailto_cc.setPlaceholderText("Optional CC (distinct Ticket Creator)")
+        mailto_row.addWidget(self.txt_mailto_cc, 1)
+        left_layout.addLayout(mailto_row)
+
         # Time Checkbox row
         time_row = QHBoxLayout()
         self.chk_include_time = QCheckBox("Include Logged Time")
@@ -545,6 +579,42 @@ class SummaryFormatterDialog(QDialog):
             self._shown_once = True
             from src.ui.components.panel_transition import animate_dialog_show
             animate_dialog_show(self)
+
+    @staticmethod
+    def _resolve_contacts_bundle(
+        ticket: Dict[str, Any],
+        *,
+        scratchpad_service: Optional[Any],
+        explicit_bundle: Optional[TicketContactsBundle],
+    ) -> Optional[TicketContactsBundle]:
+        if explicit_bundle is not None:
+            return explicit_bundle
+        tid = ticket.get("id")
+        if (
+            tid is not None
+            and scratchpad_service is not None
+            and hasattr(scratchpad_service, "get_ticket_contacts_bundle")
+        ):
+            try:
+                return scratchpad_service.get_ticket_contacts_bundle(int(tid))
+            except Exception:
+                pass
+        m_email = str(ticket.get("main_contact_email") or "").strip()
+        m_name = str(ticket.get("main_contact_name") or "").strip()
+        c_same = bool(ticket.get("creator_same_as_main"))
+        c_email = str(ticket.get("creator_contact_email") or "").strip()
+        c_name = str(ticket.get("creator_contact_name") or "").strip()
+        if m_email or m_name or c_email or c_name:
+            main_ref = TicketContactRef(full_name=m_name, email=m_email) if (m_name or m_email) else None
+            cr_ref = main_ref if c_same else (
+                TicketContactRef(full_name=c_name, email=c_email) if (c_name or c_email) else None
+            )
+            return TicketContactsBundle(
+                main_contact=main_ref,
+                ticket_creator=cr_ref,
+                creator_same_as_main=c_same,
+            )
+        return None
 
     def _populate_fields(self) -> None:
         """Fills input text areas from parsed sections."""
@@ -972,7 +1042,12 @@ class SummaryFormatterDialog(QDialog):
                     )
                     return False
 
-        recipient = self.txt_email.text().strip() or self.technician_email.strip()
+        recipient = (
+            (self.txt_mailto_to.text().strip() if hasattr(self, "txt_mailto_to") else "")
+            or self.txt_email.text().strip()
+            or self.technician_email.strip()
+        )
+        cc_recipient = self.txt_mailto_cc.text().strip() if hasattr(self, "txt_mailto_cc") else ""
         if not recipient:
             title = "Courriel par défaut" if is_fr else "Default Email Address"
             prompt = (
@@ -993,7 +1068,12 @@ class SummaryFormatterDialog(QDialog):
         subject = self._current_subject or SummaryFormatterService.build_email_subject(
             self.sections, lang=self.current_lang
         )
-        mailto_url = SummaryFormatterService.build_mailto_url(recipient, subject, self._current_plain)
+        mailto_url = SummaryFormatterService.build_mailto_url(
+            recipient,
+            subject,
+            self._current_plain,
+            cc=cc_recipient,
+        )
         opener = open_url_fn or QDesktopServices.openUrl
         opened = opener(QUrl(mailto_url))
         if opened is False:

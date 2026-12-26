@@ -7,6 +7,8 @@ from typing import Any, Callable, Optional
 from uuid import uuid4
 
 from src.core.company_csv_importer import CsvImportPlan
+from src.core.contacts_model import CompanyContact
+from src.repositories.company_contact_repository import CompanyContactRepository
 from src.repositories.m365_company_repository import M365CompanyRepository
 from src.services.m365_company_service import domain as validate_domain, guid as validate_guid, utc_now
 
@@ -40,9 +42,11 @@ class CompanyService:
         self,
         repo: M365CompanyRepository,
         m365_directory: Optional[Any] = None,
+        contact_repo: Optional[CompanyContactRepository] = None,
     ) -> None:
         self.repo = repo
         self.m365_directory = m365_directory
+        self.contact_repo = contact_repo or CompanyContactRepository(repo.db)
         self._listeners: list[Callable[[], None]] = []
 
     def add_listener(self, callback: Callable[[], None]) -> None:
@@ -350,6 +354,36 @@ class CompanyService:
         self.repo.delete_company(existing["company_id"])
         self._sync_m365_directory()
         self.notify_changed()
+
+    def list_company_contacts(self, company_id: str) -> list[CompanyContact]:
+        """Returns all normalized multi-role contacts for a company ID."""
+        if not company_id:
+            return []
+        return self.contact_repo.list_for_company(str(company_id))
+
+    def list_contacts_by_company_name(self, client_name: str) -> list[CompanyContact]:
+        """Returns all normalized multi-role contacts matching a company name."""
+        comp = self.get_company_by_name(client_name)
+        if comp is None:
+            return []
+        return self.contact_repo.list_for_company(str(comp["company_id"]))
+
+    def get_company_contact(self, contact_id: int) -> Optional[CompanyContact]:
+        """Retrieves one company contact record by ID."""
+        return self.contact_repo.get_by_id(contact_id)
+
+    def save_company_contact(self, contact: CompanyContact) -> CompanyContact:
+        """Validates and persists a multi-role company contact, notifying listeners."""
+        saved = self.contact_repo.upsert(contact)
+        self.notify_changed()
+        return saved
+
+    def delete_company_contact(self, contact_id: int) -> bool:
+        """Deletes a company contact while preserving ticket snapshots, notifying listeners."""
+        deleted = self.contact_repo.delete(contact_id)
+        if deleted:
+            self.notify_changed()
+        return deleted
 
     def apply_csv_import_plan(self, plan: CsvImportPlan) -> dict[str, int]:
         """Atomically applies a validated CsvImportPlan and broadcasts a single refresh signal."""

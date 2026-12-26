@@ -61,6 +61,9 @@ for item in scripts_root.rglob("*"):
 # Collect Draft 2020-12 metaschema JSON resources shipped inside jsonschema_specifications
 datas += collect_data_files("jsonschema_specifications")
 
+# Collect offline EN/FR frequency dictionaries shipped inside pyspellchecker
+datas += collect_data_files("spellchecker")
+
 # Explicitly bundle only required PySide6 Qt plugins (omitting qpdf.dll / qdirect2d.dll / qminimal.dll
 # so unused Qt6Pdf / Qt6Quick / Qt6Qml binaries are not dragged into the release bundle).
 qt_plugins_root = Path(QLibraryInfo.path(QLibraryInfo.PluginsPath))
@@ -112,6 +115,7 @@ hiddenimports = (
         "jsonschema",
         "jsonschema_specifications",
         "referencing",
+        "spellchecker",
         "sqlite3",
         "winreg",
         "ctypes.wintypes",

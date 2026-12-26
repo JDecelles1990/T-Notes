@@ -7,8 +7,18 @@ from pathlib import Path
 from src.config import DEFAULT_EXPORT_DIR
 from typing import Any, Dict, List, Optional, Tuple
 from src.core.constants import STATUS_ACTIVE, STATUS_ARCHIVED, TICKET_SKELETONS
+from src.core.contacts_model import (
+    ROLE_SUPERVISOR_PERMS,
+    ROLE_SUPERVISOR_TECH,
+    ROLE_VIP,
+    CompanyContact,
+    TicketContactRef,
+    TicketContactsBundle,
+)
 from src.database.history_fts import HistorySearchResult, find_related_history as _find_related_history
+from src.repositories.company_contact_repository import CompanyContactRepository
 from src.repositories.image_repository import ImageRepository
+from src.repositories.m365_company_repository import M365CompanyRepository
 from src.repositories.scratchpad_repository import ScratchpadRepository, _UNSET
 from src.repositories.template_repository import TemplateRepository
 from src.services.image_service import ImageService
@@ -43,6 +53,8 @@ class ScratchpadService:
         self.repo = scratchpad_repo
         self.image_service = image_service
         self.template_repo = template_repo or TemplateRepository(scratchpad_repo.db)
+        self.contact_repo = CompanyContactRepository(scratchpad_repo.db)
+        self._company_repo = M365CompanyRepository(scratchpad_repo.db)
 
     def create_ticket(
         self,
@@ -95,9 +107,14 @@ class ScratchpadService:
         """Retrieves all active tickets in tab order."""
         return self.repo.get_active()
 
-    def get_archived_tickets(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
-        """Retrieves archived tickets."""
-        return self.repo.get_archived(limit=limit, offset=offset)
+    def get_archived_tickets(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        taxonomy_slug: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieves archived tickets, optionally filtered by taxonomy tag."""
+        return self.repo.get_archived(limit=limit, offset=offset, taxonomy_slug=taxonomy_slug)
 
     def save_content(
         self,
@@ -105,10 +122,21 @@ class ScratchpadService:
         content_html: str,
         in_memory_images: Dict[str, bytes],
         expected_revision: int = 0,
+        *,
+        in_memory_image_edits: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> SaveReceipt:
         """Acknowledge the snapshot only after HTML and images commit together."""
         active = self.image_service.extract_referenced_image_names(content_html)
-        self.repo.save_content_with_images(scratchpad_id, content_html, dict(in_memory_images), active)
+        if in_memory_image_edits:
+            self.repo.save_content_with_images(
+                scratchpad_id,
+                content_html,
+                dict(in_memory_images),
+                active,
+                image_edits=dict(in_memory_image_edits),
+            )
+        else:
+            self.repo.save_content_with_images(scratchpad_id, content_html, dict(in_memory_images), active)
         return SaveReceipt(scratchpad_id, expected_revision, expected_revision, "saved")
 
     def update_metadata(
@@ -127,6 +155,198 @@ class ScratchpadService:
             title,
             company_id=company_id,
         )
+
+    def _resolve_ticket_company_id(self, ticket: Dict[str, Any]) -> str:
+        cid = str(ticket.get("company_id") or "").strip()
+        if cid:
+            return cid
+        client_name = str(ticket.get("client_name") or "").strip()
+        if not client_name:
+            return ""
+        try:
+            comp = self._company_repo.get_company_by_name(client_name)
+        except Exception:
+            return ""
+        return str(comp["company_id"]) if comp is not None else ""
+
+    @staticmethod
+    def _build_contact_ref(
+        contact_id: Optional[int],
+        snap_name: str,
+        snap_email: str,
+        snap_phone: str,
+        contacts_by_id: Dict[int, CompanyContact],
+        vip_emails: set[str],
+    ) -> Optional[TicketContactRef]:
+        live: Optional[CompanyContact] = None
+        if contact_id is not None:
+            live = contacts_by_id.get(int(contact_id))
+
+        if live is not None:
+            return TicketContactRef(
+                contact_id=live.id,
+                full_name=live.full_name,
+                email=live.email,
+                phone=live.phone,
+                job_title=live.job_title,
+                is_vip=live.is_vip,
+            )
+
+        clean_name = str(snap_name or "").strip()
+        clean_email = str(snap_email or "").strip()
+        clean_phone = str(snap_phone or "").strip()
+        if not (clean_name or clean_email or clean_phone):
+            return None
+        is_vip = bool(clean_email and clean_email.casefold() in vip_emails)
+        return TicketContactRef(
+            contact_id=None,
+            full_name=clean_name,
+            email=clean_email,
+            phone=clean_phone,
+            job_title="",
+            is_vip=is_vip,
+        )
+
+    def get_ticket_contacts_bundle(self, scratchpad_id: int) -> TicketContactsBundle:
+        """Resolves per-ticket Main Contact / Creator plus auto-attached company escalation & VIP contacts."""
+        ticket = self.repo.get_by_id(scratchpad_id)
+        if not ticket:
+            return TicketContactsBundle(
+                main_contact=None,
+                ticket_creator=None,
+                creator_same_as_main=True,
+            )
+
+        cid = self._resolve_ticket_company_id(ticket)
+        company_contacts = self.contact_repo.list_for_company(cid) if cid else []
+        contacts_by_id: Dict[int, CompanyContact] = {
+            c.id: c for c in company_contacts if c.id is not None
+        }
+
+        sup_tech = tuple(c for c in company_contacts if ROLE_SUPERVISOR_TECH in c.roles)
+        sup_perms = tuple(c for c in company_contacts if ROLE_SUPERVISOR_PERMS in c.roles)
+        vips = tuple(c for c in company_contacts if ROLE_VIP in c.roles)
+        vip_emails = {
+            c.email.strip().casefold() for c in vips if (c.email or "").strip()
+        }
+
+        raw_main_id = ticket.get("main_contact_id")
+        main_id = int(raw_main_id) if raw_main_id is not None else None
+        if main_id is not None and main_id not in contacts_by_id:
+            external_main = self.contact_repo.get_by_id(main_id)
+            if external_main is not None:
+                contacts_by_id[main_id] = external_main
+        main_ref = self._build_contact_ref(
+            main_id,
+            str(ticket.get("main_contact_name") or ""),
+            str(ticket.get("main_contact_email") or ""),
+            str(ticket.get("main_contact_phone") or ""),
+            contacts_by_id,
+            vip_emails,
+        )
+
+        creator_same = bool(ticket.get("creator_same_as_main"))
+        if creator_same:
+            creator_ref = main_ref
+        else:
+            raw_creator_id = ticket.get("creator_contact_id")
+            creator_id = int(raw_creator_id) if raw_creator_id is not None else None
+            if creator_id is not None and creator_id not in contacts_by_id:
+                external_creator = self.contact_repo.get_by_id(creator_id)
+                if external_creator is not None:
+                    contacts_by_id[creator_id] = external_creator
+            creator_ref = self._build_contact_ref(
+                creator_id,
+                str(ticket.get("creator_contact_name") or ""),
+                str(ticket.get("creator_contact_email") or ""),
+                str(ticket.get("creator_contact_phone") or ""),
+                contacts_by_id,
+                vip_emails,
+            )
+
+        return TicketContactsBundle(
+            main_contact=main_ref,
+            ticket_creator=creator_ref,
+            creator_same_as_main=creator_same,
+            supervisor_1_tech=sup_tech,
+            supervisor_2_perms=sup_perms,
+            vip_contacts=vips,
+        )
+
+    def save_ticket_contacts(
+        self,
+        scratchpad_id: int,
+        *,
+        main_contact_id: Optional[int] = None,
+        main_contact_name: str = "",
+        main_contact_email: str = "",
+        main_contact_phone: str = "",
+        creator_same_as_main: bool = False,
+        creator_contact_id: Optional[int] = None,
+        creator_contact_name: str = "",
+        creator_contact_email: str = "",
+        creator_contact_phone: str = "",
+    ) -> TicketContactsBundle:
+        """Persists per-ticket Main Contact & Ticket Creator with live-contact snapshot sync."""
+        m_name = str(main_contact_name or "").strip()
+        m_email = str(main_contact_email or "").strip().lower()
+        m_phone = str(main_contact_phone or "").strip()
+        m_id = int(main_contact_id) if main_contact_id is not None else None
+
+        if m_id is not None:
+            live_main = self.contact_repo.get_by_id(m_id)
+            if live_main is not None:
+                if not m_name:
+                    m_name = live_main.full_name
+                if not m_email:
+                    m_email = live_main.email
+                if not m_phone:
+                    m_phone = live_main.phone
+            else:
+                m_id = None
+
+        same_flag = bool(creator_same_as_main)
+        if same_flag:
+            c_id = None
+            c_name = ""
+            c_email = ""
+            c_phone = ""
+        else:
+            c_name = str(creator_contact_name or "").strip()
+            c_email = str(creator_contact_email or "").strip().lower()
+            c_phone = str(creator_contact_phone or "").strip()
+            c_id = int(creator_contact_id) if creator_contact_id is not None else None
+            if c_id is not None:
+                live_creator = self.contact_repo.get_by_id(c_id)
+                if live_creator is not None:
+                    if not c_name:
+                        c_name = live_creator.full_name
+                    if not c_email:
+                        c_email = live_creator.email
+                    if not c_phone:
+                        c_phone = live_creator.phone
+                else:
+                    c_id = None
+
+        self.repo.update_ticket_contacts(
+            scratchpad_id,
+            main_contact_id=m_id,
+            main_contact_name=m_name,
+            main_contact_email=m_email,
+            main_contact_phone=m_phone,
+            creator_same_as_main=same_flag,
+            creator_contact_id=c_id,
+            creator_contact_name=c_name,
+            creator_contact_email=c_email,
+            creator_contact_phone=c_phone,
+        )
+        return self.get_ticket_contacts_bundle(scratchpad_id)
+
+    def is_ticket_vip_requester(self, scratchpad_id: int) -> bool:
+        """Returns True if the ticket's Main Contact or Ticket Creator is flagged VIP."""
+        if not scratchpad_id:
+            return False
+        return self.get_ticket_contacts_bundle(int(scratchpad_id)).has_vip_requester
 
     def update_tab_orders(self, orders: List[Tuple[int, int]]) -> None:
         """Updates tab ordering for active scratchpads."""
@@ -205,9 +425,14 @@ class ScratchpadService:
         """Permanently deletes a scratchpad and all its images."""
         self.repo.delete_permanently(scratchpad_id)
 
-    def search_tickets(self, query: str, status: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Performs full-text search across tickets."""
-        return self.repo.search(query=query, status=status)
+    def search_tickets(
+        self,
+        query: str,
+        status: Optional[str] = None,
+        taxonomy_slug: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Performs full-text search across tickets and optional taxonomy tag filter."""
+        return self.repo.search(query=query, status=status, taxonomy_slug=taxonomy_slug)
 
     def search_history(
         self,
@@ -237,9 +462,30 @@ class ScratchpadService:
         """Returns distinct client names across archived tickets for filtering."""
         return self.repo.list_archived_clients()
 
-    def list_taxonomy_nodes(self, *, axis: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Returns active 3-axis troubleshooting taxonomy nodes."""
-        return self.repo.list_taxonomy_nodes(axis=axis)
+    def list_taxonomy_nodes(
+        self,
+        *,
+        axis: Optional[str] = None,
+        active_only: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Returns troubleshooting taxonomy nodes."""
+        return self.repo.list_taxonomy_nodes(axis=axis, active_only=active_only)
+
+    def persist_ticket_taxonomy(
+        self,
+        scratchpad_id: int,
+        assignments: List[Dict[str, Any]] | Tuple[Dict[str, Any], ...],
+        *,
+        replace_existing: bool = True,
+        extra_nodes: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Atomically persists taxonomy assignments (including live GuideIT subjects) with provenance."""
+        return self.repo.persist_ticket_taxonomy(
+            scratchpad_id,
+            assignments,
+            replace_existing=replace_existing,
+            extra_nodes=extra_nodes,
+        )
 
     def create_custom_taxonomy_node(self, *, axis: str, label: str) -> Dict[str, Any]:
         """Creates and persists a custom taxonomy tag under Domain, Symptom, or Resolution."""
@@ -406,17 +652,81 @@ class ScratchpadService:
             limit=limit,
         )
 
+    def get_builtin_templates(self) -> List[Dict[str, Any]]:
+        """Returns all built-in ticket skeleton templates in canonical order with overrides applied."""
+        overrides = self.template_repo.get_all_builtin_overrides()
+        result: List[Dict[str, Any]] = []
+        for key, default_html in TICKET_SKELETONS.items():
+            override = overrides.get(key)
+            result.append(
+                {
+                    "builtin_key": key,
+                    "title": override["title"] if override else key,
+                    "content_html": override["content_html"] if override else default_html,
+                    "is_builtin": True,
+                    "is_customized": override is not None,
+                }
+            )
+        return result
+
+    def get_all_templates(self) -> List[Dict[str, Any]]:
+        """Returns built-in templates followed by custom templates annotated with origin metadata."""
+        all_items: List[Dict[str, Any]] = list(self.get_builtin_templates())
+        for tmpl in self.template_repo.get_all():
+            item = dict(tmpl)
+            item["is_builtin"] = False
+            item["builtin_key"] = None
+            item["is_customized"] = False
+            all_items.append(item)
+        return all_items
+
+    def save_builtin_template_override(self, builtin_key: str, title: str, content_html: str) -> None:
+        """Validates and saves a user override for one of the built-in ticket skeleton templates."""
+        if builtin_key not in TICKET_SKELETONS:
+            raise ValueError(f"Unknown built-in template: {builtin_key}")
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Template title cannot be empty.")
+        if not content_html or not content_html.strip():
+            raise ValueError("Template content cannot be empty.")
+
+        clean_lower = clean_title.lower()
+        for other in self.get_builtin_templates():
+            if other["builtin_key"] != builtin_key and other["title"].strip().lower() == clean_lower:
+                raise ValueError(f"A template named '{clean_title}' already exists.")
+
+        existing_custom = self.template_repo.get_by_title(clean_title)
+        if existing_custom:
+            raise ValueError(f"A template named '{clean_title}' already exists.")
+
+        self.template_repo.upsert_builtin_override(builtin_key, clean_title, content_html)
+
+    def reset_builtin_template(self, builtin_key: str) -> bool:
+        """Removes a built-in template override so the factory default is restored."""
+        if builtin_key not in TICKET_SKELETONS:
+            raise ValueError(f"Unknown built-in template: {builtin_key}")
+        return self.template_repo.delete_builtin_override(builtin_key)
+
     def get_skeleton_names(self) -> List[str]:
         """Returns the list of available ticket skeleton template names."""
-        return list(TICKET_SKELETONS.keys())
+        return [t["title"] for t in self.get_builtin_templates()]
 
     def get_skeleton_html(self, name: str) -> str:
         """Returns the HTML for the named template skeleton or custom template."""
-        if name in TICKET_SKELETONS:
-            return TICKET_SKELETONS[name]
-        custom = self.template_repo.get_by_title(name)
+        target = (name or "").strip()
+        if not target:
+            return ""
+        target_lower = target.lower()
+        builtins = self.get_builtin_templates()
+        for bt in builtins:
+            if bt["title"].strip().lower() == target_lower:
+                return bt["content_html"]
+        custom = self.template_repo.get_by_title(target)
         if custom:
             return custom.get("content_html", "")
+        for bt in builtins:
+            if bt["builtin_key"] == target:
+                return bt["content_html"]
         return ""
 
     def get_custom_templates(self) -> List[Dict[str, Any]]:
@@ -434,13 +744,17 @@ class ScratchpadService:
     def add_custom_template(self, title: str, content_html: str) -> int:
         """
         Validates and adds or updates a custom user template.
-        Raises ValueError if title or content is empty.
+        Raises ValueError if title or content is empty, or conflicts with a built-in template.
         """
         clean_title = title.strip()
         if not clean_title:
             raise ValueError("Template title cannot be empty.")
         if not content_html or not content_html.strip():
             raise ValueError("Template content cannot be empty.")
+        clean_lower = clean_title.lower()
+        for bt in self.get_builtin_templates():
+            if bt["title"].strip().lower() == clean_lower:
+                raise ValueError(f"A template named '{clean_title}' already exists.")
         return self.template_repo.create(clean_title, content_html)
 
     def update_custom_template(self, template_id: int, title: str, content_html: str) -> bool:
@@ -453,6 +767,11 @@ class ScratchpadService:
             raise ValueError("Template title cannot be empty.")
         if not content_html or not content_html.strip():
             raise ValueError("Template content cannot be empty.")
+
+        clean_lower = clean_title.lower()
+        for bt in self.get_builtin_templates():
+            if bt["title"].strip().lower() == clean_lower:
+                raise ValueError(f"A template named '{clean_title}' already exists.")
 
         existing = self.template_repo.get_by_title(clean_title)
         if existing and existing.get("id") != template_id:

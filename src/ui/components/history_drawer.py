@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 from src.services.scratchpad_service import ScratchpadService
 from src.services.similar_tickets_service import SimilarTicketMatch
+from src.ui.components.auto_width_combo import AutoWidthComboBox
 from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
 from src.ui.components.neon_scrollbar import install_neon_scrollbars
 
@@ -264,6 +265,13 @@ class HistoryDrawer(QDockWidget):
         self.txt_search.textChanged.connect(self._on_search_changed)
         layout.addWidget(self.txt_search)
 
+        # Compact Taxonomy Tag Filter (Platform + Domain/Subject + legacy alias support)
+        self.combo_tag_filter = AutoWidthComboBox()
+        self.combo_tag_filter.setBaseToolTip("Filter archived tickets by Platform, Domain/Subject, or legacy tag")
+        self.combo_tag_filter.currentIndexChanged.connect(lambda _idx: self.refresh_list())
+        layout.addWidget(self.combo_tag_filter)
+        self.reload_tag_filter()
+
         # List of tickets
         self.list_tickets = QListWidget()
         self.list_tickets.setTextElideMode(Qt.TextElideMode.ElideNone)
@@ -441,13 +449,45 @@ class HistoryDrawer(QDockWidget):
         if card is not None:
             card.set_recap(summary_text, engine)
 
+    def reload_tag_filter(self) -> None:
+        """Populates the compact Platform + Domain/Subject tag filter dropdown."""
+        if not hasattr(self, "combo_tag_filter"):
+            return
+        previous = self.combo_tag_filter.currentData()
+        self.combo_tag_filter.blockSignals(True)
+        self.combo_tag_filter.clear()
+        self.combo_tag_filter.addItem("All Tags", None)
+        try:
+            nodes = self.scratchpad_service.list_taxonomy_nodes(active_only=True)
+        except Exception:
+            nodes = []
+        for axis, prefix in (("platform", "Platform: "), ("domain", "Domain: ")):
+            for node in nodes:
+                if node.get("axis") != axis:
+                    continue
+                slug = str(node.get("slug", ""))
+                label = str(node.get("label", slug))
+                self.combo_tag_filter.addItem(f"{prefix}{label}", slug)
+        restore_idx = self.combo_tag_filter.findData(previous)
+        self.combo_tag_filter.setCurrentIndex(restore_idx if restore_idx >= 0 else 0)
+        self.combo_tag_filter.blockSignals(False)
+        self.combo_tag_filter.recalculate_popup_width()
+        self.combo_tag_filter._sync_tooltip()
+
     def refresh_list(self) -> None:
-        """Fetches archived tickets or runs the current search query."""
+        """Fetches archived tickets or runs the current search query + optional tag filter."""
         query = self.txt_search.text().strip()
+        selected_tag = self.combo_tag_filter.currentData() if hasattr(self, "combo_tag_filter") else None
         if query:
-            tickets = self.scratchpad_service.search_tickets(query, status="archived")
+            tickets = self.scratchpad_service.search_tickets(
+                query,
+                status="archived",
+                taxonomy_slug=selected_tag or None,
+            )
         else:
-            tickets = self.scratchpad_service.get_archived_tickets()
+            tickets = self.scratchpad_service.get_archived_tickets(
+                taxonomy_slug=selected_tag or None,
+            )
 
         self.list_tickets.clear()
         for t in tickets:
@@ -473,8 +513,15 @@ class HistoryDrawer(QDockWidget):
             else:
                 first_line = self.scratchpad_service.format_preview_snippet(t, max_len=60) or "Empty note"
 
-            item.setText(f"{header}\n{time_tag}📅 {date_str}{shot_badge} | {first_line}")
-            item.setToolTip(
+            tag_labels: list[str] = []
+            tid_val = t.get("id")
+            if tid_val is not None:
+                try:
+                    tag_rows = self.scratchpad_service.get_ticket_taxonomy(int(tid_val))
+                    tag_labels = [str(r.get("label", "")).strip() for r in tag_rows if r.get("label")]
+                except Exception:
+                    tag_labels = []
+            tooltip_text = (
                 f"Ticket: #{t_num}\n"
                 f"Client: {client or 'N/A'}\n"
                 f"Title: {title or 'N/A'}\n"
@@ -482,6 +529,10 @@ class HistoryDrawer(QDockWidget):
                 f"Archived: {t.get('archived_at') or t.get('updated_at', 'N/A')}\n"
                 f"Troubleshooting Time: {elapsed}s"
             )
+            if tag_labels:
+                tooltip_text += f"\nTags: {' · '.join(tag_labels)}"
+            item.setText(f"{header}\n{time_tag}📅 {date_str}{shot_badge} | {first_line}")
+            item.setToolTip(tooltip_text)
             item.setData(Qt.UserRole, t.get("id"))
             self.list_tickets.addItem(item)
 

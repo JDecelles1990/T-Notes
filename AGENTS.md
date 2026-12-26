@@ -81,23 +81,7 @@ against the specification; live authentication, tenant execution, executable
 registration and production integration require separate authorization and release
 approval.
 
-# Task: Add Mandatory Detached Window Feature Parity Rule to `AGENTS.md` and `GEMINI.md`
-
-## 0. Mandatory Recon & Boundaries
-Before editing, read `AGENTS.md` and `GEMINI.md` in full so you preserve all existing rules and avoid duplicating parent/global rules.
-
-Strict scope:
-- **Writable root:** `C:\Dev\T-Notes\` ONLY (`AGENTS.md` and `GEMINI.md` only—do NOT modify Python code, tests, `scripts/m365/`, `assets/m365/`, or `docs/contracts/m365/`).
-- **Read-only boundary:** All sibling directories under `C:\Dev\` and live user data (`%APPDATA%\T-Notes\techpad.db`) are strictly read-only for both edits and shell commands.
-- **Keep rules short, scannable, and verifiable:** Do not add generic coding platitudes or duplicate long paragraphs across both files. Put the canonical rule in `AGENTS.md` and add a concise matching pointer/check in `GEMINI.md`.
-
----
-
-## 1. Update `AGENTS.md` (Canonical Parity Rule)
-Add a concise **Detached Window Feature Parity** section (or integrate it directly into the Architecture & Coding Conventions section) containing these exact observable invariants:
-
-```markdown
-## Detached Window Feature Parity (Mandatory)
+## 7. Detached Window Feature Parity (Mandatory)
 
 - **1:1 Implementation Rule:** Every UI control, toolbar/bottom-bar button, editor action, right-click context menu item, workspace page (History, M365 Launcher, Company Directory), dialog trigger, or local keyboard shortcut added or modified in `TechPadMainWindow` (`src/ui/main_window.py`) MUST also be implemented in `DetachedTicketWindow` (`src/ui/detached_window.py`) in the same pass. Prefer shared builder helpers and services over duplicated UI logic.
 - **Visual Parity:** `DetachedTicketWindow` must use the same dark Cyber Neon Aurora theme, frameless custom title bar, Row 1 formatting toolbar, Row 2 secondary toolbar, and bottom status bar (same buttons in the same positions) as Main T-Notes.

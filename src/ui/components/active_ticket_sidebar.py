@@ -24,6 +24,7 @@ from src.core.constants import LOG_BADGES, TICKET_SKELETONS
 from src.ui.components.cyber_popup_chrome import pick_cyber_color
 from src.ui.components.editor import TechPadEditor
 from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
+from src.ui.components.template_menu import build_templates_menu
 
 
 class HoverToolButton(QToolButton):
@@ -43,6 +44,7 @@ class ActiveTicketSidebar(QGroupBox):
     save_requested = Signal(int)                 # Emits scratchpad_id
     status_message_requested = Signal(str, int)  # Emits (message, timeout_ms)
     send_default_email_requested = Signal()      # Emits to open default email client
+    edit_template_requested = Signal(object)     # Emits template ref dict when inline ✏️ is clicked
     close_requested = Signal()                   # Emits when optional corner close button is clicked
 
     _DEFAULT_HEADER_CARD_STYLE = """
@@ -99,6 +101,18 @@ class ActiveTicketSidebar(QGroupBox):
             "border-radius: 3px; padding: 1px 5px;"
         )
         id_client_row.addWidget(self.lbl_ticket_id)
+
+        self.lbl_vip_badge = QLabel("⭐ VIP", self.ticket_header_card)
+        self.lbl_vip_badge.setObjectName("lblSidebarVipBadge")
+        self.lbl_vip_badge.setToolTip("VIP requester on this ticket")
+        self.lbl_vip_badge.setStyleSheet(
+            "font-weight: 700; font-size: 9.5px; color: #fde047; "
+            "background-color: rgba(234, 179, 8, 0.18); "
+            "border: 1px solid rgba(250, 204, 21, 0.65); "
+            "border-radius: 6px; padding: 1px 5px;"
+        )
+        self.lbl_vip_badge.setVisible(False)
+        id_client_row.addWidget(self.lbl_vip_badge)
 
         self.lbl_ticket_client = QLabel("Client: N/A", self.ticket_header_card)
         self.lbl_ticket_client.setStyleSheet("color: #8b949e; font-size: 11px;")
@@ -369,6 +383,7 @@ class ActiveTicketSidebar(QGroupBox):
         if editor is None:
             self._current_ticket_number = ""
             self.lbl_ticket_id.setText("No Ticket")
+            self.lbl_vip_badge.setVisible(False)
             self.lbl_ticket_client.setText("Client: N/A")
             self.lbl_ticket_subject.setText("No active ticket open")
             self.btn_template.setEnabled(False)
@@ -393,10 +408,24 @@ class ActiveTicketSidebar(QGroupBox):
         ticket_ed.setPlaceholderText("Ticket notes...")
         if ticket_ed.document() is editor.document():
             ticket_ed.setDocument(QTextDocument(ticket_ed))
+        win = self.window()
+        if not ticket_ed.property("_ac_dict_wired") and win is not None and hasattr(win, "_on_add_custom_dictionary_term"):
+            ticket_ed.setProperty("_ac_dict_wired", True)
+            ticket_ed.add_custom_dictionary_requested.connect(win._on_add_custom_dictionary_term)
+        if not ticket_ed.property("_sc_ignore_wired") and win is not None and hasattr(win, "_on_spellcheck_word_ignored"):
+            ticket_ed.setProperty("_sc_ignore_wired", True)
+            ticket_ed.spellcheck_word_ignored.connect(win._on_spellcheck_word_ignored)
+        if hasattr(editor, "get_autocomplete_config"):
+            ticket_ed.apply_autocomplete_config(editor.get_autocomplete_config())
+        if hasattr(editor, "_spellcheck_company_provider"):
+            ticket_ed.set_spellcheck_company_provider(editor._spellcheck_company_provider)
+        if hasattr(editor, "get_spellcheck_config"):
+            ticket_ed.apply_spellcheck_config(editor.get_spellcheck_config())
         ticket_ed.apply_synced_html(
             editor.toHtml(),
             scratchpad_id=editor.scratchpad_id,
             in_memory_images=editor.in_memory_images,
+            in_memory_image_edits=getattr(editor, "in_memory_image_edits", None),
         )
         editor.content_modified.connect(self._sync_from_active_editor)
         self._synced_source_editor = editor
@@ -408,8 +437,13 @@ class ActiveTicketSidebar(QGroupBox):
 
     set_active_ticket = bind_ticket
 
-    def refresh_metadata(self, ticket_data: Optional[dict]) -> None:
-        """Updates badge, client, and subject labels without resetting editor text or cursor."""
+    def refresh_metadata(
+        self,
+        ticket_data: Optional[dict],
+        *,
+        is_vip_requester: Optional[bool] = None,
+    ) -> None:
+        """Updates badge, VIP pill, client, and subject labels without resetting editor text or cursor."""
         ticket = ticket_data or {}
         t_num = ticket.get("ticket_number", "")
         self._current_ticket_number = t_num
@@ -419,6 +453,18 @@ class ActiveTicketSidebar(QGroupBox):
         self.lbl_ticket_id.setText(f"#{t_num}" if t_num else "Ticket")
         self.lbl_ticket_client.setText(f"Client: {client}")
         self.lbl_ticket_subject.setText(f"Subject: {title}")
+
+        vip_flag = is_vip_requester
+        if vip_flag is None:
+            tid = ticket.get("id")
+            if tid and self.scratchpad_service is not None and hasattr(self.scratchpad_service, "is_ticket_vip_requester"):
+                try:
+                    vip_flag = bool(self.scratchpad_service.is_ticket_vip_requester(int(tid)))
+                except Exception:
+                    vip_flag = False
+            else:
+                vip_flag = bool(ticket.get("is_vip_requester", False))
+        self.lbl_vip_badge.setVisible(bool(vip_flag))
 
     def unbind_ticket(self) -> None:
         """Detaches safely without mutating or destroying the source editor's QTextDocument."""
@@ -454,6 +500,7 @@ class ActiveTicketSidebar(QGroupBox):
                 self._active_editor.toHtml(),
                 scratchpad_id=scratchpad_id,
                 in_memory_images=self._active_editor.in_memory_images,
+                in_memory_image_edits=getattr(self._active_editor, "in_memory_image_edits", None),
             )
         finally:
             self._syncing_active_editor = False
@@ -471,6 +518,7 @@ class ActiveTicketSidebar(QGroupBox):
                     self._ticket_editor.toHtml(),
                     scratchpad_id=scratchpad_id,
                     in_memory_images=self._ticket_editor.in_memory_images,
+                    in_memory_image_edits=getattr(self._ticket_editor, "in_memory_image_edits", None),
                 )
             finally:
                 self._syncing_active_editor = False
@@ -606,21 +654,22 @@ class ActiveTicketSidebar(QGroupBox):
                 ed.textCursor().insertHtml(snippet)
         ed.setFocus()
 
-    def update_templates_menu(self, custom_templates: Optional[list] = None) -> None:
-        """Updates the sidebar template menu with built-in and custom templates."""
+    def update_templates_menu(
+        self,
+        custom_templates: Optional[list] = None,
+        builtin_templates: Optional[list] = None,
+    ) -> None:
+        """Updates the sidebar template menu with built-in and custom templates, Edit buttons, and previews."""
         if not hasattr(self, "btn_template"):
             return
-        template_menu = IridescentGlassMenu(parent=self.btn_template)
-        for name in TICKET_SKELETONS.keys():
-            act = template_menu.addAction(name)
-            act.triggered.connect(lambda checked=False, n=name: self._insert_template(n))
-        if custom_templates:
-            template_menu.addSeparator()
-            for item in custom_templates:
-                title = item.get("title", "") if isinstance(item, dict) else str(item)
-                if title:
-                    act = template_menu.addAction(title)
-                    act.triggered.connect(lambda checked=False, t=title: self._insert_template(t))
+        template_menu = build_templates_menu(
+            self.btn_template,
+            builtin_templates=builtin_templates,
+            custom_templates=custom_templates,
+            on_insert=self._insert_template,
+            on_edit=self.edit_template_requested.emit,
+            on_add_new=None,
+        )
         self.btn_template.setMenu(template_menu)
 
     def _copy_formatted_note(self) -> None:

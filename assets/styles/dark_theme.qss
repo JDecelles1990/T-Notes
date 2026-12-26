@@ -284,6 +284,14 @@ QComboBox::drop-down {
     width: 22px;
 }
 
+QComboBox QLineEdit {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px 2px;
+    margin: 0px;
+}
+
 QComboBox QAbstractItemView {
     background-color: rgba(18, 26, 45, 0.96);
     color: #e2e8f0;

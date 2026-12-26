@@ -9,9 +9,9 @@ Entry: clean `main`, `ef847af18572ce5b82b0dd263b75658efe1caacd`. Read root AGENT
 GEMINI.md revision 2, official contract/release/schema package, compatibility records,
 offline engine checkpoint, scripts README, launcher/catalog and Notes architecture.
 The official v0.3.0 release record still says **RELEASE CANDIDATE — INDEPENDENT REVIEW
-REQUIRED**, without effective implementation approval. Catalog and provisional
-engine remain pinned to `0.3.0-proposed.1`. Neither files nor passing tests approve
-these boundaries. No contract, engine or PowerShell operation is modified here.
+REQUIRED**, without effective implementation approval. Catalog, review pins, and
+all 25 operation manifests now target `0.3.0`. Neither files nor passing tests
+approve these boundaries. No contract, engine or PowerShell operation is modified here.
 
 | Phase | Delivered | Remaining gate |
 |---|---|---|
@@ -141,9 +141,10 @@ the panel. F7Hub is not modified.
 1. Obtain effective independent contract approval bound to source revision and
    exact raw hashes for all seven schemas, ABI and release artifacts. Candidate
    inventory hashes alone are not an approval record.
-2. Migrate catalog root/version and review pins from `0.3.0-proposed.1` to official
-   `docs/contracts/m365/` and `0.3.0`, with manifest/fixture compatibility tests and
-   explicit old-version rejection. Preserve historical evidence.
+2. ~~Migrate catalog root/version and review pins from `0.3.0-proposed.1` to official
+   `docs/contracts/m365/` and `0.3.0`~~ *(completed for catalog, pins, and all 25
+   operation manifests; keep manifest/fixture compatibility tests and explicit
+   old-version rejection verified).*
 3. Migrate engine schema IDs, descriptors, contexts, trust anchors and dependency
    pins together. Rerun ABI/binding/trust/cancellation/native process cleanup/result
    tests and obtain independent execution-engine approval.

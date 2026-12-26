@@ -576,6 +576,24 @@ class M365CompanyRepository:
                 """
             ).fetchall()
             preserved = {r["company_id"]: r for r in existing_rows}
+            has_contacts = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'company_contacts';"
+                ).fetchone()
+                is not None
+            )
+            saved_contacts = (
+                conn.execute(
+                    """
+                    SELECT id, company_id, full_name, email, phone, job_title, notes,
+                           roles_json, created_at, updated_at
+                    FROM company_contacts
+                    """
+                ).fetchall()
+                if has_contacts
+                else []
+            )
+            surviving_ids = {c["company_id"] for c in companies_data}
             conn.execute("DELETE FROM m365_administrators")
             conn.execute("DELETE FROM m365_companies")
             for company_data in companies_data:
@@ -632,6 +650,34 @@ class M365CompanyRepository:
                             )
                             for a in admins
                         ],
+                    )
+            if has_contacts and saved_contacts:
+                to_restore = [
+                    (
+                        c["id"],
+                        c["company_id"],
+                        c["full_name"],
+                        c["email"],
+                        c["phone"],
+                        c["job_title"],
+                        c["notes"],
+                        c["roles_json"],
+                        c["created_at"],
+                        c["updated_at"],
+                    )
+                    for c in saved_contacts
+                    if c["company_id"] in surviving_ids
+                ]
+                if to_restore:
+                    conn.executemany(
+                        """
+                        INSERT INTO company_contacts (
+                            id, company_id, full_name, email, phone, job_title, notes,
+                            roles_json, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        to_restore,
                     )
         return new_rev
 

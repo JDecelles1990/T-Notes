@@ -111,6 +111,12 @@ class ImageService:
             data = self.repo.get_image_by_name(image_name)
         return data
 
+    def get_image_edit_state(self, scratchpad_id: int, image_name: str) -> Optional[dict[str, Any]]:
+        """Fetches stored baked bytes plus lazy original_image_data and edit_state_json."""
+        if not self.repo or not hasattr(self.repo, "get_image_edit_state"):
+            return None
+        return self.repo.get_image_edit_state(scratchpad_id, image_name)
+
     def load_scratchpad_images_into_document(
         self,
         scratchpad_id: int,

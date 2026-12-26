@@ -11,7 +11,7 @@ from typing import Any
 import urllib.error
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
 from src.core.ollama_actions import (
     DEFAULT_OLLAMA_CHAT_MODEL,
@@ -548,3 +548,131 @@ def test_prompt5_layer_integrity_zero_sqlite_or_raw_sql():
                 assert not raw_sql_re.search(node.value), (
                     f"Forbidden raw SQL string in {path}: {node.value!r}"
                 )
+
+
+def test_edit_ticket_dialog_layout_no_duplicate_title_no_clipping_and_detached_parity(
+    tmp_path, qapp, monkeypatch
+):
+    """Verifies single title bar header, aligned suggest buttons, unclipped swatches and triage checkbox on Main and Detached."""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QLabel
+    from src.core.ollama_actions import TicketMetadataSuggestion
+
+    scratch, img, session_service, _company_service = _build_services(tmp_path)
+    main_win = TechPadMainWindow(
+        scratch,
+        img,
+        session_service,
+    )
+    main_win.company_service.create_company("Cie1", shortcode="C1", language="FR-CA")
+    try:
+        main_ed = main_win._get_active_editor()
+        assert main_ed is not None
+        t1_id = main_ed.scratchpad_id
+        scratch.update_metadata(t1_id, "INC-501", "Cie1", "Image Editor enhancements")
+        main_ed.setPlainText("Urgent P1 outage affecting Cie1.")
+        qapp.processEvents()
+        def _assert_dialog_layout(dlg: EditTicketDialog) -> None:
+            # 1. No duplicate body header label ("Edit Ticket Metadata" only in window title bar)
+            assert dlg.findChild(QLabel, "HeaderTitle") is None
+            assert "Edit Ticket Metadata" in dlg.windowTitle()
+
+            # 2. Compact dialog bounds
+            assert dlg.sizeHint().height() <= 680, f"Too tall: {dlg.sizeHint().height()}px"
+            assert dlg.sizeHint().width() <= 1240, f"Too wide: {dlg.sizeHint().width()}px"
+
+            # 3. Distinct suggestion buttons in their respective columns
+            left_col = dlg.findChild(QWidget, "editTicketLeftCol")
+            assert left_col is not None
+            assert dlg.btn_suggest_metadata.text() == "✨ AI Suggest Details"
+            assert left_col.isAncestorOf(dlg.btn_suggest_metadata)
+            assert dlg.btn_suggest_tags.text() == "✦ Suggest Tags"
+            assert not left_col.isAncestorOf(dlg.btn_suggest_tags)
+
+            # 4. All 12 Tab Color swatches + custom color picker fit inside left_col without clipping
+            assert len(dlg.color_swatch_buttons) == 12
+            last_sw = dlg.color_swatch_buttons[-1]
+            sw_right = last_sw.mapTo(left_col, last_sw.rect().topRight()).x()
+            picker_right = dlg.btn_custom_tab_color.mapTo(
+                left_col, dlg.btn_custom_tab_color.rect().topRight()
+            ).x()
+            assert sw_right <= left_col.width(), (
+                f"Last swatch clipped: {sw_right} > {left_col.width()}"
+            )
+            assert picker_right <= left_col.width(), (
+                f"Custom color picker clipped: {picker_right} > {left_col.width()}"
+            )
+
+            # 5. Triage badge checkbox sits on its own full-width row below Apply Suggestion
+            dlg._on_suggest_metadata_finished(
+                dlg._suggest_request_id,
+                TicketMetadataSuggestion(
+                    company_name="Cie1",
+                    subject="Image Editor enhancements",
+                    triage_pill="P1",
+                    missing_info_hint="",
+                ),
+            )
+            dlg.btn_apply_suggestion.click()
+            qapp.processEvents()
+            assert dlg.chk_insert_triage_pill.isVisible() is True
+            assert dlg.chk_insert_triage_pill.text() == "Insert [P1] triage badge into note on Save"
+            btn_bottom = dlg.btn_apply_suggestion.mapTo(
+                dlg.suggestion_strip, dlg.btn_apply_suggestion.rect().bottomLeft()
+            ).y()
+            chk_top = dlg.chk_insert_triage_pill.mapTo(
+                dlg.suggestion_strip, dlg.chk_insert_triage_pill.rect().topLeft()
+            ).y()
+            assert chk_top >= btn_bottom, (
+                f"Checkbox should be on row below Apply Suggestion ({chk_top} < {btn_bottom})"
+            )
+            assert dlg.chk_insert_triage_pill.sizeHint().width() <= dlg.suggestion_strip.width(), (
+                f"Checkbox text clipped: {dlg.chk_insert_triage_pill.sizeHint().width()} > "
+                f"{dlg.suggestion_strip.width()}"
+            )
+
+        # Verify on Main T-Notes EditTicketDialog
+        main_idx = next(
+            i
+            for i in range(main_win.tab_widget.count())
+            if main_win.tab_widget.get_scratchpad_id_at(i) == t1_id
+        )
+        main_checked: list[bool] = []
+
+        def _check_main() -> None:
+            modal = QApplication.activeModalWidget()
+            assert isinstance(modal, EditTicketDialog)
+            _assert_dialog_layout(modal)
+            main_checked.append(True)
+            modal.reject()
+
+        QTimer.singleShot(30, _check_main)
+        main_win._edit_tab_metadata(main_win.tab_widget, main_idx)
+        qapp.processEvents()
+        assert main_checked == [True]
+
+        # Verify 1:1 parity on DetachedTicketWindow EditTicketDialog
+        detached = main_win.detach_active_ticket(t1_id)
+        assert detached is not None
+        qapp.processEvents()
+        det_checked: list[bool] = []
+
+        def _check_detached() -> None:
+            modal = QApplication.activeModalWidget()
+            assert isinstance(modal, EditTicketDialog)
+            assert modal.parent() is detached
+            _assert_dialog_layout(modal)
+            det_checked.append(True)
+            modal.reject()
+
+        QTimer.singleShot(30, _check_detached)
+        detached._edit_tab_metadata(detached.tab_widget, 0)
+        qapp.processEvents()
+        assert det_checked == [True]
+    finally:
+        try:
+            if getattr(main_win, "_detached_window", None) is not None:
+                main_win._detached_window.close()
+            main_win.quit_application()
+        except Exception:
+            pass

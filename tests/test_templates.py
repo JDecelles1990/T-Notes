@@ -536,3 +536,262 @@ def test_main_window_modify_and_delete_template(qapp, services, monkeypatch):
             main_window.quit_application()
         except Exception:
             pass
+
+
+def test_builtin_template_override_repository_and_service(services):
+    """Tests editing, resolving, validating, and resetting built-in template overrides."""
+    scratch_service, _, template_repo = services
+
+    # Defaults start uncustomized and custom_templates remains empty
+    builtins = scratch_service.get_builtin_templates()
+    assert len(builtins) == 3
+    assert [b["builtin_key"] for b in builtins] == [
+        "Standard Incident Triage",
+        "Quick Triage / Quick Fix",
+        "Maintenance & Change Plan",
+    ]
+    assert all(b["is_builtin"] is True and b["is_customized"] is False for b in builtins)
+    assert scratch_service.get_custom_templates() == []
+
+    # Save override with renamed title and custom HTML
+    scratch_service.save_builtin_template_override(
+        "Standard Incident Triage",
+        "Custom Incident Triage",
+        "<h3>Updated Heading</h3><p>Check MFA &amp; Conditional Access</p>",
+    )
+
+    # Custom templates table must stay untouched
+    assert scratch_service.get_custom_templates() == []
+    assert len(template_repo.get_all()) == 0
+
+    # Built-in list reflects override
+    updated_builtins = scratch_service.get_builtin_templates()
+    first = updated_builtins[0]
+    assert first["builtin_key"] == "Standard Incident Triage"
+    assert first["title"] == "Custom Incident Triage"
+    assert first["is_customized"] is True
+    assert "Updated Heading" in first["content_html"]
+
+    # Resolution works by both renamed title and original canonical key
+    assert "Updated Heading" in scratch_service.get_skeleton_html("Custom Incident Triage")
+    assert "Updated Heading" in scratch_service.get_skeleton_html("Standard Incident Triage")
+    assert scratch_service.get_skeleton_names()[0] == "Custom Incident Triage"
+
+    # Conflict validation across built-in and custom templates
+    with pytest.raises(ValueError, match="already exists"):
+        scratch_service.save_builtin_template_override(
+            "Quick Triage / Quick Fix",
+            "Custom Incident Triage",
+            "<p>Conflict</p>",
+        )
+    with pytest.raises(ValueError, match="already exists"):
+        scratch_service.add_custom_template("Custom Incident Triage", "<p>Conflict</p>")
+
+    custom_id = scratch_service.add_custom_template("VPN Escalation", "<p>Escalate</p>")
+    with pytest.raises(ValueError, match="already exists"):
+        scratch_service.save_builtin_template_override(
+            "Quick Triage / Quick Fix",
+            "vpn escalation",
+            "<p>Conflict</p>",
+        )
+    with pytest.raises(ValueError, match="already exists"):
+        scratch_service.update_custom_template(custom_id, "Custom Incident Triage", "<p>Conflict</p>")
+
+    # Reset restores default title and HTML
+    assert scratch_service.reset_builtin_template("Standard Incident Triage") is True
+    restored = scratch_service.get_builtin_templates()[0]
+    assert restored["title"] == "Standard Incident Triage"
+    assert restored["is_customized"] is False
+    assert "ISSUE DESCRIPTION" in restored["content_html"]
+
+
+def test_add_template_dialog_builtin_edit_image_roundtrip_and_reset(qapp, services, monkeypatch):
+    """Tests editing a built-in template with an embedded image and resetting to default."""
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+
+    scratch_service, img_service, _ = services
+    builtin_key = "Quick Triage / Quick Fix"
+
+    dialog = AddTemplateDialog(
+        image_service=img_service,
+        scratchpad_service=scratch_service,
+        initial_builtin_key=builtin_key,
+    )
+    assert dialog.get_action_mode() == "update_builtin"
+    assert dialog.get_target_builtin_key() == builtin_key
+    assert dialog.btn_delete.isHidden() is True
+    assert dialog.btn_reset_default.isHidden() is False
+    assert dialog.txt_title.text() == builtin_key
+    assert "Ticket Subject" in dialog.editor.toPlainText()
+
+    # Edit title, content, and embed an image
+    dialog.txt_title.setText("Quick Fix Pro")
+    cursor = dialog.editor.textCursor()
+    cursor.movePosition(QTextCursor.MoveOperation.End)
+    dialog.editor.setTextCursor(cursor)
+    test_img = QImage(16, 16, QImage.Format_RGB32)
+    test_img.fill(QColor("#22d3ee"))
+    dialog.editor.insert_image(test_img)
+
+    dialog._on_save_clicked()
+    assert dialog.result() == QDialog.Accepted
+    assert dialog.was_saved_internally() is True
+    assert dialog.was_modified() is True
+
+    # Reopen on same built-in key -> unpacked image must round-trip
+    dialog2 = AddTemplateDialog(
+        image_service=img_service,
+        scratchpad_service=scratch_service,
+        initial_builtin_key=builtin_key,
+    )
+    assert dialog2.txt_title.text() == "Quick Fix Pro"
+    assert "Edited" in dialog2.lbl_mode_badge.text()
+    assert len(dialog2.editor.in_memory_images) == 1
+    assert "data:image/jpeg;base64," in dialog2.editor.get_self_contained_html()
+
+    # Reset back to default
+    dialog2._on_reset_default_clicked()
+    assert dialog2.get_action_mode() == "reset_builtin"
+    assert dialog2.txt_title.text() == builtin_key
+    assert dialog2.get_target_builtin_key() == builtin_key
+    assert scratch_service.get_builtin_templates()[1]["is_customized"] is False
+
+
+def test_template_menu_edit_buttons_and_hover_thumbnail_preview(qapp, services):
+    """Verifies inline ✏️ buttons, escaped ampersand text, and hover thumbnail previews."""
+    scratch_service, _, _ = services
+    scratch_service.add_custom_template("Firewall Check", "<h3>Firewall Audit</h3><p>Check WAN rules.</p>")
+
+    toolbar = TechPadToolBar()
+    toolbar.update_templates_menu(
+        scratch_service.get_custom_templates(),
+        builtin_templates=scratch_service.get_builtin_templates(),
+    )
+
+    menu = toolbar.btn_skeleton.menu()
+    rows = menu.get_row_widgets()
+    assert len(rows) == 4  # 3 built-in + 1 custom
+
+    # '&' must be escaped on QPushButton label while action.text() keeps the real name
+    maint_row = menu.get_row_widget("Maintenance & Change Plan")
+    assert maint_row is not None
+    assert maint_row.btn_insert.text() == "Maintenance && Change Plan"
+    assert maint_row.btn_edit is not None
+    assert maint_row.btn_insert.toolTip() == ""
+    assert any(a.text() == "Maintenance & Change Plan" for a in menu.actions())
+
+    # Clicking ✏️ emits edit_template_requested WITHOUT emitting skeleton_selected
+    selected = []
+    edited = []
+    toolbar.skeleton_selected.connect(selected.append)
+    toolbar.edit_template_requested.connect(edited.append)
+
+    maint_row.btn_edit.click()
+    assert selected == []
+    assert len(edited) == 1
+    assert edited[0] == {
+        "is_builtin": True,
+        "builtin_key": "Maintenance & Change Plan",
+        "template_id": None,
+        "title": "Maintenance & Change Plan",
+    }
+
+    # Hovering a row shows the translucent thumbnail preview with rendered QPixmap
+    menu.show()
+    qapp.processEvents()
+    try:
+        triage_row = menu.get_row_widget("Standard Incident Triage")
+        assert triage_row is not None
+        menu.notify_row_hovered(triage_row)
+        qapp.processEvents()
+
+        popup = menu.preview_popup
+        assert popup.isVisible() is True
+        assert popup.current_title == "Standard Incident Triage"
+        assert popup.current_badge == "Built-in"
+        assert "ISSUE DESCRIPTION" in popup.preview_plain_text
+        assert not popup.thumbnail_pixmap.isNull()
+        assert popup.thumbnail_pixmap.width() > 100
+
+        # Hovering a custom template switches preview badge to Custom
+        fw_row = menu.get_row_widget("Firewall Check")
+        assert fw_row is not None
+        menu.notify_row_hovered(fw_row)
+        qapp.processEvents()
+        assert popup.current_title == "Firewall Check"
+        assert popup.current_badge == "Custom"
+        assert "Firewall Audit" in popup.preview_plain_text
+    finally:
+        menu.hide()
+        qapp.processEvents()
+
+    assert menu.preview_popup.isVisible() is False
+
+
+def test_detached_window_template_edit_and_preview_parity(qapp, services, monkeypatch):
+    """DetachedTicketWindow shares inline Edit buttons, previews, and live sync with Main T-Notes."""
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
+
+    scratch_service, img_service, template_repo = services
+    session_repo = SessionRepository(template_repo.db)
+    session_service = SessionService(session_repo, scratch_service)
+
+    main_window = TechPadMainWindow(
+        scratchpad_service=scratch_service,
+        image_service=img_service,
+        session_service=session_service,
+    )
+    try:
+        tid = main_window.tab_widget.get_scratchpad_id_at(0)
+        detached = main_window.detach_active_ticket(tid)
+        assert detached is not None
+        qapp.processEvents()
+
+        main_menu = main_window.toolbar.btn_skeleton.menu()
+        det_menu = detached.toolbar.btn_skeleton.menu()
+        assert len(main_menu.get_row_widgets()) == 3
+        assert len(det_menu.get_row_widgets()) == 3
+
+        # Trigger Edit on "Standard Incident Triage" from DetachedTicketWindow
+        captured_builtin_keys = []
+
+        def mock_edit_exec(dialog_self):
+            captured_builtin_keys.append(dialog_self.get_target_builtin_key())
+            dialog_self.txt_title.setText("Incident Triage v2")
+            dialog_self.editor.setHtml("<p><strong>Detached Updated Template</strong></p>")
+            dialog_self._on_save_clicked()
+            return QDialog.Accepted
+
+        monkeypatch.setattr(AddTemplateDialog, "exec", mock_edit_exec)
+
+        det_row = det_menu.get_row_widget("Standard Incident Triage")
+        assert det_row is not None and det_row.btn_edit is not None
+        det_row.btn_edit.click()
+        qapp.processEvents()
+
+        assert captured_builtin_keys == ["Standard Incident Triage"]
+
+        # Both Main and Detached menus immediately reflect the renamed built-in template
+        main_updated_row = main_window.toolbar.btn_skeleton.menu().get_row_widget("Incident Triage v2")
+        det_updated_row = detached.toolbar.btn_skeleton.menu().get_row_widget("Incident Triage v2")
+        assert main_updated_row is not None
+        assert det_updated_row is not None
+        assert main_updated_row.item["is_customized"] is True
+        assert det_updated_row.item["is_customized"] is True
+
+        # Clicking the renamed built-in template in Detached inserts the edited content
+        det_editor = detached.get_active_editor()
+        assert det_editor is not None
+        det_updated_row.btn_insert.click()
+        qapp.processEvents()
+        assert "Detached Updated Template" in det_editor.toPlainText()
+    finally:
+        try:
+            if getattr(main_window, "_detached_window", None) is not None:
+                main_window._detached_window.close()
+            main_window.quit_application()
+        except Exception:
+            pass

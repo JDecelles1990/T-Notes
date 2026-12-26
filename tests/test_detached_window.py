@@ -550,6 +550,7 @@ def test_detached_modules_contain_no_sqlite3_or_raw_sql():
         "src/core/m365_execution_guard.py",
         "src/core/global_shortcuts.py",
         "src/ui/detached_window.py",
+        "src/ui/components/template_menu.py",
         "src/ui/components/window_chrome.py",
         "src/ui/components/custom_title_bar.py",
         "src/ui/main_window.py",
@@ -564,3 +565,135 @@ def test_detached_modules_contain_no_sqlite3_or_raw_sql():
                 assert node.module != "sqlite3", f"sqlite3 imported in {rel_path}"
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 assert not raw_sql_re.search(node.value), f"Raw SQL string in {rel_path}: {node.value[:80]!r}"
+
+
+def test_detached_shortcut_parity_and_no_alt_f8_collision(isolated_main_window, qapp):
+    from PySide6.QtGui import QShortcut
+
+    mw, _scratch_service, _session_service = isolated_main_window
+    mw.show()
+    mw.create_new_tab()
+    qapp.processEvents()
+    detached = mw.detach_active_ticket()
+    assert detached is not None
+    detached.show()
+    detached.raise_()
+    detached.activateWindow()
+    QTest.qWait(50)
+    ed = detached.get_active_editor()
+    assert ed is not None
+    ed.setFocus()
+    qapp.processEvents()
+
+    # WindowShortcut parity for Ctrl+, and Ctrl+K on DetachedTicketWindow
+    det_shortcuts = {
+        sc.key().toString(): sc.context()
+        for sc in detached.findChildren(QShortcut)
+        if sc.isEnabled()
+    }
+    assert det_shortcuts.get("Ctrl+,") == Qt.ShortcutContext.WindowShortcut
+    assert det_shortcuts.get("Ctrl+K") == Qt.ShortcutContext.WindowShortcut
+    assert mw.workspace_shortcut.context() == Qt.ShortcutContext.WindowShortcut
+
+    # Pressing Alt+F8 inside Detached toggles Detached M365 with zero ambiguous collisions
+    ambiguous = []
+    for sc in mw.findChildren(QShortcut) + detached.findChildren(QShortcut):
+        sc.activatedAmbiguously.connect(lambda k=sc.key().toString(): ambiguous.append(k))
+    QTest.keyClick(ed, Qt.Key_F8, Qt.AltModifier)
+    qapp.processEvents()
+    assert ambiguous == []
+    assert detached.is_m365_workspace is True
+    assert mw.is_m365_workspace is False
+
+    detached.show_notes_workspace()
+    qapp.processEvents()
+    assert detached.is_m365_workspace is False
+
+
+def test_detached_toolbar_responsive_fit_narrow_and_wide(isolated_main_window, qapp):
+    mw, _scratch_service, _session_service = isolated_main_window
+    mw.show()
+    mw.create_new_tab()
+    qapp.processEvents()
+    detached = mw.detach_active_ticket()
+    assert detached is not None
+    detached.show()
+    qapp.processEvents()
+
+    for width in (700, 800):
+        detached.resize(width, 750)
+        qapp.processEvents()
+        for tb in (detached.toolbar, detached.toolbar.secondary_toolbar):
+            for act in tb.actions():
+                if not act.isVisible() or act.isSeparator():
+                    continue
+                wg = tb.widgetForAction(act)
+                assert wg is not None and wg.isVisible(), (width, act.text())
+                assert tb.rect().contains(wg.geometry()), (width, wg.geometry(), tb.rect())
+        assert detached.toolbar.btn_row2_more.isVisible() is True
+
+    detached.resize(1100, 750)
+    qapp.processEvents()
+    assert detached.toolbar.btn_row2_more.isVisible() is False
+    assert detached.toolbar.btn_pii_scrubber.isVisible() is True
+
+
+def test_detached_duplicate_and_split_pane_menu_parity(isolated_main_window, qapp, monkeypatch):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QImage
+    from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
+
+    mw, _scratch_service, _session_service = isolated_main_window
+    mw.show()
+    mw.create_new_tab()
+    qapp.processEvents()
+    detached = mw.detach_active_ticket()
+    assert detached is not None
+    orig_ed = detached.get_active_editor()
+    assert orig_ed is not None
+    orig_id = orig_ed.scratchpad_id
+    orig_ed.insertPlainText("Detached duplicate payload")
+    img = QImage(16, 16, QImage.Format_RGB32)
+    img.fill(0x224466)
+    orig_ed.insert_embedded_image(img)
+    mw._execute_save(orig_id)
+    orig_images = mw.image_service.repo.get_images_for_scratchpad(orig_id)
+    assert orig_images
+
+    # Capture context menu actions without blocking on exec()
+    captured_actions = []
+
+    def fake_exec(self, _pos):
+        captured_actions.extend(a.text() for a in self.actions() if a.text())
+        return None
+
+    monkeypatch.setattr(IridescentGlassMenu, "exec", fake_exec)
+    detached._on_detached_tab_context_menu(detached.tab_widget, 0, QPoint(0, 0))
+    assert any("Duplicate Ticket Note" in t for t in captured_actions)
+    assert any("Split Sidebar" in t or "Split Pane" in t for t in captured_actions)
+
+    # Duplicate into Detached Left and confirm images & single-owner placement
+    new_ticket = mw._duplicate_detached_editor(orig_ed, pane_slot=DETACHED_LEFT)
+    assert new_ticket is not None
+    new_id = new_ticket["id"]
+    assert new_id in detached.get_detached_left_ids()
+    assert mw.placement_manager.get_slot(new_id) == DETACHED_LEFT
+    assert mw.image_service.repo.get_images_for_scratchpad(new_id) == orig_images
+
+    # Context menu now offers "Move to Split Pane (Left)" since Detached Left has > 1 tab
+    captured_actions.clear()
+    detached._on_detached_tab_context_menu(detached.tab_widget, 0, QPoint(0, 0))
+    assert any("Move to Split Pane (Left)" in t for t in captured_actions)
+
+    # Move duplicated ticket to Detached Split and back to Detached Left
+    assert detached._move_tab_between_detached_panes(detached.tab_widget, detached.tab_widget.count() - 1) is True
+    assert new_id in detached.get_detached_split_ids()
+    assert mw.placement_manager.get_slot(new_id) == DETACHED_SPLIT
+
+    captured_actions.clear()
+    detached._on_detached_tab_context_menu(detached.secondary_tab_widget, 0, QPoint(0, 0))
+    assert any("Move to Right Pane" in t for t in captured_actions)
+
+    assert detached._move_tab_between_detached_panes(detached.secondary_tab_widget, 0) is True
+    assert new_id in detached.get_detached_left_ids()
+    assert mw.placement_manager.get_slot(new_id) == DETACHED_LEFT

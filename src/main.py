@@ -131,15 +131,15 @@ def _run_smoke_self_test(
     persist_taxonomy_assignments(conn, tid, assignments, replace_existing=True)
     saved_tax = get_ticket_taxonomy(conn, tid)
     saved_slugs = [str(r["slug"]) for r in saved_tax]
-    if "domain.m365.exchange" not in saved_slugs:
-        raise RuntimeError(f"Expected domain.m365.exchange tag, got {saved_slugs}")
+    if "02_M365_Email_Collab::outlook-exchange-mail-flow" not in saved_slugs:
+        raise RuntimeError(f"Expected 02_M365_Email_Collab::outlook-exchange-mail-flow tag, got {saved_slugs}")
 
     # 3. FTS5 diacritic-insensitive + taxonomy-filtered search
     hits, total = search_history(
         conn,
         "boite partagee",
         client="Clinique Saint-Laurent",
-        taxonomy_slugs=["domain.m365.exchange"],
+        taxonomy_slugs=["02_M365_Email_Collab::outlook-exchange-mail-flow"],
     )
     if total != 1 or hits[0].ticket_number != "SMOKE-1001":
         raise RuntimeError(f"FTS5 history search failed: total={total}, hits={hits}")

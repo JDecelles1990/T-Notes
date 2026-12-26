@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
     QApplication,
+    QCheckBox,
     QColorDialog,
     QComboBox,
     QDialog,
@@ -58,8 +59,13 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QStyle,
+    QStyleOption,
     QStyleOptionButton,
+    QStyleOptionComboBox,
+    QStyleOptionFrame,
+    QStyleOptionGroupBox,
     QTabWidget,
     QTextEdit,
     QToolButton,
@@ -124,6 +130,13 @@ QComboBox::drop-down {
     border: none;
     width: 22px;
     background: transparent;
+}
+QComboBox QLineEdit {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px 2px;
+    margin: 0px;
 }
 QComboBox QAbstractItemView {
     background-color: #0b0f26;
@@ -457,6 +470,91 @@ class PopupFramelessResizeFilter(QObject):
         self._window.setGeometry(geom)
 
 
+_LIGHT_GRADIENT_TEXT_STOPS: tuple[str, ...] = (
+    "#db2777",
+    "#ea580c",
+    "#059669",
+    "#0284c7",
+    "#4f46e5",
+    "#7c3aed",
+    "#c026d3",
+)
+
+
+def _sample_light_text_stop(phase: float) -> QColor:
+    n = len(_LIGHT_GRADIENT_TEXT_STOPS)
+    pos = (phase % 1.0) * n
+    idx = int(pos) % n
+    frac = pos - int(pos)
+    c1 = QColor(_LIGHT_GRADIENT_TEXT_STOPS[idx])
+    c2 = QColor(_LIGHT_GRADIENT_TEXT_STOPS[(idx + 1) % n])
+    return QColor(
+        int(c1.red() + (c2.red() - c1.red()) * frac),
+        int(c1.green() + (c2.green() - c1.green()) * frac),
+        int(c1.blue() + (c2.blue() - c1.blue()) * frac),
+        255,
+    )
+
+
+def _build_animated_text_gradient(
+    rect: QRectF,
+    phase: float,
+    *,
+    theme_mode: str = "dark",
+    alpha: int = 255,
+) -> QLinearGradient:
+    """Builds a smooth horizontal animated gradient brush for text painting."""
+    is_light = str(theme_mode).strip().lower() == "light"
+    span_w = max(140.0, rect.width())
+    grad = QLinearGradient(rect.left(), rect.top(), rect.left() + span_w, rect.top() + rect.height() * 0.35)
+    steps = 6
+    a = max(0, min(255, int(alpha)))
+    for i in range(steps + 1):
+        t = i / float(steps)
+        if is_light:
+            col = _sample_light_text_stop(phase + t * 0.88)
+            col.setAlpha(a)
+            grad.setColorAt(t, col)
+        else:
+            col = sample_chromodynamic_color(phase + t * 0.88, 255)
+            bright = QColor(
+                min(255, int(col.red() * 0.84 + 42)),
+                min(255, int(col.green() * 0.84 + 42)),
+                min(255, int(col.blue() * 0.84 + 42)),
+                a,
+            )
+            grad.setColorAt(t, bright)
+    return grad
+
+
+def _paint_animated_gradient_text(
+    painter: QPainter,
+    rect: QRectF,
+    text: str,
+    phase: float,
+    flags: int,
+    *,
+    theme_mode: str = "dark",
+    enabled: bool = True,
+    shadow: bool = True,
+    alpha: int = 255,
+) -> None:
+    """Draws *text* inside *rect* with an animated color gradient (muted when disabled)."""
+    if not text:
+        return
+    is_light = str(theme_mode).strip().lower() == "light"
+    if not enabled:
+        painter.setPen(QColor("#94a3b8" if is_light else "#64748b"))
+        painter.drawText(rect, flags, text)
+        return
+    if shadow and not is_light:
+        painter.setPen(QColor(4, 6, 20, min(210, int(alpha * 0.85))))
+        painter.drawText(rect.translated(1.0, 1.1), flags, text)
+    grad = _build_animated_text_gradient(rect, phase, theme_mode=theme_mode, alpha=alpha)
+    painter.setPen(QPen(QBrush(grad), 1.0))
+    painter.drawText(rect, flags, text)
+
+
 class CyberAnimatedTextGradientEffect(QObject):
     """Renders flowing animated rainbow prism gradient text on a QLabel without altering .text()."""
 
@@ -466,13 +564,22 @@ class CyberAnimatedTextGradientEffect(QObject):
         clock: CyberNeonClock,
         *,
         phase_offset: float = 0.0,
+        theme_mode: str = "dark",
     ) -> None:
         super().__init__(label)
         self._label = label
         self._clock = clock
         self._phase_offset = float(phase_offset)
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
         label.installEventFilter(self)
         self._clock.tick.connect(self._on_tick)
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        try:
+            self._label.update()
+        except RuntimeError:
+            pass
 
     def _on_tick(self, _phase: float) -> None:
         try:
@@ -489,57 +596,461 @@ class CyberAnimatedTextGradientEffect(QObject):
         return any(tag in lowered for tag in ("<b", "<i", "<span", "<div", "<p", "<br", "<a ", "<code", "<html"))
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self._label and event.type() == QEvent.Type.Paint:
-            text = self._label.text()
-            if not text or not text.strip():
-                return False
-            if self._label.pixmap() is not None and not self._label.pixmap().isNull():
-                return False
-            if self._label.textFormat() == Qt.TextFormat.RichText or self._is_rich_html(text):
-                return False
+        try:
+            if watched is self._label and event.type() == QEvent.Type.Paint:
+                if not self._clock.is_enabled:
+                    return False
+                text = self._label.text()
+                if not text or not text.strip():
+                    return False
+                if self._label.pixmap() is not None and not self._label.pixmap().isNull():
+                    return False
+                if self._label.textFormat() == Qt.TextFormat.RichText or self._is_rich_html(text):
+                    return False
 
-            rect = QRectF(self._label.contentsRect())
-            margin = float(max(0, self._label.margin()))
-            if margin > 0:
-                rect = rect.adjusted(margin, margin, -margin, -margin)
-            if rect.width() <= 2.0 or rect.height() <= 2.0:
-                return False
+                rect = QRectF(self._label.contentsRect())
+                margin = float(max(0, self._label.margin()))
+                if margin > 0:
+                    rect = rect.adjusted(margin, margin, -margin, -margin)
+                if rect.width() <= 2.0 or rect.height() <= 2.0:
+                    return False
 
-            painter = QPainter(self._label)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-            painter.setFont(self._label.font())
+                painter = QPainter(self._label)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-            flags = int(self._label.alignment())
-            if self._label.wordWrap():
-                flags |= int(Qt.TextFlag.TextWordWrap)
+                # Preserve styled pill backgrounds/borders (e.g. lblPresetNppCustom)
+                qss = (self._label.styleSheet() or "").lower()
+                if "background" in qss and "background: transparent" not in qss and "background-color: transparent" not in qss or "border:" in qss or "border-width" in qss:
+                    opt = QStyleOption()
+                    opt.initFrom(self._label)
+                    self._label.style().drawPrimitive(QStyle.PrimitiveElement.PE_Widget, opt, painter, self._label)
 
-            phase = (self._clock.phase + self._phase_offset) % 1.0
-            span_w = max(140.0, rect.width())
-            grad = QLinearGradient(rect.left(), rect.top(), rect.left() + span_w, rect.top() + rect.height() * 0.35)
-            steps = 6
-            for i in range(steps + 1):
-                t = i / float(steps)
-                col = sample_chromodynamic_color(phase + t * 0.88, 255)
-                # Slightly brighten stops for razor-sharp dark-mode contrast
-                bright = QColor(
-                    min(255, int(col.red() * 0.82 + 46)),
-                    min(255, int(col.green() * 0.82 + 46)),
-                    min(255, int(col.blue() * 0.82 + 46)),
-                    255,
+                painter.setFont(self._label.font())
+                flags = int(self._label.alignment())
+                if self._label.wordWrap():
+                    flags |= int(Qt.TextFlag.TextWordWrap)
+
+                phase = (self._clock.phase + self._phase_offset) % 1.0
+                _paint_animated_gradient_text(
+                    painter,
+                    rect,
+                    text,
+                    phase,
+                    flags,
+                    theme_mode=self._theme_mode,
+                    enabled=self._label.isEnabled(),
+                    shadow=True,
                 )
-                grad.setColorAt(t, bright)
+                painter.end()
+                return True
+            return super().eventFilter(watched, event)
+        except RuntimeError:
+            return False
 
-            # Crisp dark drop shadow for legibility over glowing aurora nebulas
-            painter.setPen(QColor(4, 6, 20, 210))
-            painter.drawText(rect.translated(1.0, 1.2), flags, text)
 
-            # Animated flowing rainbow prism text
-            painter.setPen(QPen(QBrush(grad), 1.0))
-            painter.drawText(rect, flags, text)
-            painter.end()
-            return True
-        return super().eventFilter(watched, event)
+def _groupbox_title_geometry(box: QGroupBox) -> tuple[QRectF, QRectF, float]:
+    """Returns ``(text_rect, pill_rect, pill_radius)`` for a QGroupBox header capsule."""
+    title = box.title()
+    if not title or not title.strip():
+        return QRectF(), QRectF(), 0.0
+    opt = QStyleOptionGroupBox()
+    box.initStyleOption(opt)
+    label_rect = box.style().subControlRect(
+        QStyle.ComplexControl.CC_GroupBox,
+        opt,
+        QStyle.SubControl.SC_GroupBoxLabel,
+        box,
+    )
+    if not label_rect.isValid() or label_rect.width() <= 0 or label_rect.height() <= 0:
+        return QRectF(), QRectF(), 0.0
+
+    pill_rect = QRectF(label_rect).adjusted(-7.0, -2.2, 7.0, 2.2)
+    if pill_rect.top() < 1.8:
+        pill_rect.moveTop(1.8)
+    if pill_rect.left() < 4.0:
+        pill_rect.moveLeft(4.0)
+    max_right = max(pill_rect.left() + 8.0, float(box.width()) - 4.0)
+    if pill_rect.right() > max_right:
+        pill_rect.setRight(max_right)
+    max_bottom = max(pill_rect.top() + 8.0, float(box.height()) - 2.0)
+    if pill_rect.bottom() > max_bottom:
+        pill_rect.setBottom(max_bottom)
+
+    pill_radius = min(9.5, pill_rect.height() * 0.48)
+    text_rect = QRectF(label_rect)
+    text_rect.moveCenter(QPointF(text_rect.center().x(), pill_rect.center().y()))
+    inner_rect = pill_rect.adjusted(5.0, 0.0, -5.0, 0.0)
+    if text_rect.left() < inner_rect.left():
+        text_rect.setLeft(inner_rect.left())
+    if text_rect.right() > inner_rect.right():
+        text_rect.setRight(inner_rect.right())
+    return text_rect, pill_rect, pill_radius
+
+
+class CyberAnimatedGroupBoxTitleEffect(QObject):
+    """Paints a QGroupBox normally while rendering its header title with an animated gradient."""
+
+    def __init__(
+        self,
+        box: QGroupBox,
+        clock: CyberNeonClock,
+        *,
+        phase_offset: float = 0.0,
+        theme_mode: str = "dark",
+    ) -> None:
+        super().__init__(box)
+        self._box = box
+        self._clock = clock
+        self._phase_offset = float(phase_offset)
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        box.installEventFilter(self)
+        self._clock.tick.connect(self._on_tick)
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        try:
+            self._box.update()
+        except RuntimeError:
+            pass
+
+    def _on_tick(self, _phase: float) -> None:
+        try:
+            if self._box.isVisible():
+                self._box.update()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        try:
+            if watched is self._box and event.type() == QEvent.Type.Paint:
+                if not self._clock.is_enabled:
+                    return False
+                title = self._box.title()
+                if not title or not title.strip():
+                    return False
+                text_rect, pill_rect, pill_radius = _groupbox_title_geometry(self._box)
+                if not pill_rect.isValid():
+                    return False
+                painter = QPainter(self._box)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+                opt = QStyleOptionGroupBox()
+                self._box.initStyleOption(opt)
+                opt.text = ""
+                self._box.style().drawComplexControl(
+                    QStyle.ComplexControl.CC_GroupBox,
+                    opt,
+                    painter,
+                    self._box,
+                )
+
+                is_light = self._theme_mode == "light"
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(248, 250, 252, 242) if is_light else QColor(9, 13, 32, 240))
+                painter.drawRoundedRect(pill_rect, pill_radius, pill_radius)
+
+                painter.setFont(self._box.font())
+                phase = (self._clock.phase + self._phase_offset) % 1.0
+                _paint_animated_gradient_text(
+                    painter,
+                    text_rect,
+                    title,
+                    phase,
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    theme_mode=self._theme_mode,
+                    enabled=self._box.isEnabled(),
+                    shadow=True,
+                )
+                painter.end()
+                return True
+            return super().eventFilter(watched, event)
+        except RuntimeError:
+            return False
+
+
+class CyberAnimatedToggleTextEffect(QObject):
+    """Paints QCheckBox / QRadioButton indicators normally with animated gradient label text."""
+
+    def __init__(
+        self,
+        button: QAbstractButton,
+        clock: CyberNeonClock,
+        *,
+        phase_offset: float = 0.0,
+        theme_mode: str = "dark",
+    ) -> None:
+        super().__init__(button)
+        self._button = button
+        self._clock = clock
+        self._phase_offset = float(phase_offset)
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        button.installEventFilter(self)
+        self._clock.tick.connect(self._on_tick)
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        try:
+            self._button.update()
+        except RuntimeError:
+            pass
+
+    def _on_tick(self, _phase: float) -> None:
+        try:
+            if self._button.isVisible():
+                self._button.update()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        try:
+            if watched is self._button and event.type() == QEvent.Type.Paint:
+                if not self._clock.is_enabled:
+                    return False
+                text = self._button.text()
+                if not text or not text.strip():
+                    return False
+                painter = QPainter(self._button)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+                opt = QStyleOptionButton()
+                self._button.initStyleOption(opt)
+                is_chk = isinstance(self._button, QCheckBox)
+                se = QStyle.SubElement.SE_CheckBoxContents if is_chk else QStyle.SubElement.SE_RadioButtonContents
+                ce = QStyle.ControlElement.CE_CheckBox if is_chk else QStyle.ControlElement.CE_RadioButton
+                text_rect = self._button.style().subElementRect(se, opt, self._button)
+                opt.text = ""
+                self._button.style().drawControl(ce, opt, painter, self._button)
+
+                painter.setFont(self._button.font())
+                phase = (self._clock.phase + self._phase_offset) % 1.0
+                _paint_animated_gradient_text(
+                    painter,
+                    QRectF(text_rect),
+                    text,
+                    phase,
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextShowMnemonic),
+                    theme_mode=self._theme_mode,
+                    enabled=self._button.isEnabled(),
+                    shadow=True,
+                )
+                painter.end()
+                return True
+            return super().eventFilter(watched, event)
+        except RuntimeError:
+            return False
+
+
+class CyberAnimatedComboTextEffect(QObject):
+    """Paints non-editable QComboBox chrome normally with animated gradient current item text."""
+
+    def __init__(
+        self,
+        combo: QComboBox,
+        clock: CyberNeonClock,
+        *,
+        phase_offset: float = 0.0,
+        theme_mode: str = "dark",
+    ) -> None:
+        super().__init__(combo)
+        self._combo = combo
+        self._clock = clock
+        self._phase_offset = float(phase_offset)
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        try:
+            view = combo.view()
+            if view is not None:
+                view.setTextElideMode(Qt.TextElideMode.ElideNone)
+        except RuntimeError:
+            pass
+        combo.installEventFilter(self)
+        self._clock.tick.connect(self._on_tick)
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        try:
+            self._combo.update()
+        except RuntimeError:
+            pass
+
+    def _on_tick(self, _phase: float) -> None:
+        try:
+            if self._combo.isVisible():
+                self._combo.update()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        try:
+            if watched is self._combo and event.type() == QEvent.Type.Paint:
+                if not self._clock.is_enabled or self._combo.isEditable():
+                    return False
+                painter = QPainter(self._combo)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+                opt = QStyleOptionComboBox()
+                self._combo.initStyleOption(opt)
+                edit_rect = self._combo.style().subControlRect(
+                    QStyle.ComplexControl.CC_ComboBox,
+                    opt,
+                    QStyle.SubControl.SC_ComboBoxEditField,
+                    self._combo,
+                )
+                text = opt.currentText or self._combo.currentText()
+                opt.currentText = ""
+                self._combo.style().drawComplexControl(
+                    QStyle.ComplexControl.CC_ComboBox,
+                    opt,
+                    painter,
+                    self._combo,
+                )
+
+                if text:
+                    arrow_rect = self._combo.style().subControlRect(
+                        QStyle.ComplexControl.CC_ComboBox,
+                        opt,
+                        QStyle.SubControl.SC_ComboBoxArrow,
+                        self._combo,
+                    )
+                    tr = QRectF(edit_rect).adjusted(3.0, 0.0, -3.0, 0.0)
+                    if (
+                        arrow_rect.isValid()
+                        and arrow_rect.left() > tr.left()
+                        and tr.right() > float(arrow_rect.left()) - 2.0
+                    ):
+                        tr.setRight(float(arrow_rect.left()) - 2.0)
+                    painter.setFont(self._combo.font())
+                    elided = painter.fontMetrics().elidedText(
+                        text,
+                        Qt.TextElideMode.ElideRight,
+                        max(10, int(tr.width())),
+                    )
+                    phase = (self._clock.phase + self._phase_offset) % 1.0
+                    _paint_animated_gradient_text(
+                        painter,
+                        tr,
+                        elided,
+                        phase,
+                        int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                        theme_mode=self._theme_mode,
+                        enabled=self._combo.isEnabled(),
+                        shadow=True,
+                    )
+                painter.end()
+                return True
+            return super().eventFilter(watched, event)
+        except RuntimeError:
+            return False
+
+
+class CyberAnimatedInputTextEffect(QObject):
+    """Animated gradient letters on QLineEdit / QSpinBox.lineEdit() and palette wave on QPlainTextEdit."""
+
+    def __init__(
+        self,
+        widget: QWidget,
+        clock: CyberNeonClock,
+        *,
+        phase_offset: float = 0.0,
+        theme_mode: str = "dark",
+    ) -> None:
+        super().__init__(widget)
+        self._widget = widget
+        self._clock = clock
+        self._phase_offset = float(phase_offset)
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        widget.installEventFilter(self)
+        self._clock.tick.connect(self._on_tick)
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        try:
+            self._apply_palette_color()
+            self._widget.update()
+        except RuntimeError:
+            pass
+
+    def _apply_palette_color(self) -> None:
+        if not self._clock.is_enabled or not self._widget.isEnabled():
+            return
+        phase = (self._clock.phase + self._phase_offset) % 1.0
+        if self._theme_mode == "light":
+            col = _sample_light_text_stop(phase)
+        else:
+            raw = sample_chromodynamic_color(phase, 255)
+            col = QColor(
+                min(255, int(raw.red() * 0.84 + 42)),
+                min(255, int(raw.green() * 0.84 + 42)),
+                min(255, int(raw.blue() * 0.84 + 42)),
+                255,
+            )
+        pal = self._widget.palette()
+        pal.setColor(QPalette.ColorRole.Text, col)
+        self._widget.setPalette(pal)
+
+    def _on_tick(self, _phase: float) -> None:
+        try:
+            if not self._widget.isVisible():
+                return
+            if isinstance(self._widget, QPlainTextEdit) or self._widget.hasFocus():
+                self._apply_palette_color()
+            self._widget.update()
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        try:
+            if watched is self._widget and isinstance(self._widget, QLineEdit) and event.type() == QEvent.Type.Paint:
+                if not self._clock.is_enabled:
+                    return False
+                le = self._widget
+                if le.hasFocus() or le.hasSelectedText():
+                    return False
+                painter = QPainter(le)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+                in_spinbox = isinstance(le.parentWidget(), QAbstractSpinBox)
+                if not in_spinbox:
+                    opt = QStyleOptionFrame()
+                    le.initStyleOption(opt)
+                    le.style().drawPrimitive(QStyle.PrimitiveElement.PE_PanelLineEdit, opt, painter, le)
+
+                raw_text = le.text()
+                is_placeholder = False
+                if not raw_text:
+                    raw_text = le.placeholderText()
+                    is_placeholder = bool(raw_text)
+                if raw_text:
+                    if le.echoMode() == QLineEdit.EchoMode.Password and not is_placeholder:
+                        raw_text = "●" * len(raw_text)
+                    tr = QRectF(le.contentsRect()).adjusted(4.0 if in_spinbox else 6.0, 0.0, -4.0, 0.0)
+                    painter.setFont(le.font())
+                    elided = painter.fontMetrics().elidedText(
+                        raw_text,
+                        Qt.TextElideMode.ElideRight,
+                        max(10, int(tr.width())),
+                    )
+                    phase = (self._clock.phase + self._phase_offset) % 1.0
+                    _paint_animated_gradient_text(
+                        painter,
+                        tr,
+                        elided,
+                        phase,
+                        int(le.alignment() | Qt.AlignmentFlag.AlignVCenter),
+                        theme_mode=self._theme_mode,
+                        enabled=le.isEnabled(),
+                        shadow=not is_placeholder,
+                        alpha=165 if is_placeholder else 255,
+                    )
+                painter.end()
+                return True
+            return super().eventFilter(watched, event)
+        except RuntimeError:
+            return False
 
 
 def install_animated_gradient_text(
@@ -547,14 +1058,81 @@ def install_animated_gradient_text(
     clock: CyberNeonClock,
     *,
     phase_offset: float = 0.0,
+    theme_mode: str = "dark",
 ) -> CyberAnimatedTextGradientEffect:
     """Attaches :class:`CyberAnimatedTextGradientEffect` idempotently to *label*."""
     existing = getattr(label, "_cyber_text_grad_fx", None)
     if isinstance(existing, CyberAnimatedTextGradientEffect):
+        existing.set_theme_mode(theme_mode)
         return existing
-    fx = CyberAnimatedTextGradientEffect(label, clock, phase_offset=phase_offset)
+    fx = CyberAnimatedTextGradientEffect(label, clock, phase_offset=phase_offset, theme_mode=theme_mode)
     label._cyber_text_grad_fx = fx  # type: ignore[attr-defined]
     return fx
+
+
+def install_animated_gradient_text_all(
+    dialog: QDialog,
+    clock: CyberNeonClock,
+    *,
+    theme_mode: str = "dark",
+    include_inputs: bool = True,
+) -> int:
+    """Attaches animated color-gradient letter effects to text widgets inside *dialog*."""
+    mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+    count = 0
+    for idx, w in enumerate(dialog.findChildren(QWidget)):
+        phase_off = (idx * 0.045) % 1.0
+        if isinstance(w, QLabel):
+            if bool(w.property("cyberColorBox")) or bool(w.property("cyberStaticText")):
+                continue
+            install_animated_gradient_text(w, clock, phase_offset=phase_off, theme_mode=mode)
+            count += 1
+        elif isinstance(w, QGroupBox):
+            existing = getattr(w, "_cyber_group_text_fx", None)
+            if isinstance(existing, CyberAnimatedGroupBoxTitleEffect):
+                existing.set_theme_mode(mode)
+            else:
+                w._cyber_group_text_fx = CyberAnimatedGroupBoxTitleEffect(  # type: ignore[attr-defined]
+                    w, clock, phase_offset=phase_off, theme_mode=mode
+                )
+            count += 1
+        elif isinstance(w, (QCheckBox, QRadioButton)):
+            existing = getattr(w, "_cyber_toggle_text_fx", None)
+            if isinstance(existing, CyberAnimatedToggleTextEffect):
+                existing.set_theme_mode(mode)
+            else:
+                w._cyber_toggle_text_fx = CyberAnimatedToggleTextEffect(  # type: ignore[attr-defined]
+                    w, clock, phase_offset=phase_off, theme_mode=mode
+                )
+            count += 1
+        elif isinstance(w, QComboBox):
+            if not w.isEditable():
+                existing = getattr(w, "_cyber_combo_text_fx", None)
+                if isinstance(existing, CyberAnimatedComboTextEffect):
+                    existing.set_theme_mode(mode)
+                else:
+                    w._cyber_combo_text_fx = CyberAnimatedComboTextEffect(  # type: ignore[attr-defined]
+                        w, clock, phase_offset=phase_off, theme_mode=mode
+                    )
+                count += 1
+        elif include_inputs and isinstance(w, (QLineEdit, QPlainTextEdit)):
+            if isinstance(w, QLineEdit) and isinstance(w.parentWidget(), QComboBox):
+                continue
+            existing = getattr(w, "_cyber_input_text_fx", None)
+            if isinstance(existing, CyberAnimatedInputTextEffect):
+                existing.set_theme_mode(mode)
+            else:
+                w._cyber_input_text_fx = CyberAnimatedInputTextEffect(  # type: ignore[attr-defined]
+                    w, clock, phase_offset=phase_off, theme_mode=mode
+                )
+            count += 1
+        elif isinstance(w, QPushButton):
+            bfx = getattr(w, "_cyber_color_btn_fx", None)
+            if isinstance(bfx, CyberColorChangingButtonEffect):
+                bfx.set_theme_mode(mode)
+                bfx.set_animated_text_gradient(True)
+                count += 1
+    return count
 
 
 class _DynamicNeonBorderOverlay(QWidget):
@@ -781,6 +1359,8 @@ class CyberColorChangingButtonEffect(QObject):
         self._phase_offset = float(phase_offset)
         self._hover_t: float = 0.0
         self._click_t: float = 0.0
+        self._animated_text_gradient: bool = False
+        self._theme_mode: str = "dark"
         self._click_origin = QPointF(button.width() * 0.5, button.height() * 0.5)
         self._pressed_recently = False
 
@@ -825,6 +1405,14 @@ class CyberColorChangingButtonEffect(QObject):
     @property
     def click_progress(self) -> float:
         return self._click_t
+
+    def set_animated_text_gradient(self, enabled: bool) -> None:
+        self._animated_text_gradient = bool(enabled)
+        self._repaint_target()
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        self._repaint_target()
 
     def sample_fill_colors(self, phase: Optional[float] = None) -> tuple[QColor, QColor, QColor]:
         """Returns the live 3-stop animated gradient colors for this button (testable hook)."""
@@ -1020,16 +1608,34 @@ class CyberColorChangingButtonEffect(QObject):
                 corner_ticks=False,
             )
 
-        # Native Qt label + icon drawing in crisp white
+        # Native Qt label + icon drawing (or animated gradient letters when opted in)
         opt = QStyleOptionButton()
         btn.initStyleOption(opt)
-        opt.palette.setColor(
-            QPalette.ColorRole.ButtonText,
-            QColor("#ffffff") if btn.isEnabled() else QColor("#64748b"),
-        )
         if btn.isDown():
             opt.rect = opt.rect.translated(0, 1)
-        btn.style().drawControl(QStyle.ControlElement.CE_PushButtonLabel, opt, painter, btn)
+        if self._animated_text_gradient and self._clock.is_enabled and btn.isEnabled() and btn.text():
+            label_rect = btn.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, opt, btn)
+            if not opt.icon.isNull():
+                opt.text = ""
+                btn.style().drawControl(QStyle.ControlElement.CE_PushButtonLabel, opt, painter, btn)
+            painter.setFont(btn.font())
+            phase = (self._clock.phase + self._phase_offset) % 1.0
+            _paint_animated_gradient_text(
+                painter,
+                QRectF(label_rect),
+                btn.text().replace("&&", "&"),
+                phase,
+                int(Qt.AlignmentFlag.AlignCenter),
+                theme_mode="dark",
+                enabled=True,
+                shadow=True,
+            )
+        else:
+            opt.palette.setColor(
+                QPalette.ColorRole.ButtonText,
+                QColor("#ffffff") if btn.isEnabled() else QColor("#64748b"),
+            )
+            btn.style().drawControl(QStyle.ControlElement.CE_PushButtonLabel, opt, painter, btn)
 
         # Click sweep & ripple over top
         self.paint_click_sweep(painter, rect, radius=radius)
@@ -1112,8 +1718,23 @@ class _ShinyOverlayWidget(QWidget):
         rect = QRectF(self.rect()).adjusted(inset, inset, -inset, -inset)
         if rect.width() <= 3.0 or rect.height() <= 3.0:
             return
-        if isinstance(self._target, QGroupBox) and self._target.title():
-            rect = rect.adjusted(0.0, 7.0, 0.0, 0.0)
+        pill_rect = QRectF()
+        pill_radius = 0.0
+        if isinstance(self._target, QGroupBox) and self._target.title().strip():
+            _text_rect, pill_rect, pill_radius = _groupbox_title_geometry(self._target)
+            if pill_rect.isValid() and pill_rect.width() > 4.0 and pill_rect.height() > 4.0:
+                top_y = max(inset + 7.0, pill_rect.center().y())
+                rect = QRectF(
+                    inset,
+                    top_y,
+                    float(self.width()) - 2.0 * inset,
+                    float(self.height()) - top_y - inset,
+                )
+            else:
+                rect = rect.adjusted(0.0, 7.0, 0.0, 0.0)
+                pill_rect = QRectF()
+        if rect.width() <= 3.0 or rect.height() <= 3.0:
+            return
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1128,18 +1749,51 @@ class _ShinyOverlayWidget(QWidget):
             gem_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
             painter.fillPath(gem, QBrush(gem_grad))
 
-        _paint_shiny_multicolor_border(
-            painter,
-            rect,
-            phase,
-            radius=self._radius,
-            tube_width=2.1 if self._is_color_box else 1.55,
-            bloom_width=4.4 if self._is_color_box else 3.4,
-            bloom_opacity=0.44 if self._is_color_box else 0.24,
-            tube_opacity=0.98 if self._is_color_box else 0.85,
-            specular=True,
-            corner_ticks=self._corner_ticks,
-        )
+        if pill_rect.isValid():
+            outer_clip = QPainterPath()
+            outer_clip.addRect(QRectF(self.rect()))
+            pill_cutout = QPainterPath()
+            pill_cutout.addRoundedRect(pill_rect, pill_radius, pill_radius)
+            painter.save()
+            painter.setClipPath(outer_clip.subtracted(pill_cutout))
+            _paint_shiny_multicolor_border(
+                painter,
+                rect,
+                phase,
+                radius=self._radius,
+                tube_width=2.1 if self._is_color_box else 1.55,
+                bloom_width=4.4 if self._is_color_box else 3.4,
+                bloom_opacity=0.44 if self._is_color_box else 0.24,
+                tube_opacity=0.98 if self._is_color_box else 0.85,
+                specular=True,
+                corner_ticks=self._corner_ticks,
+            )
+            painter.restore()
+            _paint_shiny_multicolor_border(
+                painter,
+                pill_rect,
+                phase,
+                radius=pill_radius,
+                tube_width=1.45,
+                bloom_width=2.8,
+                bloom_opacity=0.28,
+                tube_opacity=0.94,
+                specular=True,
+                corner_ticks=False,
+            )
+        else:
+            _paint_shiny_multicolor_border(
+                painter,
+                rect,
+                phase,
+                radius=self._radius,
+                tube_width=2.1 if self._is_color_box else 1.55,
+                bloom_width=4.4 if self._is_color_box else 3.4,
+                bloom_opacity=0.44 if self._is_color_box else 0.24,
+                tube_opacity=0.98 if self._is_color_box else 0.85,
+                specular=True,
+                corner_ticks=self._corner_ticks,
+            )
 
         # Extra bright inner ring if a color swatch button is selected/checked
         if self._is_color_box:
@@ -1344,6 +1998,7 @@ class CyberPopupChromeController(QObject):
         resizable: bool = True,
         show_min_max: bool = True,
         use_underlay: bool = True,
+        independent_window: bool = False,
     ) -> None:
         super().__init__(dialog)
         self._dialog = dialog
@@ -1366,9 +2021,18 @@ class CyberPopupChromeController(QObject):
         self._theme_mode = get_global_visual_effects_config().theme_mode
         self.backdrop_engine = ChromodynamicBackdropRipplePainter(theme_mode=self._theme_mode)
 
-        # 1. Frameless window flags (preserving Qt.Dialog modality)
+        # 1. Frameless window flags (true independent Window or standard Dialog modality)
         was_visible = dialog.isVisible()
-        flags = dialog.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog
+        if independent_window:
+            flags = (
+                (dialog.windowFlags() & ~Qt.WindowType.WindowType_Mask)
+                | Qt.WindowType.Window
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowMinMaxButtonsHint
+                | Qt.WindowType.WindowSystemMenuHint
+            )
+        else:
+            flags = dialog.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog
         dialog.setWindowFlags(flags)
 
         # 2. Layer translucent cyber-glass stylesheet without breaking custom object selectors
@@ -1449,6 +2113,18 @@ class CyberPopupChromeController(QObject):
         self.backdrop_engine.theme_mode = mode
         self.title_bar.apply_theme(mode)
         self._apply_translucent_dialog_qss(self._dialog, theme_mode=mode, raw_override=getattr(self, "_base_user_qss", ""))
+        for w in [self._dialog] + self._dialog.findChildren(QWidget):
+            for attr in (
+                "_cyber_text_grad_fx",
+                "_cyber_group_text_fx",
+                "_cyber_toggle_text_fx",
+                "_cyber_combo_text_fx",
+                "_cyber_input_text_fx",
+                "_cyber_color_btn_fx",
+            ):
+                fx = getattr(w, attr, None)
+                if fx is not None and hasattr(fx, "set_theme_mode"):
+                    fx.set_theme_mode(mode)
         if self.underlay is not None:
             self.underlay.update()
         if self.top_overlay is not None:
@@ -1613,6 +2289,8 @@ class CyberPopupChromeController(QObject):
                 continue
             if bool(btn.property("cyberColorBox")):
                 continue
+            if bool(btn.property("cyberSkipColorButton")):
+                continue
             if getattr(btn, "_cyber_color_btn_fx", None) is not None:
                 continue
             btn._cyber_color_btn_fx = CyberColorChangingButtonEffect(  # type: ignore[attr-defined]
@@ -1773,6 +2451,7 @@ def install_cyber_popup_chrome(
     resizable: bool = True,
     show_min_max: bool = True,
     use_underlay: bool = True,
+    independent_window: bool = False,
 ) -> CyberPopupChromeController:
     """Idempotently upgrades *dialog* with the full Cyber Neon Aurora pop-up chrome."""
     existing = getattr(dialog, "_cyber_popup_chrome", None)
@@ -1790,6 +2469,7 @@ def install_cyber_popup_chrome(
         resizable=resizable,
         show_min_max=show_min_max,
         use_underlay=use_underlay,
+        independent_window=independent_window,
     )
     dialog._cyber_popup_chrome = controller  # type: ignore[attr-defined]
     return controller

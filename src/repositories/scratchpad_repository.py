@@ -4,15 +4,18 @@ from datetime import datetime, timezone
 import re
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
+from src.core.guideit_bridge import expand_filter_slugs_for_history
 from src.database.connection import DatabaseManager
 from src.database.history_fts import (
     HistorySearchResult,
     assign_ticket_taxonomy,
     create_custom_taxonomy_node,
     delete_custom_taxonomy_node,
+    ensure_taxonomy_nodes_registered,
     get_ticket_taxonomy,
     list_history_clients,
     list_taxonomy_nodes,
+    persist_taxonomy_assignments,
     sanitize_fts5_query,
     search_history,
     suggest_taxonomy_for_text,
@@ -100,7 +103,10 @@ class ScratchpadRepository:
         conn = self.db.get_connection()
         row = conn.execute(
             """
-            SELECT id, ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds, archived_at, created_at, updated_at
+            SELECT id, ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds,
+                   main_contact_id, main_contact_name, main_contact_email, main_contact_phone,
+                   creator_same_as_main, creator_contact_id, creator_contact_name, creator_contact_email, creator_contact_phone,
+                   archived_at, created_at, updated_at
             FROM scratchpads
             WHERE id = ?
             """,
@@ -165,7 +171,10 @@ class ScratchpadRepository:
         conn = self.db.get_connection()
         rows = conn.execute(
             """
-            SELECT id, ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds, archived_at, created_at, updated_at
+            SELECT id, ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds,
+                   main_contact_id, main_contact_name, main_contact_email, main_contact_phone,
+                   creator_same_as_main, creator_contact_id, creator_contact_name, creator_contact_email, creator_contact_phone,
+                   archived_at, created_at, updated_at
             FROM scratchpads
             WHERE status = 'active'
             ORDER BY tab_order ASC, id ASC
@@ -173,12 +182,46 @@ class ScratchpadRepository:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_archived(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
-        """Returns archived scratchpads ordered by updated_at DESC."""
+    def get_archived(
+        self,
+        limit: int = 100,
+        offset: int = 0,
+        taxonomy_slug: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Returns archived scratchpads ordered by updated_at DESC, optionally filtered by taxonomy tag."""
         conn = self.db.get_connection()
+        slug_clean = (taxonomy_slug or "").strip()
+        if slug_clean:
+            expanded = expand_filter_slugs_for_history(slug_clean)
+            if expanded:
+                ph = ",".join("?" for _ in expanded)
+                rows = conn.execute(
+                    f"""
+                    SELECT s.id, s.ticket_number, s.client_name, s.company_id, s.title, s.content_html,
+                           s.status, s.tab_order, s.elapsed_seconds,
+                           s.main_contact_id, s.main_contact_name, s.main_contact_email, s.main_contact_phone,
+                           s.creator_same_as_main, s.creator_contact_id, s.creator_contact_name, s.creator_contact_email, s.creator_contact_phone,
+                           s.archived_at, s.created_at, s.updated_at
+                    FROM scratchpads s
+                    WHERE s.status = 'archived'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM ticket_taxonomy tt
+                          JOIN taxonomy_nodes tn ON tn.id = tt.node_id
+                          WHERE tt.ticket_id = s.id AND (tn.slug IN ({ph}) OR tn.parent_slug IN ({ph}))
+                      )
+                    ORDER BY s.updated_at DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*expanded, *expanded, limit, offset],
+                ).fetchall()
+                return [dict(r) for r in rows]
         rows = conn.execute(
             """
-            SELECT id, ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds, archived_at, created_at, updated_at
+            SELECT id, ticket_number, client_name, company_id, title, content_html, status, tab_order, elapsed_seconds,
+                   main_contact_id, main_contact_name, main_contact_email, main_contact_phone,
+                   creator_same_as_main, creator_contact_id, creator_contact_name, creator_contact_email, creator_contact_phone,
+                   archived_at, created_at, updated_at
             FROM scratchpads
             WHERE status = 'archived'
             ORDER BY updated_at DESC
@@ -202,12 +245,20 @@ class ScratchpadRepository:
                 (content_html, now, scratchpad_id),
             )
 
-    def save_content_with_images(self, scratchpad_id, content_html, images, active_names):
+    def save_content_with_images(
+        self,
+        scratchpad_id,
+        content_html,
+        images,
+        active_names,
+        image_edits=None,
+    ):
         """One owned transaction; never call independently committing repositories.
 
         Reject an ambient transaction rather than accidentally commit someone else's
         work. Missing referenced images are an error, including on an existing note.
         """
+        edits_map = image_edits if isinstance(image_edits, dict) else {}
         conn = self.db.get_connection()
         if conn.in_transaction:
             raise RuntimeError("Note save requires its own transaction")
@@ -221,17 +272,47 @@ class ScratchpadRepository:
                 raise ValueError("Ticket no longer exists")
             for name in sorted(active_names):
                 if name in images:
-                    conn.execute(
-                        "INSERT INTO scratchpad_images (scratchpad_id,image_name,image_data,mime_type) "
-                        "VALUES (?,?,?,'image/jpeg') ON CONFLICT(scratchpad_id,image_name) "
-                        "DO UPDATE SET image_data=excluded.image_data, mime_type=excluded.mime_type",
-                        (scratchpad_id, name, images[name]),
-                    )
+                    edit_payload = edits_map.get(name)
+                    if isinstance(edit_payload, dict):
+                        conn.execute(
+                            "INSERT INTO scratchpad_images "
+                            "(scratchpad_id,image_name,image_data,mime_type,original_image_data,edit_state_json) "
+                            "VALUES (?,?,?,'image/jpeg',?,?) ON CONFLICT(scratchpad_id,image_name) "
+                            "DO UPDATE SET image_data=excluded.image_data, mime_type=excluded.mime_type, "
+                            "original_image_data=excluded.original_image_data, "
+                            "edit_state_json=excluded.edit_state_json",
+                            (
+                                scratchpad_id,
+                                name,
+                                images[name],
+                                edit_payload.get("original_image_data"),
+                                str(edit_payload.get("edit_state_json") or ""),
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO scratchpad_images (scratchpad_id,image_name,image_data,mime_type) "
+                            "VALUES (?,?,?,'image/jpeg') ON CONFLICT(scratchpad_id,image_name) "
+                            "DO UPDATE SET image_data=excluded.image_data, mime_type=excluded.mime_type",
+                            (scratchpad_id, name, images[name]),
+                        )
                 elif conn.execute(
                     "SELECT 1 FROM scratchpad_images WHERE scratchpad_id=? AND image_name=?",
                     (scratchpad_id, name),
                 ).fetchone() is None:
                     raise ValueError("Referenced image is unavailable; unsaved note retained")
+                elif name in edits_map and isinstance(edits_map[name], dict):
+                    edit_payload = edits_map[name]
+                    conn.execute(
+                        "UPDATE scratchpad_images SET original_image_data=?, edit_state_json=? "
+                        "WHERE scratchpad_id=? AND image_name=?",
+                        (
+                            edit_payload.get("original_image_data"),
+                            str(edit_payload.get("edit_state_json") or ""),
+                            scratchpad_id,
+                            name,
+                        ),
+                    )
             stored = conn.execute(
                 "SELECT image_name FROM scratchpad_images WHERE scratchpad_id=?", (scratchpad_id,)
             ).fetchall()
@@ -260,6 +341,54 @@ class ScratchpadRepository:
                 WHERE id = ?
                 """,
                 (ticket_number.strip(), client_name.strip(), resolved_company_id, title.strip(), now, scratchpad_id),
+            )
+
+    def update_ticket_contacts(
+        self,
+        scratchpad_id: int,
+        *,
+        main_contact_id: Optional[int] = None,
+        main_contact_name: str = "",
+        main_contact_email: str = "",
+        main_contact_phone: str = "",
+        creator_same_as_main: bool = False,
+        creator_contact_id: Optional[int] = None,
+        creator_contact_name: str = "",
+        creator_contact_email: str = "",
+        creator_contact_phone: str = "",
+    ) -> None:
+        """Atomically updates per-ticket Main Contact and Ticket Creator links/snapshots."""
+        conn = self.db.get_connection()
+        now = _get_utc_now_str()
+        with conn:
+            conn.execute(
+                """
+                UPDATE scratchpads
+                SET main_contact_id = ?,
+                    main_contact_name = ?,
+                    main_contact_email = ?,
+                    main_contact_phone = ?,
+                    creator_same_as_main = ?,
+                    creator_contact_id = ?,
+                    creator_contact_name = ?,
+                    creator_contact_email = ?,
+                    creator_contact_phone = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    int(main_contact_id) if main_contact_id is not None else None,
+                    str(main_contact_name or "").strip(),
+                    str(main_contact_email or "").strip().lower(),
+                    str(main_contact_phone or "").strip(),
+                    1 if creator_same_as_main else 0,
+                    int(creator_contact_id) if creator_contact_id is not None else None,
+                    str(creator_contact_name or "").strip(),
+                    str(creator_contact_email or "").strip().lower(),
+                    str(creator_contact_phone or "").strip(),
+                    now,
+                    scratchpad_id,
+                ),
             )
 
     def update_tab_orders(self, orders: List[Tuple[int, int]]) -> None:
@@ -325,14 +454,25 @@ class ScratchpadRepository:
                 (scratchpad_id,),
             )
 
-    def search(self, query: str, status: Optional[str] = None) -> List[Dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        status: Optional[str] = None,
+        taxonomy_slug: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """
-        Performs full-text search across tickets AND indexed screenshot Vision OCR text.
+        Performs full-text search across tickets, assigned taxonomy labels/aliases,
+        AND indexed screenshot Vision OCR text.
         Falls back to LIKE queries if FTS encounters syntax issues.
         """
         clean_query = query.strip()
+        slug_clean = (taxonomy_slug or "").strip()
         if not clean_query:
-            return self.get_archived() if status == "archived" else self.get_active()
+            return (
+                self.get_archived(taxonomy_slug=slug_clean or None)
+                if status == "archived"
+                else self.get_active()
+            )
 
         conn = self.db.get_connection()
         fts_expr = sanitize_fts5_query(clean_query)
@@ -468,7 +608,65 @@ class ScratchpadRepository:
                     d["ocr_snippet"] = snip
                     results_by_id[tid] = d
 
+        # Match tickets whose assigned taxonomy label/aliases/slug match the query text
+        has_tax_tables = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ticket_taxonomy';"
+        ).fetchone() is not None
+        if has_tax_tables and clean_query:
+            like_pat = f"%{clean_query}%"
+            expanded_q = expand_filter_slugs_for_history(clean_query)
+            ph_q = ",".join("?" for _ in expanded_q) if expanded_q else ""
+            status_clause = "AND s.status = ?" if status else "AND s.status != 'deleted'"
+            tax_params: list[Any] = [like_pat, like_pat, like_pat]
+            slug_or = ""
+            if ph_q:
+                slug_or = f" OR tn.slug IN ({ph_q})"
+                tax_params.extend(expanded_q)
+            if status:
+                tax_params.append(status)
+            tax_rows = conn.execute(
+                f"""
+                SELECT DISTINCT s.id, s.ticket_number, s.client_name, s.title, s.content_html, s.status,
+                       s.tab_order, s.elapsed_seconds, s.archived_at, s.created_at, s.updated_at
+                FROM scratchpads s
+                JOIN ticket_taxonomy tt ON tt.ticket_id = s.id
+                JOIN taxonomy_nodes tn ON tn.id = tt.node_id
+                WHERE (tn.label LIKE ? COLLATE NOCASE
+                       OR tn.slug LIKE ? COLLATE NOCASE
+                       OR tn.aliases_json LIKE ? COLLATE NOCASE
+                       {slug_or})
+                  {status_clause}
+                ORDER BY s.updated_at DESC
+                LIMIT 100
+                """,
+                tax_params,
+            ).fetchall()
+            for r in tax_rows:
+                d = dict(r)
+                tid = int(d["id"])
+                if tid not in results_by_id:
+                    d["matched_in_screenshot"] = False
+                    d["ocr_snippet"] = ""
+                    results_by_id[tid] = d
+
         merged = list(results_by_id.values())
+        if slug_clean and has_tax_tables:
+            expanded_filter = expand_filter_slugs_for_history(slug_clean)
+            if expanded_filter:
+                ph_f = ",".join("?" for _ in expanded_filter)
+                allowed_ids = {
+                    int(r[0])
+                    for r in conn.execute(
+                        f"""
+                        SELECT DISTINCT tt.ticket_id
+                        FROM ticket_taxonomy tt
+                        JOIN taxonomy_nodes tn ON tn.id = tt.node_id
+                        WHERE tn.slug IN ({ph_f}) OR tn.parent_slug IN ({ph_f})
+                        """,
+                        [*expanded_filter, *expanded_filter],
+                    ).fetchall()
+                }
+                merged = [item for item in merged if int(item.get("id") or 0) in allowed_ids]
         merged.sort(key=lambda item: (str(item.get("updated_at") or ""), int(item.get("id") or 0)), reverse=True)
         return merged[:100]
 
@@ -501,9 +699,35 @@ class ScratchpadRepository:
         """Returns distinct non-empty client names across archived tickets."""
         return list_history_clients(self.db.get_connection())
 
-    def list_taxonomy_nodes(self, *, axis: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Returns active 3-axis troubleshooting taxonomy nodes."""
-        return list_taxonomy_nodes(self.db.get_connection(), axis=axis)
+    def list_taxonomy_nodes(
+        self,
+        *,
+        axis: Optional[str] = None,
+        active_only: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Returns troubleshooting taxonomy nodes."""
+        return list_taxonomy_nodes(self.db.get_connection(), axis=axis, active_only=active_only)
+
+    def ensure_taxonomy_nodes_registered(self, nodes: List[Dict[str, Any]]) -> None:
+        """Idempotently registers live GuideIT taxonomy subjects before assignment."""
+        ensure_taxonomy_nodes_registered(self.db.get_connection(), nodes)
+
+    def persist_ticket_taxonomy(
+        self,
+        scratchpad_id: int,
+        assignments: List[Dict[str, Any]] | Tuple[Dict[str, Any], ...],
+        *,
+        replace_existing: bool = True,
+        extra_nodes: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Atomically persists taxonomy assignments with per-tag provenance."""
+        return persist_taxonomy_assignments(
+            self.db.get_connection(),
+            scratchpad_id,
+            assignments,
+            replace_existing=replace_existing,
+            extra_nodes=extra_nodes,
+        )
 
     def create_custom_taxonomy_node(self, *, axis: str, label: str) -> Dict[str, Any]:
         """Persists a new user-created custom taxonomy tag."""

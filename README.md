@@ -2,20 +2,25 @@
 
 > Desktop IT technician scratchpad, screenshot annotation studio, and read-only **Microsoft 365 / PowerShell 7** diagnostic workspace built with **PySide6**, **SQLite (WAL + FTS5)**, and **JPEG** media storage.
 
+<p align="center">
+  <img src="docs/screenshots/hero.png" alt="T-Notes Split View Workspace — VIP Ticket, Triage Pills, Checklist, CLI Block, Rich Table, Line Numbers & Document Map" width="100%" />
+</p>
+
 ---
 
 ## Table of Contents
 
 1. [Overview](#overview)
-2. [How T-Notes Works (Features & Daily Workflow)](#how-t-notes-works-features--daily-workflow)
-3. [How to Use the M365 PowerShell Launcher (`Alt+F8`)](#how-to-use-the-m365-powershell-launcher-altf8)
-4. [M365 PowerShell Scripts Audit (All 25 Scripts)](#m365-powershell-scripts-audit-all-25-scripts)
-5. [Keyboard Shortcuts](#keyboard-shortcuts)
-6. [Prerequisites](#prerequisites)
-7. [Installation & Running](#installation--running)
-8. [Local Data Locations](#local-data-locations)
-9. [Testing & Verification](#testing--verification)
-10. [Architecture & Project Structure](#architecture--project-structure)
+2. [Screenshots](#screenshots)
+3. [How T-Notes Works (Features & Daily Workflow)](#how-t-notes-works-features--daily-workflow)
+4. [How to Use the M365 PowerShell Launcher (`Alt+F8`)](#how-to-use-the-m365-powershell-launcher-altf8)
+5. [M365 PowerShell Scripts Audit (All 25 Scripts)](#m365-powershell-scripts-audit-all-25-scripts)
+6. [Keyboard Shortcuts](#keyboard-shortcuts)
+7. [Prerequisites](#prerequisites)
+8. [Installation & Running](#installation--running)
+9. [Local Data Locations](#local-data-locations)
+10. [Testing & Verification](#testing--verification)
+11. [Architecture & Project Structure](#architecture--project-structure)
 
 ---
 
@@ -27,6 +32,43 @@
 - Built-in technician workflow helpers including **Split View** (`Alt+Z`), an always-on-top **Mini-HUD** (`Alt+T`), a **Quick Command Palette** (`Ctrl+K`), a **Smart Entity Extractor & Tech Quick-Tools** (`Ctrl+Alt+Q`), a billable **Ticket Stopwatch**, and **Bilingual (EN/FR) Client & PSA Summary Formatters**.
 - A full-screen **Cyber Neon Studio Image Editor** with non-destructive vector callouts, a translucent neon **Highlighter** (`H`), Paint-style text boxes, rotation/resize handles, zoom/pan, and undo/redo.
 - An isolated **M365 PowerShell Launcher** (`Alt+F8`) running **25 contract-validated, read-only PowerShell 7 operations** across 11 Microsoft 365 workloads plus **5 guided multi-step triage workflows** against either **Offline Synthetic** fixtures or **Live Tenants**.
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/m365_launcher.png" alt="M365 PowerShell 7 Launcher in Offline Synthetic Mode" width="100%" /><br />
+      <strong>M365 PowerShell 7 Launcher (Offline Synthetic Mode)</strong>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/cyber_neon_studio.png" alt="Cyber Neon Studio Image Editor with vector annotations and layers" width="100%" /><br />
+      <strong>Cyber Neon Studio Image Editor</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/company_directory.png" alt="Company Directory with multi-role contacts and quick actions" width="100%" /><br />
+      <strong>Company Directory &amp; Multi-Role Contacts</strong>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/taxonomy_metadata.png" alt="Edit Ticket Metadata dialog with 2-tier taxonomy picker" width="100%" /><br />
+      <strong>Edit Ticket Metadata &amp; 2-Tier Taxonomy Picker</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/history_fts5.png" alt="Full-page FTS5 History Search with highlighted snippets" width="100%" /><br />
+      <strong>Full-Page FTS5 History Search</strong>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/detached_window.png" alt="Detached Ticket Window showing 1:1 Dark Cyber Neon Aurora parity" width="100%" /><br />
+      <strong>Detached Ticket Window (1:1 Parity)</strong>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -63,15 +105,12 @@
 ### 4. Image Pipeline & Cyber Neon Studio Image Editor
 - **Efficient JPEG Storage (`image://local/<uuid>`):** Pasting screenshots (`Win+Shift+S` / `Ctrl+V`) or dropping image files automatically compresses media to JPEG (quality `85`) stored in SQLite `scratchpad_images` BLOBs—never raw BMP/PNG bloat.
 - **Inline Image Manipulation:** Click an image in the note editor to resize via bottom-right corner drag handle or press `Delete`/`Backspace` to remove it; double-click (or right-click → **🖼️ Image Editor**) to launch the full editor.
-- **Cyber Neon Studio Image Editor (`ResizeImageDialog` & `TextAnnotationDialog`):**
-  - Pops up maximized full-screen by default (double-click top bar or `F11` toggles normal `1020×680` mode) with a dedicated futuristic cyber-neon visual theme: colorful multi-stop gradient buttons with diagonal prism click-shine sweeps, continuously color-shifting rainbow borders and laser divider lines, holographic blueprint canvas grid, animated spinboxes/textboxes, and a live tool/zoom HUD readout.
-  - Single-line top bar provides:
-    - **↖️ Select / Move (`V`):** Move, resize (corner & side handles), edge-drag reposition, nudge (`Arrow Keys`), and free-rotate (`[`, `]`, `Ctrl+R`, or overhead plasma handle with optional `Shift` 15° snap).
-    - **✏️ Neon Pen (`P`):** Smooth anti-aliased freehand drawing.
-    - **🖍️ Highlighter (`H`):** Wide translucent fluorescent marker (`alpha = 95`) in a single path pass so overlapping strokes stay crisp and underlying text remains readable (`Shift+Drag` snaps straight horizontal/vertical/45° highlight).
-    - **📏 Laser Line (`L`), ⭕ Circle (`C`), 🔲 Rectangle (`R`):** Vector shapes (`Shift+Drag` straight snapping for lines).
-    - **🔤 Paint-Style Text Box (`T`):** Drag a bounding rectangle to enter multi-line high-contrast shadowed text (`8–96 pt`) with optional dark callout border; double-click placed text in Select mode to re-edit.
-    - **Palette & Precision Controls:** 6 color swatches + custom 24-bit picker (`🎨`), 4 stroke widths (`2px`, `4px`, `8px`, `12px`), zoom (`25%–500%`, `Ctrl+Wheel`, right/middle-drag pan), 40-step Undo/Redo/Reset, and proportional dimension presets (`25%`, `50%`, `75%`, `100%`, `Fit to Pane Width`).
+- **Refined Cyber Neon Studio Image Editor (`ResizeImageDialog`):**
+  - Pops up maximized full-screen by default (double-click top bar or `F11` toggles normal `1020×680` mode) with Refined Cyber Neon Aurora dark/light parity: calm dark/light glass surfaces at rest that illuminate on hover/active, clean neutral studio canvas with toggleable blueprint grid (`G`, off by default), and collapsible tabbed right inspector (`F9`).
+  - **Two-Row Adaptive Toolbar:**
+    - **Row 1 (Tools & Actions):** **↖️ Select (`V`)**, **✏️ Pen (`P`)**, **🖍️ Highlighter (`H`)**, **📏 Line (`L`)**, **➡️ Arrow (`A`)**, **⭕ Circle (`C`)**, **🔲 Rectangle (`R`)**, **🔤 Inline Text (`T`)**, **① Numbered Steps (`N`)**, **🕶️ PII Redact (`X` — Blur / Pixelate / Solid Blackout)**, **🔦 Spotlight (`S`)**, **✂️ Crop / Expand (`K`)**, **🧪 Eyedropper (`I`)**, **🔥 Burn-in Redactions**, **📋 Copy Image (`Ctrl+Shift+C`)**, **💾 Save As (`Ctrl+Shift+S`)**, **◧ Inspector (`F9`)**, **OK** (`Ctrl+Enter`), and **Cancel** (`Esc`).
+    - **Row 2 (Context Options & Zoom):** Color swatches + custom picker (`🎨`), active-tool options (stroke width/dashed/opacity, arrow single/double, shape fill/corner radius, inline text font/mono/bold/callout box/bg, step counter, redaction strength, spotlight shape/dim, crop aspect/apply), and **Zoom (`Ctrl+Wheel` cursor-centered 25%–800%, `Fit` `Ctrl+0`, `1:1` `Ctrl+1`, Grid `⊞`)**.
+  - **Non-Destructive Re-Editing, Layers & Power Editing:** Lazily stores pristine `original_image_data` + `edit_state_json` in SQLite on first edit (with explicit **🔥 Burn-in Redactions** to permanently remove unredacted pixels). Includes a top-to-bottom **Layers Panel** (visibility eye, lock, drag reorder, z-order), **Shift+Click & Marquee Multi-Select**, **`Ctrl+D` Duplicate**, smart **`Ctrl+V`** overlay image / layer paste, whole-image **Rotate 90° CW/CCW & Flip H/V**, **Padding & Border** controls, layered `Esc` + dirty-close confirmation, and persisted tool defaults.
 
 ### 5. Export, Bilingual Summary Formatter & Email
 - **Copy Formatted Note (`Ctrl+Shift+C`):** Copies rich HTML with Base64-inlined images and preserved formatting/checklists to the clipboard.
@@ -167,6 +206,7 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Alt+F8` | Application-Wide (Main / Detached) | Toggle between active window's ticket scratchpad and its **M365 Launcher** workspace |
 | `Alt+T` | Application-Wide | Toggle Always-on-Top **Mini-HUD** docked right-sidebar mode |
 | `Alt+Z` | T-Notes Workspace | Toggle side-by-side **Split View** (or compact single-pane switch below 750 px) |
+| `Ctrl+Alt+Shift+D` | T-Notes Workspace (Main & Detached Split View) | Toggle **Split-View Diff (`Compare`)** bar (`⇄`), live inline hunk highlights & sync scroll |
 | `Ctrl+Shift+N` | T-Notes Workspace & Tab Menu | Detach active ticket into single-process top-level **Detached Ticket Window** |
 | `Ctrl+\` / `Alt+Z` | Detached Ticket Window | Toggle inline left-pane ticket picker (`◫ Split`) to mount a ticket into Detached Split |
 | `Alt+Shift+Z` | T-Notes (Compact Split) | Switch active editor pane (`Pane 1/2` ↔ `Pane 2/2`) when Split View is narrow |
@@ -175,10 +215,14 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Enter` (in History Search bar) | History Search Page | Run immediate FTS5 search without waiting for debounce |
 | `↓` (in History Search bar) | History Search Page | Jump keyboard focus into matching results list |
 | `Esc` | History Search Page | Clear active search text, or return to active ticket tabs |
-| `Ctrl+K` | Application-Wide | Open **Quick Command Palette** (tabs, archive, templates, badges, M365) |
-| `Ctrl+Alt+Q` | Application-Wide | Open **Tech Quick-Tools & Smart Entity Extractor** |
+| `Ctrl+K` | Application-Wide (Main & Detached) | Open **Quick Command Palette** (tabs, archive, templates, badges, M365) |
+| `Ctrl+Alt+Q` | Application-Wide | Open independent non-modal 8-Tab **Tech Quick-Tools & Smart Entity Extractor** (movable across monitors; maximized by default; `F11` toggles full-screen/`1040×720`) |
+| `Ctrl+1` – `Ctrl+8` | Tech Quick-Tools | Switch directly between the 8 Quick-Tools tabs (`Entities`, `Generators`, `Decoders`, `Network/DNS`, `Mail Headers`, `Errors`, `Commands`, `📚Dictionary`) |
+| `F1` | Tech Quick-Tools | Open independent non-modal bilingual (`EN`/`FR-CA`) **❔ Help** guide for the active Quick-Tools tab (reuses open Help window) |
+| `F11` | Tech Quick-Tools / Help / Preferences | Toggle maximize ↔ normal window size |
+| `Esc` | Tech Quick-Tools / Help | Close the active Quick-Tools or Help window |
 | `Ctrl+S` | T-Notes Workspace | Force immediate SQLite flush/save of all pending and dirty notes |
-| `Ctrl+,` | T-Notes Workspace | Open Preferences & Backup Settings dialog |
+| `Ctrl+,` | Application-Wide (Main & Detached) | Open Preferences & Backup Settings dialog (maximized by default; `F11` toggles full-screen/normal) |
 
 ### Tab Navigation & Management
 | Shortcut | Scope | Action |
@@ -206,6 +250,12 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 | `Ctrl+Alt+Shift+T` | Toolbar (`⊞`) / Main & Detached Focused Editor | Insert default `3 × 3` dark-themed rich table with header row (`⊞` opens 8×8 picker) |
 | `Tab` / `Shift+Tab` | Editor (Inside Data Table) | Move to next/previous table cell (`Tab` at bottom-right cell appends a styled new row) |
 | `Ctrl+A` | Editor (Main & Detached, Single + Split View) | Inside Box (rounded callout, nested frame, or CLI code block): selects box text on 1st press, entire ticket on 2nd press (empty box or outside caret selects entire ticket immediately). Multi-cell data tables keep 3-stage select (`cell → table → ticket`). |
+| `Ctrl+Space` | Editor (Main & Detached, Single + Split View) | Trigger Text Auto-Completion (Notepad++-style popup with `User`, `Note`, `Org`, `Tab`, and bilingual EN/FR `IT` suggestions; accepts via `Tab`/`Enter`, `Esc` dismisses) |
+| `Ctrl+D` | Editor (Main & Detached, Single + Split View) | Duplicate current line (or all lines spanned by selection) directly below (single `Ctrl+Z` undo) |
+| `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Editor (Main & Detached, Single + Split View) | Move current line (or selected lines) up or down by one line while preserving selection (single `Ctrl+Z` undo) |
+| `Ctrl+F2` | Editor (Main & Detached, Single + Split View) | Toggle non-destructive line bookmark (`Ctrl+Click` gutter also toggles; survives Detach/Dock) |
+| `F2` / `Shift+F2` | Editor (Main & Detached, Single + Split View) | Jump to next / previous bookmarked line (wraps at EOF/BOF) |
+| `Alt+C` | Editor & Command Palette (Main & Detached) | Open **Column Editor** dialog (prefix/suffix, sequential numbering & MSP/PowerShell presets) |
 | `Ctrl+Click` | Editor (while TTS Reader playing or paused) | Jump ticket reader playback directly to clicked word (preserves `EN`/`FR` voice & speed; skips hyperlinks, checklists, and images) |
 | `Ctrl+Shift+V` | Editor | Paste plain text directly, bypassing HTML/TSV/Markdown table conversion |
 | `Ctrl+Alt+L` | Editor & Toolbar | Insert interactive checklist item (`[ ]`) at cursor |
@@ -250,26 +300,43 @@ All keyboard shortcuts implemented across **T-Notes**, **M365 Launcher**, **Find
 ### Image Editor (Cyber Neon Studio)
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
-| `V` | Image Editor | Activate **Select / Move & Rotate** tool |
+| `V` | Image Editor | Activate **Select / Move & Multi-Select** tool |
 | `P` | Image Editor | Activate **Neon Pen** freehand tool |
 | `H` | Image Editor | Activate **Highlighter** translucent marker tool |
-| `L` | Image Editor | Activate **Laser Straight Line** tool |
+| `L` | Image Editor | Activate **Straight Line** tool |
+| `A` | Image Editor | Activate **Arrow** tool (single/double-head) |
 | `C` | Image Editor | Activate **Circle / Ellipse** tool |
 | `R` | Image Editor | Activate **Rectangle** tool |
-| `T` | Image Editor | Activate **Paint-Style Text Box** tool |
-| `Shift+Drag` | Line & Highlighter Tools | Snap stroke to horizontal, vertical, or 45° diagonal angle |
+| `T` | Image Editor | Activate **Inline On-Canvas Text** tool |
+| `N` | Image Editor | Activate **Numbered Step** badge tool (`1`, `2`, `3`…) |
+| `X` | Image Editor | Activate **PII Redact** tool (Blur / Pixelate / Solid Blackout) |
+| `S` | Image Editor | Activate **Spotlight / Focus Dim** tool |
+| `K` | Image Editor | Activate **Interactive Crop / Expand Canvas** tool (`Enter` applies, `Esc` cancels) |
+| `I` | Image Editor | Activate **Eyedropper** color picker tool |
+| `G` | Image Editor | Toggle viewport **Blueprint Grid** overlay |
+| `F9` | Image Editor | Toggle collapsible right **Inspector Sidebar** (Layers / Image & Resize) |
+| `Shift+Drag` | Line, Arrow & Highlighter | Snap stroke to horizontal, vertical, or 45° diagonal angle |
+| `Shift+Drag` | Rectangle, Circle & Spotlight | Constrain shape to perfect square or circle |
 | `Ctrl+R` | Image Editor | Rotate selected annotation (or last item) 90° clockwise |
 | `[` / `]` | Image Editor (Selected Item) | Rotate selected item `-15°` counter-clockwise / `+15°` clockwise |
+| `Ctrl+]` / `Ctrl+[` | Image Editor (Selected Item) | Bring layer **Forward** / send **Backward** |
+| `Ctrl+Shift+]` / `Ctrl+Shift+[` | Image Editor (Selected Item) | Bring layer to **Front** / send to **Back** |
+| `Ctrl+D` | Image Editor (Selected Item) | Duplicate selected layer(s) |
+| `Ctrl+C` / `Ctrl+V` | Image Editor | Copy selected layer(s); paste external clipboard image as overlay layer or internal layers |
+| `Ctrl+Shift+C` | Image Editor | Copy edited image directly to system clipboard |
+| `Ctrl+Shift+S` | Image Editor | Save edited image as PNG or JPEG |
+| `Ctrl+Enter` (Inline Text) | Image Editor Inline Text | Commit inline text box (`Esc` cancels) |
 | `Shift+Drag` (Rotation Handle) | Image Editor (Selected Item) | Snap rotation to 15° increments |
-| `Arrow Keys` | Image Editor (Selected Item) | Nudge selected annotation by `1 px` |
-| `Shift+Arrow Keys` | Image Editor (Selected Item) | Nudge selected annotation by `10 px` |
-| `Delete` / `Backspace` | Image Editor (Selected Item) | Remove selected annotation item |
-| `Esc` | Image Editor Canvas | Clear current item selection |
-| `Ctrl+Z` | Image Editor | Undo last annotation step (up to 40 steps) |
-| `Ctrl+Y` / `Ctrl+Shift+Z` | Image Editor | Redo undone annotation step |
-| `Ctrl++` / `Ctrl+=` / `Ctrl+Wheel Up` | Image Editor | Zoom canvas in (+25%, up to 500%) |
-| `Ctrl+-` / `Ctrl+Wheel Down` | Image Editor | Zoom canvas out (-20%, down to 25%) |
-| `Ctrl+0` | Image Editor | Reset canvas zoom to `100%` (1:1 fit) and recenter pan |
+| `Arrow Keys` / `Shift+Arrow Keys` | Image Editor (Selected Item) | Nudge selected annotation(s) by `1 px` / `10 px` |
+| `Delete` / `Backspace` | Image Editor (Selected Item) | Remove selected annotation item(s) |
+| `Esc` | Image Editor | Layered cancel: inline text → crop → selection → close (with unsaved-edit confirmation) |
+| `Ctrl+Z` | Image Editor | Undo last step (up to 40 steps; cleared on Burn-in Redactions) |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Image Editor | Redo undone step |
+| `Ctrl++` / `Ctrl+=` / `Ctrl+Wheel Up` | Image Editor | Cursor-centered zoom in (up to 800%) |
+| `Ctrl+-` / `Ctrl+Wheel Down` | Image Editor | Cursor-centered zoom out (down to 25%) |
+| `Ctrl+0` | Image Editor | **Fit** image to canvas and recenter pan |
+| `Ctrl+1` | Image Editor | Zoom to true **`1:1` actual pixels** |
+| `Space+Drag` / Middle or Right-Drag | Image Editor | Pan canvas smoothly |
 | `F11` (or Double-Click Top Bar) | Image Editor | Toggle maximized full-screen vs. `1020×680` window |
 
 ### Command Palette & Modal Dialogs

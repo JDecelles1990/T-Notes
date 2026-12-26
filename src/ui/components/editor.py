@@ -1,6 +1,7 @@
 """Customized QTextEdit for rich text, screenshots, drag-drop, and clickable links."""
 
 import base64
+from dataclasses import replace as _dc_replace
 import html as html_stdlib
 import math
 import uuid
@@ -44,6 +45,7 @@ from PySide6.QtGui import (
     QShortcut,
     QTextBlock,
     QTextBlockFormat,
+    QTextBlockUserData,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
@@ -67,7 +69,30 @@ from PySide6.QtWidgets import (
 )
 from src.core.constants import LOCAL_IMAGE_URL_PREFIX, LOG_BADGES
 from src.ui.components.cyber_popup_chrome import pick_cyber_color
+from src.core.bookmarks_and_column_ops import (
+    ColumnTransformSpec,
+    apply_column_transform,
+    extract_bookmarked_text,
+    find_next_bookmark_line,
+)
 from src.core.editor_performance import compute_telemetry_debounce_ms
+from src.core.editor_power_ops import (
+    EditorPowerOpsConfig,
+    duplicate_selected_lines,
+    find_occurrence_spans,
+    move_selected_lines,
+    normalize_highlight_needle,
+    remove_duplicate_lines,
+    remove_empty_lines,
+    resolve_auto_wrap_pair,
+    sanitize_editor_power_ops_config,
+    sort_lines,
+    trim_trailing_whitespace,
+)
+from src.core.notepadpp_features_config import (
+    NotepadPPFeaturesConfig,
+    sanitize_notepadpp_features_config,
+)
 from src.core.iridescent_fx import (
     KeystrokePulse,
     TypingSpark,
@@ -105,6 +130,26 @@ from src.core.ollama_actions import (
     is_selection_snapshot_valid,
     normalize_qt_text,
 )
+from src.core.autocomplete_engine import (
+    BILINGUAL_IT_GLOSSARY,
+    AutocompleteConfig,
+    CustomDictionaryEntry,
+    extract_word_prefix,
+    fold_text,
+    normalize_dictionary_candidate,
+    parse_custom_dictionary,
+    rank_suggestions,
+    sanitize_autocomplete_config,
+    tokenize_document_words,
+)
+from src.core.spellcheck_engine import (
+    BilingualSpellChecker,
+    SpellCheckConfig,
+    extract_whitelist_tokens,
+    get_shared_spellchecker,
+    is_spellchecker_available,
+    sanitize_spellcheck_config,
+)
 from src.services.image_service import ImageService
 from src.services.ollama_action_service import (
     convert_selection_to_checklists,
@@ -112,6 +157,9 @@ from src.services.ollama_action_service import (
 )
 from src.services.ollama_client import OllamaClient
 from src.ui.components.aurora_tooltip import hide_aurora_tooltip, show_aurora_tooltip
+from src.ui.components.autocomplete_popup import AutocompletePopup
+from src.ui.components.document_map import DocumentMapWidget
+from src.ui.components.line_number_gutter import LineNumberGutter
 from src.ui.components.iridescent_glass_menu import (
     IridescentGlassMenu,
     is_global_glass_menu_enabled,
@@ -125,11 +173,20 @@ from src.ui.components.neon_scrollbar import (
 )
 from src.ui.components.ollama_context_menu import OllamaContextMenuController
 from src.ui.dialogs.ai_selection_preview_dialog import AiSelectionPreviewDialog
+from src.ui.dialogs.column_editor_dialog import ColumnEditorDialog
 from src.ui.dialogs.resize_image_dialog import ResizeImageDialog
 from src.ui.dialogs.screenshot_ocr_dialog import ScreenshotOcrDialog
 from src.ui.components.find_replace_bar import FindReplaceBar
 from src.ui.components.floating_tts_pill import FloatingTtsPill
 from src.ui.components.selection_mini_bar import SelectionMiniBar
+
+
+class _TicketBlockUserData(QTextBlockUserData):
+    """Non-destructive per-block metadata attached inside QTextDocument (survives edits & detach/dock)."""
+
+    def __init__(self, *, bookmarked: bool = False) -> None:
+        super().__init__()
+        self.bookmarked: bool = bool(bookmarked)
 
 
 class TechPadEditor(QTextEdit):
@@ -142,6 +199,9 @@ class TechPadEditor(QTextEdit):
     checklist_stats_changed = Signal(int, int, int)  # Emits scratchpad_id, completed, total
     editor_focused = Signal(int)                      # Emits scratchpad_id when focus enters editor
     drag_state_changed = Signal(bool)                 # Emits True while left-button drag selecting
+    add_custom_dictionary_requested = Signal(str)     # Emits normalized selection text for custom dictionary
+    spellcheck_word_ignored = Signal(str)             # Emits word ignored for the current session
+    bookmarks_changed = Signal()                      # Emits when line bookmarks change on active document
 
     URL_PATTERN = re.compile(r'((?:https?://|www\.)[^\s<>"\'\)]+)', re.IGNORECASE)
     CHECKBOX_UNCHECKED_HTML = '<a href="task://toggle" style="color: #4ade80; text-decoration: none; font-family: Consolas, monospace; font-size: 13px; font-weight: bold;">[ ]</a>&nbsp;'
@@ -174,6 +234,8 @@ class TechPadEditor(QTextEdit):
 
         # In-memory dictionary holding unsaved image bytes {image_name: bytes}
         self.in_memory_images: Dict[str, bytes] = {}
+        # Pending non-destructive edit metadata {image_name: {"original_image_data": bytes, "edit_state_json": str}}
+        self.in_memory_image_edits: Dict[str, Dict[str, Any]] = {}
         self._pressed_anchor = ""
         self._pressed_pos: QPoint = QPoint()
 
@@ -211,12 +273,18 @@ class TechPadEditor(QTextEdit):
         self._resize_current_height: int = 0
         self._resize_aspect_ratio: float = 1.0
 
+        self._user_hscroll_active: bool = False
+        self._clamping_hscroll: bool = False
+        self._bound_hbar = None
+        self._bound_vbar = None
         self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         install_iridescent_scrollbars(
             self,
             vertical_policy=Qt.ScrollBarPolicy.ScrollBarAsNeeded,
             horizontal_policy=Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
         )
+        self._bind_horizontal_scrollbar(self.horizontalScrollBar())
+        self._bind_vertical_scrollbar(self.verticalScrollBar())
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.viewport().installEventFilter(self)
@@ -253,6 +321,44 @@ class TechPadEditor(QTextEdit):
         self._active_ai_preview_dialog: Optional[AiSelectionPreviewDialog] = None
         self._active_screenshot_ocr_dialog: Optional[ScreenshotOcrDialog] = None
 
+        # Notepad++-style Text Auto-Completion (debounced 80 ms word indexer, zero focus steal)
+        self._autocomplete_config: AutocompleteConfig = AutocompleteConfig()
+        self._custom_dictionary_entries: list[CustomDictionaryEntry] = []
+        self._custom_dictionary_folded: set[str] = set()
+        self._ticket_word_cache: list[str] = []
+        self._completion_context_provider: Optional[Callable[[], tuple[list[str], list[str]]]] = None
+        self._autocomplete_popup: Optional[AutocompletePopup] = None
+        self._word_index_timer = QTimer(self)
+        self._word_index_timer.setSingleShot(True)
+        self._word_index_timer.setInterval(80)
+        self._word_index_timer.timeout.connect(self._rebuild_ticket_word_cache)
+
+        # Notepad++ Pass 1: Line Numbers Gutter, Smart Occurrence Highlighting, Line Ops & Auto-Wrap
+        self._notepadpp_features_config: NotepadPPFeaturesConfig = NotepadPPFeaturesConfig()
+        self._power_ops_config: EditorPowerOpsConfig = EditorPowerOpsConfig()
+        self._bookmark_extra_selections: list = []
+        self._diff_extra_selections: list = []
+        self._spellcheck_config: SpellCheckConfig = SpellCheckConfig()
+        self._spellchecker: BilingualSpellChecker = get_shared_spellchecker()
+        self._spellcheck_selections: list = []
+        self._spellcheck_active_spans: list[tuple[int, int, str]] = []
+        self._spellcheck_custom_whitelist: set[str] = set()
+        self._spellcheck_company_provider: Optional[Callable[[], list[str]]] = None
+        self._spellcheck_company_cache: Optional[set[str]] = None
+        self._spellcheck_timer = QTimer(self)
+        self._spellcheck_timer.setSingleShot(True)
+        self._spellcheck_timer.setInterval(400)
+        self._spellcheck_timer.timeout.connect(self._run_spellcheck_pass)
+        self._smart_highlight_selections: list = []
+        self._smart_highlight_timer = QTimer(self)
+        self._smart_highlight_timer.setSingleShot(True)
+        self._smart_highlight_timer.setInterval(60)
+        self._smart_highlight_timer.timeout.connect(self._update_smart_highlights)
+        self.selectionChanged.connect(self._on_selection_changed_for_smart_highlight)
+        self._line_number_gutter = LineNumberGutter(self)
+        self._document_map = DocumentMapWidget(self)
+        self.apply_notepadpp_features_config(self._notepadpp_features_config)
+
         # Keyboard Zoom Shortcuts (Ctrl++, Ctrl+=, Ctrl+-, Ctrl+0)
         QShortcut(QKeySequence("Ctrl++"), self, self.zoom_in, context=Qt.WidgetWithChildrenShortcut)
         QShortcut(QKeySequence("Ctrl+="), self, self.zoom_in, context=Qt.WidgetWithChildrenShortcut)
@@ -266,6 +372,8 @@ class TechPadEditor(QTextEdit):
             applied = min(steps, self.MAX_ZOOM_LEVEL - self._zoom_level)
             self.zoomIn(applied)
             self._zoom_level += applied
+            if hasattr(self, "_line_number_gutter"):
+                self._line_number_gutter.update_width(force=True)
             self._show_zoom_indicator()
 
     def zoom_out(self, steps: int = 1) -> None:
@@ -274,6 +382,8 @@ class TechPadEditor(QTextEdit):
             applied = min(steps, self._zoom_level - self.MIN_ZOOM_LEVEL)
             self.zoomOut(applied)
             self._zoom_level -= applied
+            if hasattr(self, "_line_number_gutter"):
+                self._line_number_gutter.update_width(force=True)
             self._show_zoom_indicator()
 
     def reset_zoom(self) -> None:
@@ -283,6 +393,8 @@ class TechPadEditor(QTextEdit):
         elif self._zoom_level < 0:
             self.zoomIn(-self._zoom_level)
         self._zoom_level = 0
+        if hasattr(self, "_line_number_gutter"):
+            self._line_number_gutter.update_width(force=True)
         self._show_zoom_indicator()
 
     def get_zoom_level(self) -> int:
@@ -314,14 +426,18 @@ class TechPadEditor(QTextEdit):
                 if step_px == 0:
                     step_px = -1 if dy > 0 else 1
                 hbar = self.horizontalScrollBar()
+                self._user_hscroll_active = True
                 hbar.setValue(hbar.value() + step_px)
+                self._user_hscroll_active = hbar.value() > 0
             elif dx != 0:
                 # Dedicated horizontal wheel/tilt: Right -> Scroll Right, Left -> Scroll Left
                 step_px = int(round(dx * 0.5))
                 if step_px == 0:
                     step_px = 1 if dx > 0 else -1
                 hbar = self.horizontalScrollBar()
+                self._user_hscroll_active = True
                 hbar.setValue(hbar.value() + step_px)
+                self._user_hscroll_active = hbar.value() > 0
             event.accept()
             return
 
@@ -339,6 +455,7 @@ class TechPadEditor(QTextEdit):
         # 4. Standard Wheel (no modifiers) -> Normal vertical scroll
         if event.angleDelta().y() != 0:
             self._tts_user_scroll_pause_until = time.monotonic() + 2.5
+        self.hide_autocomplete_popup()
         self.hide_selection_mini_bar()
         super().wheelEvent(event)
 
@@ -366,6 +483,14 @@ class TechPadEditor(QTextEdit):
                 sb.apply_visual_effects(sanitized)
         if getattr(self, "_tts_pill", None) is not None:
             self._tts_pill.apply_theme(sanitized.theme_mode)
+        if getattr(self, "_autocomplete_popup", None) is not None:
+            self._autocomplete_popup.apply_theme(sanitized.theme_mode)
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.apply_visual_effects(sanitized)
+        if getattr(self, "_document_map", None) is not None:
+            self._document_map.apply_theme(sanitized.theme_mode)
+        if getattr(self, "_smart_highlight_selections", None):
+            self._update_smart_highlights()
 
     def set_iridescent_caret_enabled(self, enabled: bool) -> None:
         """Toggles the custom iridescent caret and suppresses/restores native cursorWidth."""
@@ -693,6 +818,93 @@ class TechPadEditor(QTextEdit):
         if not self.hasFocus():
             self.setFocus()
 
+    def _bind_horizontal_scrollbar(self, hbar) -> None:
+        old_hbar = getattr(self, "_bound_hbar", None)
+        if old_hbar is hbar:
+            return
+        if old_hbar is not None:
+            try:
+                old_hbar.valueChanged.disconnect(self._on_horizontal_scroll_changed)
+            except (RuntimeError, TypeError):
+                pass
+        self._bound_hbar = hbar
+        if hbar is not None:
+            hbar.valueChanged.connect(self._on_horizontal_scroll_changed)
+
+    def setHorizontalScrollBar(self, scrollbar) -> None:  # noqa: N802
+        super().setHorizontalScrollBar(scrollbar)
+        self._bind_horizontal_scrollbar(scrollbar)
+
+    def _bind_vertical_scrollbar(self, vbar) -> None:
+        old_vbar = getattr(self, "_bound_vbar", None)
+        if old_vbar is vbar:
+            return
+        if old_vbar is not None:
+            try:
+                old_vbar.valueChanged.disconnect(self._on_vertical_scroll_for_spellcheck)
+            except (RuntimeError, TypeError):
+                pass
+        self._bound_vbar = vbar
+        if vbar is not None:
+            vbar.valueChanged.connect(self._on_vertical_scroll_for_spellcheck)
+
+    def setVerticalScrollBar(self, scrollbar) -> None:  # noqa: N802
+        super().setVerticalScrollBar(scrollbar)
+        self._bind_vertical_scrollbar(scrollbar)
+
+    def _on_vertical_scroll_for_spellcheck(self, _value: int) -> None:
+        if not getattr(self, "_spellcheck_config", SpellCheckConfig()).enabled:
+            return
+        if not getattr(self, "_content_loaded", True):
+            return
+        timer = getattr(self, "_spellcheck_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start(150)
+
+    def _on_horizontal_scroll_changed(self, value: int) -> None:
+        if getattr(self, "_clamping_hscroll", False):
+            return
+        if value == 0:
+            self._user_hscroll_active = False
+            return
+        if not getattr(self, "_user_hscroll_active", False):
+            hbar = self.horizontalScrollBar()
+            if hbar is not None:
+                self._clamping_hscroll = True
+                try:
+                    hbar.setValue(0)
+                finally:
+                    self._clamping_hscroll = False
+                vp = self.viewport()
+                if vp is not None:
+                    vp.update()
+
+    def reset_horizontal_scroll(self) -> None:
+        """Clears any unintended horizontal scroll offset so line 0 stays flush beside the gutter."""
+        self._user_hscroll_active = False
+        hbar = self.horizontalScrollBar()
+        if hbar is not None and hbar.value() != 0:
+            self._clamping_hscroll = True
+            try:
+                hbar.setValue(0)
+            finally:
+                self._clamping_hscroll = False
+            vp = self.viewport()
+            if vp is not None:
+                vp.update()
+
+    def sync_editor_overlays(self, *, force: bool = False) -> None:
+        """Re-verifies gutter/minimap viewport margins, overlay geometry, and document wrap width."""
+        gutter = getattr(self, "_line_number_gutter", None)
+        if gutter is not None:
+            gutter.update_width(force=force)
+            gutter.update_geometry()
+        doc_map = getattr(self, "_document_map", None)
+        if doc_map is not None:
+            doc_map.update_margin(force=force)
+            doc_map.update_geometry()
+        self.sync_document_width()
+
     def sync_document_width(self) -> None:
         """Ensures WidgetWidth wrapping and syncs textWidth only when visible and viewport width changes (> 1 px)."""
         if not getattr(self, "_content_loaded", True):
@@ -701,6 +913,10 @@ class TechPadEditor(QTextEdit):
             self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         if self.horizontalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
             self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if not getattr(self, "_user_hscroll_active", False):
+            hbar = self.horizontalScrollBar()
+            if hbar is not None and hbar.value() != 0:
+                self.reset_horizontal_scroll()
         if not self.isVisible():
             return
         vw = self.viewport().width()
@@ -712,14 +928,63 @@ class TechPadEditor(QTextEdit):
             return
         doc.setTextWidth(target)
 
+    def setDocument(self, document) -> None:
+        if hasattr(self, "_spellcheck_timer"):
+            self._spellcheck_timer.stop()
+            self._spellcheck_company_cache = None
+        if hasattr(self, "_spellcheck_selections"):
+            self._spellcheck_selections = []
+            self._spellcheck_active_spans = []
+        if hasattr(self, "_smart_highlight_selections"):
+            self._smart_highlight_selections = []
+        if hasattr(self, "_diff_extra_selections"):
+            self._diff_extra_selections = []
+        if hasattr(self, "_find_extra_selections"):
+            self._find_extra_selections = []
+        if hasattr(self, "_tts_extra_selections"):
+            self._tts_extra_selections = []
+        if hasattr(self, "_bookmark_extra_selections"):
+            self._bookmark_extra_selections = []
+        # Clear Qt's internal extraSelections list while the previous QTextDocument is still alive
+        # to avoid Qt C++ dereferencing dangling cursors after setDocument() replaces it.
+        self.setExtraSelections([])
+        super().setDocument(document)
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.rebind_document()
+        if getattr(self, "_document_map", None) is not None:
+            self._document_map.rebind_document()
+        if hasattr(self, "_bookmark_extra_selections"):
+            self._refresh_bookmark_highlights()
+            self.bookmarks_changed.emit()
+        if hasattr(self, "_spellcheck_timer"):
+            if self._spellcheck_config.enabled and self.isVisible() and getattr(self, "_content_loaded", True):
+                self._schedule_spellcheck(150)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.StyleChange,
+            QEvent.Type.FontChange,
+            QEvent.Type.Polish,
+            QEvent.Type.PolishRequest,
+        ):
+            self.sync_editor_overlays(force=True)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self.sync_document_width()
+        self.sync_editor_overlays()
+        self.reset_horizontal_scroll()
         self._sync_caret_timer_state()
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.resume_animation()
+        if getattr(self, "_spellcheck_config", SpellCheckConfig()).enabled and getattr(self, "_content_loaded", True):
+            self._schedule_spellcheck(150)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.sync_document_width()
+        self.sync_editor_overlays()
+        if not getattr(self, "_user_hscroll_active", False):
+            self.reset_horizontal_scroll()
         if hasattr(self, "find_replace_bar") and self.find_replace_bar and self.find_replace_bar.isVisible():
             self.find_replace_bar.reposition()
         if getattr(self, "_tts_pill", None) is not None and self._tts_pill.isVisible():
@@ -748,11 +1013,384 @@ class TechPadEditor(QTextEdit):
     def reset_tts_scroll_pause(self) -> None:
         self._tts_user_scroll_pause_until = 0.0
 
-    def _apply_merged_extra_selections(self) -> None:
-        merged = list(getattr(self, "_find_extra_selections", ())) + list(
-            getattr(self, "_tts_extra_selections", ())
+    def _refresh_extra_selections(self) -> None:
+        """Merges Bookmarks -> Split-View Diff -> Spell-Check -> Smart Occurrence -> Find/Replace -> TTS."""
+        doc = self.document()
+        raw = (
+            list(getattr(self, "_bookmark_extra_selections", ()))
+            + list(getattr(self, "_diff_extra_selections", ()))
+            + list(getattr(self, "_spellcheck_selections", ()))
+            + list(getattr(self, "_smart_highlight_selections", ()))
+            + list(getattr(self, "_find_extra_selections", ()))
+            + list(getattr(self, "_tts_extra_selections", ()))
         )
+        if doc is not None:
+            merged = [
+                sel
+                for sel in raw
+                if not sel.cursor.isNull() and sel.cursor.document() is doc
+            ]
+        else:
+            merged = raw
         self.setExtraSelections(merged)
+
+    # -- Offline Bilingual (EN/FR) Spell-Checker (Non-Destructive ExtraSelection) --
+    _SPELLCHECK_MONO_FAMILIES: tuple[str, ...] = (
+        "consolas",
+        "courier new",
+        "courier",
+        "monospace",
+        "cascadia",
+        "fira code",
+        "jetbrains mono",
+    )
+
+    def get_spellcheck_config(self) -> SpellCheckConfig:
+        return self._spellcheck_config
+
+    def _clear_spellcheck_selections(self) -> None:
+        had_items = bool(getattr(self, "_spellcheck_selections", None))
+        self._spellcheck_selections = []
+        self._spellcheck_active_spans = []
+        if had_items:
+            self._refresh_extra_selections()
+
+    def _prune_stale_spellcheck_selections(self) -> None:
+        """Drops collapsed or mismatched spell-check ExtraSelections immediately on edits."""
+        sels = getattr(self, "_spellcheck_selections", None)
+        spans = getattr(self, "_spellcheck_active_spans", None)
+        if not sels or not spans:
+            return
+        kept_sels: list = []
+        kept_spans: list[tuple[int, int, str]] = []
+        changed = len(sels) != len(spans)
+        for sel, span in zip(sels, spans):
+            cur = sel.cursor
+            if not cur.isNull() and cur.hasSelection() and cur.selectedText() == span[2]:
+                kept_sels.append(sel)
+                kept_spans.append(span)
+            else:
+                changed = True
+        if changed:
+            self._spellcheck_selections = kept_sels
+            self._spellcheck_active_spans = kept_spans
+            self._refresh_extra_selections()
+
+    def _schedule_spellcheck(self, delay_ms: int = 400) -> None:
+        if not getattr(self, "_spellcheck_config", SpellCheckConfig()).enabled:
+            return
+        if not getattr(self, "_content_loaded", True) or not is_spellchecker_available():
+            return
+        timer = getattr(self, "_spellcheck_timer", None)
+        if timer is not None:
+            timer.start(max(1, int(delay_ms)))
+
+    def apply_spellcheck_config(self, config: SpellCheckConfig) -> None:
+        """Applies SpellCheckConfig live without mutating QTextDocument HTML or dirty state."""
+        cfg = sanitize_spellcheck_config(config)
+        self._spellcheck_config = cfg
+        if not cfg.enabled or not is_spellchecker_available():
+            if hasattr(self, "_spellcheck_timer"):
+                self._spellcheck_timer.stop()
+            self._clear_spellcheck_selections()
+            return
+        if getattr(self, "_content_loaded", True) and not getattr(self, "_loading_content", False):
+            self.run_spellcheck_now()
+
+    def set_spellcheck_company_provider(
+        self,
+        provider: Optional[Callable[[], list[str]]],
+    ) -> None:
+        """Installs a callback returning linked company/contact terms without SQL in the editor."""
+        self._spellcheck_company_provider = provider
+        self._spellcheck_company_cache = None
+
+    def refresh_spellcheck_company_context(self) -> None:
+        """Invalidates cached company/contact whitelist terms and re-checks if active."""
+        self._spellcheck_company_cache = None
+        if (
+            getattr(self, "_spellcheck_config", SpellCheckConfig()).enabled
+            and getattr(self, "_content_loaded", True)
+            and self.isVisible()
+        ):
+            self.run_spellcheck_now()
+
+    def _get_spellcheck_company_whitelist(self) -> set[str]:
+        if self._spellcheck_company_cache is not None:
+            return self._spellcheck_company_cache
+        provider = getattr(self, "_spellcheck_company_provider", None)
+        if not callable(provider):
+            self._spellcheck_company_cache = set()
+            return self._spellcheck_company_cache
+        try:
+            raw_terms = provider() or ()
+            self._spellcheck_company_cache = extract_whitelist_tokens(raw_terms)
+        except Exception:
+            self._spellcheck_company_cache = set()
+        return self._spellcheck_company_cache
+
+    def _is_spellcheck_skipped_block(self, block: QTextBlock) -> bool:
+        """True for dividers, 1x1 CLI code blocks, #252526 code containers, and pure monospace code lines."""
+        if not block.isValid():
+            return True
+        if self._is_divider_block(block):
+            return True
+        if self._find_cli_code_block_range(block) is not None:
+            return True
+
+        tbl = QTextCursor(block).currentTable()
+        if tbl is not None and tbl.rows() == 1 and tbl.columns() == 1:
+            tbl_fmt = tbl.format()
+            tbl_bg = tbl_fmt.background().color().name().lower()
+            cell_bg = tbl.cellAt(0, 0).format().background().color().name().lower()
+            if self.CLI_CODE_BG_HEX in (tbl_bg, cell_bg):
+                return True
+            if self._find_rounded_box_on_table(tbl) is None and not self._is_data_table(tbl):
+                return True
+
+        # Skip pure monospace <pre>/<code> blocks (ignoring task://toggle anchors so checklists still get checked)
+        has_alpha_non_anchor = False
+        all_mono = True
+        it = block.begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            if frag.isValid():
+                txt = frag.text()
+                cf = frag.charFormat()
+                if not cf.isAnchor() and any(ch.isalpha() for ch in txt):
+                    has_alpha_non_anchor = True
+                    fam = str(cf.font().family() or "").lower()
+                    is_mono = any(
+                        m in fam for m in self._SPELLCHECK_MONO_FAMILIES
+                    ) or bool(cf.fontFixedPitch())
+                    if not is_mono:
+                        all_mono = False
+                        break
+            it += 1
+        return bool(has_alpha_non_anchor and all_mono)
+
+    def _get_spellcheck_block_range(self, buffer_blocks: int = 25) -> tuple[int, int]:
+        doc = self.document()
+        if doc is None or doc.blockCount() <= 0:
+            return (0, -1)
+        last_doc_idx = doc.blockCount() - 1
+        vp = self.viewport()
+        if vp is None or not self.isVisible() or vp.height() <= 0:
+            return (0, min(last_doc_idx, max(0, buffer_blocks * 2)))
+        top_blk = self.cursorForPosition(QPoint(4, 2)).block()
+        bot_blk = self.cursorForPosition(QPoint(4, max(2, vp.height() - 2))).block()
+        first_idx = top_blk.blockNumber() if top_blk.isValid() else 0
+        last_idx = bot_blk.blockNumber() if bot_blk.isValid() else last_doc_idx
+        if last_idx < first_idx:
+            first_idx, last_idx = last_idx, first_idx
+        return (
+            max(0, first_idx - buffer_blocks),
+            min(last_doc_idx, last_idx + buffer_blocks),
+        )
+
+    def run_spellcheck_now(self) -> None:
+        """Cancels any pending debounce timer and immediately runs viewport spell-checking."""
+        timer = getattr(self, "_spellcheck_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._run_spellcheck_pass()
+
+    def _run_spellcheck_pass(self) -> None:
+        cfg = getattr(self, "_spellcheck_config", SpellCheckConfig())
+        if (
+            not cfg.enabled
+            or not is_spellchecker_available()
+            or not getattr(self, "_content_loaded", True)
+            or getattr(self, "_loading_content", False)
+        ):
+            self._clear_spellcheck_selections()
+            return
+
+        doc = self.document()
+        if doc is None or doc.blockCount() <= 0:
+            self._clear_spellcheck_selections()
+            return
+
+        first_idx, last_idx = self._get_spellcheck_block_range(buffer_blocks=25)
+        if last_idx < first_idx:
+            self._clear_spellcheck_selections()
+            return
+
+        whitelist = self._spellcheck_custom_whitelist | self._get_spellcheck_company_whitelist()
+        fmt = QTextCharFormat()
+        fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SpellCheckUnderline)
+        fmt.setUnderlineColor(QColor("#ff5370"))
+
+        new_selections: list = []
+        new_spans: list[tuple[int, int, str]] = []
+        max_pos = max(0, doc.characterCount() - 1)
+
+        blk = doc.findBlockByNumber(first_idx)
+        while blk.isValid() and blk.blockNumber() <= last_idx:
+            if not self._is_spellcheck_skipped_block(blk):
+                blk_text = blk.text()
+                if blk_text:
+                    spans = self._spellchecker.find_misspellings(
+                        blk_text,
+                        language=cfg.language,
+                        extra_whitelist=whitelist,
+                    )
+                    blk_pos = blk.position()
+                    for span in spans:
+                        doc_start = max(0, min(blk_pos + span.start, max_pos))
+                        doc_end = max(doc_start, min(doc_start + span.length, max_pos))
+                        if doc_end <= doc_start:
+                            continue
+                        cur = QTextCursor(doc)
+                        cur.setPosition(doc_start)
+                        cur.setPosition(doc_end, QTextCursor.MoveMode.KeepAnchor)
+                        sel = QTextEdit.ExtraSelection()
+                        sel.cursor = cur
+                        sel.format = fmt
+                        new_selections.append(sel)
+                        new_spans.append((doc_start, doc_end, span.word))
+            blk = blk.next()
+
+        self._spellcheck_selections = new_selections
+        self._spellcheck_active_spans = new_spans
+        self._refresh_extra_selections()
+
+    def _find_misspelled_span_at_pos(self, pos: QPoint) -> Optional[tuple[int, int, str]]:
+        spans = getattr(self, "_spellcheck_active_spans", ())
+        if not spans:
+            return None
+        click_pos = self.cursorForPosition(pos).position()
+        for start, end, word in spans:
+            if start <= click_pos < end:
+                return (start, end, word)
+        for start, end, word in spans:
+            if click_pos == end:
+                return (start, end, word)
+        return None
+
+    def _replace_misspelled_span(self, doc_start: int, doc_end: int, replacement: str) -> bool:
+        """Replaces only [doc_start, doc_end] in one undo step while preserving character formatting."""
+        if self.isReadOnly() or not replacement:
+            return False
+        doc = self.document()
+        if doc is None:
+            return False
+        max_pos = max(0, doc.characterCount() - 1)
+        start = max(0, min(int(doc_start), max_pos))
+        end = max(start, min(int(doc_end), max_pos))
+        if end <= start:
+            return False
+
+        # Probe char format from inside the misspelled word (not before it)
+        probe = QTextCursor(doc)
+        probe.setPosition(start)
+        probe.setPosition(min(start + 1, end), QTextCursor.MoveMode.KeepAnchor)
+        preserved_fmt = QTextCharFormat(probe.charFormat())
+
+        cur = self.textCursor()
+        cur.beginEditBlock()
+        try:
+            cur.setPosition(start)
+            cur.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            cur.insertText(replacement, preserved_fmt)
+        finally:
+            cur.endEditBlock()
+        self.setTextCursor(cur)
+        self.run_spellcheck_now()
+        return True
+
+    def _ignore_spellcheck_word_for_session(self, word: str) -> None:
+        if not word:
+            return
+        self._spellchecker.ignore_for_session(word)
+        self.run_spellcheck_now()
+        self.spellcheck_word_ignored.emit(word)
+
+    def _apply_merged_extra_selections(self) -> None:
+        self._refresh_extra_selections()
+
+    def set_diff_highlights(self, line_highlights: list, inline_spans: list) -> None:
+        """Applies non-destructive Split-View Diff line and inline ExtraSelections."""
+        doc = self.document()
+        if doc is None:
+            return
+        selections: list = []
+
+        line_colors = {
+            "removed": QColor(251, 113, 133, 43),   # rgba(251, 113, 133, 0.17)
+            "added": QColor(52, 211, 153, 43),     # rgba(52, 211, 153, 0.17)
+            "changed": QColor(251, 191, 36, 36),   # rgba(251, 191, 36, 0.14)
+        }
+        inline_colors = {
+            "removed": QColor(251, 113, 133, 92),  # rgba(251, 113, 133, 0.36)
+            "added": QColor(52, 211, 153, 92),     # rgba(52, 211, 153, 0.36)
+        }
+
+        for hl in line_highlights or ():
+            blk = doc.findBlockByNumber(int(hl.line_index))
+            if not blk.isValid():
+                continue
+            bg = line_colors.get(hl.kind)
+            if bg is None:
+                continue
+            cur = QTextCursor(blk)
+            cur.clearSelection()
+            fmt = QTextCharFormat()
+            fmt.setBackground(bg)
+            fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = cur
+            sel.format = fmt
+            selections.append(sel)
+
+        for sp in inline_spans or ():
+            blk = doc.findBlockByNumber(int(sp.line_index))
+            if not blk.isValid():
+                continue
+            bg = inline_colors.get(sp.kind)
+            if bg is None:
+                continue
+            blk_len = len(blk.text())
+            s_col = max(0, min(int(sp.start_col), blk_len))
+            e_col = max(s_col, min(int(sp.end_col), blk_len))
+            if e_col <= s_col:
+                continue
+            cur = QTextCursor(doc)
+            cur.setPosition(blk.position() + s_col)
+            cur.setPosition(blk.position() + e_col, QTextCursor.MoveMode.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setBackground(bg)
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = cur
+            sel.format = fmt
+            selections.append(sel)
+
+        self._diff_extra_selections = selections
+        self._refresh_extra_selections()
+
+    def clear_diff_highlights(self) -> None:
+        """Clears Split-View Diff ExtraSelections without mutating the document."""
+        if getattr(self, "_diff_extra_selections", None):
+            self._diff_extra_selections = []
+            self._refresh_extra_selections()
+
+    def scroll_to_line(self, line_index: int) -> None:
+        """Scrolls viewport cleanly to line_index without altering document content or dirty state."""
+        doc = self.document()
+        if doc is None or doc.blockCount() <= 0:
+            return
+        clamped = max(0, min(int(line_index), doc.blockCount() - 1))
+        blk = doc.findBlockByNumber(clamped)
+        if not blk.isValid():
+            return
+        cur = QTextCursor(blk)
+        rect = self.cursorRect(cur)
+        vbar = self.verticalScrollBar()
+        if vbar is None:
+            return
+        vp_h = self.viewport().height()
+        target = vbar.value() + rect.top() - max(24, vp_h // 4)
+        vbar.setValue(max(vbar.minimum(), min(vbar.maximum(), int(target))))
 
     def set_find_extra_selections(self, selections: list) -> None:
         self._find_extra_selections = list(selections or ())
@@ -853,6 +1491,13 @@ class TechPadEditor(QTextEdit):
         doc = self.document()
         char_count = doc.characterCount() if doc is not None else 0
         self._checklist_scan_timer.start(compute_telemetry_debounce_ms(char_count))
+        if getattr(self, "_autocomplete_config", AutocompleteConfig()).enabled:
+            self._word_index_timer.start(80)
+        if getattr(self, "_bookmark_extra_selections", None):
+            self._refresh_bookmark_highlights()
+        self._prune_stale_spellcheck_selections()
+        if getattr(self, "_spellcheck_config", SpellCheckConfig()).enabled:
+            self._schedule_spellcheck(400)
 
     _CONSTRAINED_STYLE_PROP_RE = re.compile(
         r"(?:^|;)\s*(?:width|max-width|min-width|margin-right|padding-right|margin-left|padding-left|float|position|table-layout)\s*:[^;]*",
@@ -985,12 +1630,14 @@ class TechPadEditor(QTextEdit):
             return html_content
 
         def _replace(match: re.Match) -> str:
+            raw_tbl = match.group(0)
             if (
-                cls._is_divider_table(match.group(0))
-                or cls._is_rounded_box_table(match.group(0))
-                or cls._is_data_table_html(match.group(0))
+                cls._is_divider_table(raw_tbl)
+                or cls._is_rounded_box_table(raw_tbl)
+                or cls._is_data_table_html(raw_tbl)
+                or cls.CLI_CODE_BG_HEX in raw_tbl.lower()
             ):
-                return match.group(0)
+                return raw_tbl
             inner = match.group(1)
             if "<table" in inner.lower():
                 return match.group(0)
@@ -1675,8 +2322,845 @@ class TechPadEditor(QTextEdit):
 
         QApplication.clipboard().setMimeData(mime_data)
 
+    # -- Notepad++-Style Auto-Completion & Custom Dictionary -------------------
+    def _ensure_autocomplete_popup(self) -> AutocompletePopup:
+        if self._autocomplete_popup is None:
+            popup = AutocompletePopup(self)
+            popup.apply_theme(self._fx_config.theme_mode)
+            popup.item_accepted.connect(self._accept_autocomplete_text)
+            self._autocomplete_popup = popup
+        return self._autocomplete_popup
+
+    def is_autocomplete_visible(self) -> bool:
+        popup = getattr(self, "_autocomplete_popup", None)
+        return bool(popup is not None and popup.isVisible())
+
+    def hide_autocomplete_popup(self) -> None:
+        popup = getattr(self, "_autocomplete_popup", None)
+        if popup is not None and popup.isVisible():
+            popup.hide()
+
+    def _rebuild_ticket_word_cache(self) -> None:
+        if not getattr(self, "_content_loaded", True):
+            return
+        cfg = getattr(self, "_autocomplete_config", AutocompleteConfig())
+        min_len = min(3, max(2, int(cfg.min_chars)))
+        self._ticket_word_cache = tokenize_document_words(self.toPlainText(), min_len=min_len)
+
+    def get_cached_ticket_words(self) -> list[str]:
+        """Returns cached words for this ticket (rebuilding once if pending timer and empty)."""
+        if not self._ticket_word_cache and self._word_index_timer.isActive():
+            self._word_index_timer.stop()
+            self._rebuild_ticket_word_cache()
+        return list(self._ticket_word_cache)
+
+    def set_completion_context_provider(
+        self,
+        provider: Optional[Callable[[], tuple[list[str], list[str]]]],
+    ) -> None:
+        """Installs a callback returning (open_tab_words, company_words) without SQL in the editor."""
+        self._completion_context_provider = provider
+
+    def get_autocomplete_config(self) -> AutocompleteConfig:
+        return self._autocomplete_config
+
+    def apply_autocomplete_config(self, config: AutocompleteConfig) -> None:
+        """Applies updated Auto-Completion preferences and reparses the custom dictionary."""
+        cfg = sanitize_autocomplete_config(config)
+        self._autocomplete_config = cfg
+        if hasattr(self, "_notepadpp_features_config"):
+            self._notepadpp_features_config = _dc_replace(
+                self._notepadpp_features_config,
+                autocomplete_enabled=cfg.enabled,
+            )
+        self._custom_dictionary_entries = parse_custom_dictionary(cfg.custom_dictionary_raw)
+        self._custom_dictionary_folded = {
+            fold_text(entry.trigger) for entry in self._custom_dictionary_entries
+        }
+        sc_terms: list[str] = []
+        for entry in self._custom_dictionary_entries:
+            sc_terms.append(entry.trigger)
+            if not entry.is_snippet:
+                sc_terms.append(entry.insertion_text)
+        self._spellcheck_custom_whitelist = extract_whitelist_tokens(sc_terms)
+        if not cfg.enabled:
+            self._word_index_timer.stop()
+            self.hide_autocomplete_popup()
+        if (
+            getattr(self, "_spellcheck_config", SpellCheckConfig()).enabled
+            and getattr(self, "_content_loaded", True)
+            and not getattr(self, "_loading_content", False)
+        ):
+            self.run_spellcheck_now()
+
+    def trigger_autocomplete(self, manual: bool = False) -> bool:
+        """Evaluates the current caret prefix and displays/updates AutocompletePopup."""
+        cfg = self._autocomplete_config
+        if not cfg.enabled or self.isReadOnly():
+            self.hide_autocomplete_popup()
+            return False
+
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            self.hide_autocomplete_popup()
+            return False
+
+        if not self._ticket_word_cache and self._word_index_timer.isActive():
+            self._word_index_timer.stop()
+            self._rebuild_ticket_word_cache()
+
+        block = cursor.block()
+        prefix, _start_col, _end_col = extract_word_prefix(
+            block.text(),
+            cursor.positionInBlock(),
+            allow_mid_word=manual,
+        )
+        min_needed = 1 if manual else cfg.min_chars
+        if len(prefix) < min_needed:
+            self.hide_autocomplete_popup()
+            return False
+
+        open_tab_words: list[str] = []
+        company_words: list[str] = []
+        if cfg.include_open_tabs and callable(self._completion_context_provider):
+            try:
+                provided = self._completion_context_provider()
+                if isinstance(provided, tuple) and len(provided) == 2:
+                    open_tab_words = list(provided[0] or ())
+                    company_words = list(provided[1] or ())
+            except Exception:
+                open_tab_words = []
+                company_words = []
+
+        glossary_words = BILINGUAL_IT_GLOSSARY if cfg.include_it_glossary else ()
+        custom_entries = self._custom_dictionary_entries if cfg.include_custom_dictionary else ()
+
+        suggestions = rank_suggestions(
+            prefix,
+            self._ticket_word_cache,
+            open_tab_words=open_tab_words,
+            company_words=company_words,
+            glossary_words=glossary_words,
+            max_results=cfg.max_suggestions,
+            custom_entries=custom_entries,
+        )
+        if not suggestions:
+            self.hide_autocomplete_popup()
+            return False
+
+        popup = self._ensure_autocomplete_popup()
+        popup.show_at_cursor(self, suggestions)
+        return True
+
+    def _accept_autocomplete_suggestion(self) -> bool:
+        popup = getattr(self, "_autocomplete_popup", None)
+        if popup is None or not popup.isVisible():
+            return False
+        text = popup.current_text()
+        popup.hide()
+        if not text:
+            return False
+        return self._accept_autocomplete_text(text)
+
+    def _accept_autocomplete_text(self, insertion_text: str) -> bool:
+        if not insertion_text or self.isReadOnly():
+            return False
+        cursor = self.textCursor()
+        block = cursor.block()
+        _prefix, start_col, end_col = extract_word_prefix(
+            block.text(),
+            cursor.positionInBlock(),
+            allow_mid_word=True,
+        )
+        doc_start = block.position() + start_col
+        doc_end = block.position() + end_col
+
+        fmt = QTextCharFormat(cursor.charFormat())
+        if fmt.isAnchor():
+            fmt = self._plain_non_anchor_format()
+
+        self._is_formatting = True
+        try:
+            cursor.beginEditBlock()
+            cursor.setPosition(doc_start)
+            cursor.setPosition(doc_end, QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(insertion_text, fmt)
+            cursor.endEditBlock()
+            self.setTextCursor(cursor)
+            self.setCurrentCharFormat(fmt)
+        finally:
+            self._is_formatting = False
+
+        self._on_text_changed()
+        return True
+
+    # -- Notepad++ Unified Feature Toggles (All 10 features + zero data loss) --
+    def get_notepadpp_features_config(self) -> NotepadPPFeaturesConfig:
+        return self._notepadpp_features_config
+
+    def is_line_bookmarks_enabled(self) -> bool:
+        return bool(getattr(self, "_notepadpp_features_config", NotepadPPFeaturesConfig()).line_bookmarks_enabled)
+
+    def apply_notepadpp_features_config(self, config: NotepadPPFeaturesConfig) -> None:
+        """Applies all 10 Notepad++ feature toggles live without mutating QTextDocument or user data."""
+        cfg = sanitize_notepadpp_features_config(config)
+        self._notepadpp_features_config = cfg
+
+        po_cfg = EditorPowerOpsConfig(
+            show_line_numbers=cfg.show_line_numbers,
+            smart_highlight_enabled=cfg.smart_highlight_enabled,
+            auto_wrap_pairs_enabled=cfg.auto_wrap_pairs_enabled,
+        )
+        self._power_ops_config = po_cfg
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.set_enabled(cfg.show_line_numbers)
+        if not cfg.smart_highlight_enabled:
+            self._smart_highlight_timer.stop()
+            if self._smart_highlight_selections:
+                self._smart_highlight_selections = []
+                self._refresh_extra_selections()
+        elif self.textCursor().hasSelection():
+            self._update_smart_highlights()
+
+        ac_cfg = _dc_replace(self._autocomplete_config, enabled=cfg.autocomplete_enabled)
+        self._autocomplete_config = ac_cfg
+        if not cfg.autocomplete_enabled:
+            self._word_index_timer.stop()
+            self.hide_autocomplete_popup()
+
+        if getattr(self, "_document_map", None) is not None:
+            self._document_map.set_enabled(cfg.show_document_map)
+
+        find_bar = getattr(self, "find_replace_bar", None)
+        if find_bar is not None and hasattr(find_bar, "set_regex_and_extract_enabled"):
+            find_bar.set_regex_and_extract_enabled(cfg.regex_find_and_extract_enabled)
+
+        self._refresh_bookmark_highlights()
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter._on_bookmarks_changed()
+
+    # -- Notepad++ Pass 1: Line Numbers, Smart Highlighting, Line Ops & Auto-Wrap
+    def get_editor_power_ops_config(self) -> EditorPowerOpsConfig:
+        return self._power_ops_config
+
+    def apply_editor_power_ops_config(self, config: EditorPowerOpsConfig) -> None:
+        """Applies Line Numbers, Smart Occurrence Highlighting, and Auto-Wrap live."""
+        cfg = sanitize_editor_power_ops_config(config)
+        self._power_ops_config = cfg
+        if hasattr(self, "_notepadpp_features_config"):
+            self._notepadpp_features_config = _dc_replace(
+                self._notepadpp_features_config,
+                show_line_numbers=cfg.show_line_numbers,
+                smart_highlight_enabled=cfg.smart_highlight_enabled,
+                auto_wrap_pairs_enabled=cfg.auto_wrap_pairs_enabled,
+            )
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.set_enabled(cfg.show_line_numbers)
+        if not cfg.smart_highlight_enabled:
+            self._smart_highlight_timer.stop()
+            if self._smart_highlight_selections:
+                self._smart_highlight_selections = []
+                self._refresh_extra_selections()
+        elif self.textCursor().hasSelection():
+            self._update_smart_highlights()
+
+    def _on_selection_changed_for_smart_highlight(self) -> None:
+        cfg = getattr(self, "_power_ops_config", EditorPowerOpsConfig())
+        if not cfg.smart_highlight_enabled:
+            self._smart_highlight_timer.stop()
+            if self._smart_highlight_selections:
+                self._smart_highlight_selections = []
+                self._refresh_extra_selections()
+            return
+        cur = self.textCursor()
+        if not cur.hasSelection():
+            self._smart_highlight_timer.stop()
+            if self._smart_highlight_selections:
+                self._smart_highlight_selections = []
+                self._refresh_extra_selections()
+            return
+        self._smart_highlight_timer.start(60)
+
+    def _update_smart_highlights(self) -> None:
+        """Highlights matching occurrences via ExtraSelection without mutating QTextDocument."""
+        cfg = getattr(self, "_power_ops_config", EditorPowerOpsConfig())
+        if not cfg.smart_highlight_enabled:
+            if self._smart_highlight_selections:
+                self._smart_highlight_selections = []
+                self._refresh_extra_selections()
+            return
+        cur = self.textCursor()
+        if not cur.hasSelection():
+            if self._smart_highlight_selections:
+                self._smart_highlight_selections = []
+                self._refresh_extra_selections()
+            return
+
+        needle = normalize_highlight_needle(cur.selectedText())
+        if needle is None:
+            if self._smart_highlight_selections:
+                self._smart_highlight_selections = []
+                self._refresh_extra_selections()
+            return
+
+        doc = self.document()
+        if doc is None:
+            return
+        doc_text = self.toPlainText()
+        spans = find_occurrence_spans(
+            doc_text,
+            needle,
+            active_start=cur.selectionStart(),
+            active_end=cur.selectionEnd(),
+            case_sensitive=False,
+            max_matches=250,
+        )
+        if not spans:
+            if self._smart_highlight_selections:
+                self._smart_highlight_selections = []
+                self._refresh_extra_selections()
+            return
+
+        is_light = self._fx_config.theme_mode == "light"
+        fmt = QTextCharFormat()
+        if is_light:
+            fmt.setBackground(QColor(16, 185, 129, 52))  # rgba(16, 185, 129, 0.20)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+            fmt.setUnderlineColor(QColor("#059669"))
+        else:
+            fmt.setBackground(QColor(52, 211, 153, 62))  # rgba(52, 211, 153, 0.24)
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+            fmt.setUnderlineColor(QColor("#34D399"))
+
+        max_pos = max(0, doc.characterCount() - 1)
+        new_selections: list = []
+        for s_pos, e_pos in spans:
+            c = QTextCursor(doc)
+            c.setPosition(max(0, min(s_pos, max_pos)))
+            c.setPosition(max(0, min(e_pos, max_pos)), QTextCursor.MoveMode.KeepAnchor)
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = c
+            sel.format = fmt
+            new_selections.append(sel)
+
+        self._smart_highlight_selections = new_selections
+        self._refresh_extra_selections()
+
+    def _show_line_op_status(self, message: str, timeout_ms: int = 3000) -> None:
+        win = self.window()
+        if win is not None and hasattr(win, "status_bar"):
+            win.status_bar.showMessage(message, timeout_ms)
+
+    def _get_block_range_for_line_op(self, *, whole_doc_if_no_multi_line: bool) -> tuple[int, int]:
+        doc = self.document()
+        if doc is None:
+            return (0, 0)
+        cur = self.textCursor()
+        if not cur.hasSelection():
+            if whole_doc_if_no_multi_line:
+                return (0, max(0, doc.blockCount() - 1))
+            bn = cur.blockNumber()
+            return (bn, bn)
+
+        s_blk = doc.findBlock(cur.selectionStart())
+        e_blk = doc.findBlock(cur.selectionEnd())
+        start_num = s_blk.blockNumber()
+        end_num = e_blk.blockNumber()
+        # Exclude trailing empty boundary when selection stops cleanly at col 0 of next block
+        if end_num > start_num and cur.selectionEnd() == e_blk.position():
+            end_num -= 1
+        if whole_doc_if_no_multi_line and start_num == end_num:
+            return (0, max(0, doc.blockCount() - 1))
+        return (start_num, end_num)
+
+    def _range_contains_rich_objects(self, start_idx: int, end_idx: int) -> bool:
+        doc = self.document()
+        if doc is None:
+            return False
+        blk = doc.findBlockByNumber(start_idx)
+        while blk.isValid() and blk.blockNumber() <= end_idx:
+            if "\ufffc" in blk.text() or QTextCursor(blk).currentTable() is not None:
+                return True
+            blk = blk.next()
+        return False
+
+    def _replace_block_range_lines(
+        self,
+        start_idx: int,
+        end_idx: int,
+        new_lines: list[str],
+        *,
+        select_range: Optional[tuple[int, int]] = None,
+    ) -> bool:
+        doc = self.document()
+        if doc is None:
+            return False
+        start_blk = doc.findBlockByNumber(start_idx)
+        end_blk = doc.findBlockByNumber(end_idx)
+        if not start_blk.isValid() or not end_blk.isValid():
+            return False
+
+        range_start = start_blk.position()
+        range_end = end_blk.position() + len(end_blk.text())
+        fmt = QTextCharFormat(QTextCursor(start_blk).charFormat())
+        if fmt.isAnchor():
+            fmt = self._plain_non_anchor_format()
+
+        cur = self.textCursor()
+        cur.beginEditBlock()
+        try:
+            cur.setPosition(range_start)
+            cur.setPosition(range_end, QTextCursor.MoveMode.KeepAnchor)
+            cur.insertText("\n".join(new_lines), fmt)
+        finally:
+            cur.endEditBlock()
+
+        if select_range is not None:
+            sel_s_idx, sel_e_idx = select_range
+            s_blk = doc.findBlockByNumber(sel_s_idx)
+            e_blk = doc.findBlockByNumber(sel_e_idx)
+            if s_blk.isValid() and e_blk.isValid():
+                if sel_s_idx == sel_e_idx:
+                    cur.setPosition(s_blk.position() + len(s_blk.text()))
+                else:
+                    cur.setPosition(s_blk.position())
+                    cur.setPosition(
+                        e_blk.position() + len(e_blk.text()),
+                        QTextCursor.MoveMode.KeepAnchor,
+                    )
+        self.setTextCursor(cur)
+        return True
+
+    def _collect_block_lines(self, start_idx: int, end_idx: int) -> list[str]:
+        doc = self.document()
+        if doc is None:
+            return []
+        lines: list[str] = []
+        blk = doc.findBlockByNumber(start_idx)
+        while blk.isValid() and blk.blockNumber() <= end_idx:
+            lines.append(blk.text())
+            blk = blk.next()
+        return lines
+
+    def duplicate_current_line_or_selection(self) -> bool:
+        """Duplicates the current line or all lines spanned by selection directly underneath."""
+        if self.isReadOnly():
+            return False
+        doc = self.document()
+        if doc is None:
+            return False
+        start_idx, end_idx = self._get_block_range_for_line_op(whole_doc_if_no_multi_line=False)
+        if self._range_contains_rich_objects(start_idx, end_idx):
+            self._show_line_op_status("Line operation skipped: range contains embedded images or tables.")
+            return False
+        all_lines = self._collect_block_lines(start_idx, end_idx)
+        new_lines, rel_s, rel_e = duplicate_selected_lines(all_lines, 0, len(all_lines) - 1)
+        return self._replace_block_range_lines(
+            start_idx,
+            end_idx,
+            new_lines,
+            select_range=(start_idx + rel_s, start_idx + rel_e),
+        )
+
+    def _move_lines_direction(self, direction: int) -> bool:
+        if self.isReadOnly():
+            return False
+        doc = self.document()
+        if doc is None:
+            return False
+        total_blocks = doc.blockCount()
+        start_idx, end_idx = self._get_block_range_for_line_op(whole_doc_if_no_multi_line=False)
+        swap_start = max(0, start_idx - 1) if direction == -1 else start_idx
+        swap_end = end_idx if direction == -1 else min(total_blocks - 1, end_idx + 1)
+        if swap_start == start_idx and swap_end == end_idx:
+            return False
+        if self._range_contains_rich_objects(swap_start, swap_end):
+            self._show_line_op_status("Line operation skipped: range contains embedded images or tables.")
+            return False
+
+        slice_lines = self._collect_block_lines(swap_start, swap_end)
+        rel_start = start_idx - swap_start
+        rel_end = end_idx - swap_start
+        new_lines, new_rel_s, new_rel_e, moved = move_selected_lines(
+            slice_lines,
+            rel_start,
+            rel_end,
+            -1 if direction == -1 else 1,
+        )
+        if not moved:
+            return False
+        return self._replace_block_range_lines(
+            swap_start,
+            swap_end,
+            new_lines,
+            select_range=(swap_start + new_rel_s, swap_start + new_rel_e),
+        )
+
+    def move_current_lines_up(self) -> bool:
+        return self._move_lines_direction(-1)
+
+    def move_current_lines_down(self) -> bool:
+        return self._move_lines_direction(+1)
+
+    def _apply_scope_line_transform(self, transform_fn) -> bool:
+        if self.isReadOnly():
+            return False
+        start_idx, end_idx = self._get_block_range_for_line_op(whole_doc_if_no_multi_line=True)
+        if self._range_contains_rich_objects(start_idx, end_idx):
+            self._show_line_op_status("Line operation skipped: range contains embedded images or tables.")
+            return False
+        lines = self._collect_block_lines(start_idx, end_idx)
+        new_lines = transform_fn(lines)
+        if new_lines == lines:
+            return False
+        if not new_lines:
+            new_lines = [""]
+        return self._replace_block_range_lines(start_idx, end_idx, new_lines)
+
+    def sort_lines_in_scope(self, *, descending: bool = False) -> bool:
+        return self._apply_scope_line_transform(lambda ls: sort_lines(ls, descending=descending))
+
+    def remove_duplicate_lines_in_scope(self) -> bool:
+        return self._apply_scope_line_transform(lambda ls: remove_duplicate_lines(ls, preserve_order=True))
+
+    def remove_empty_lines_in_scope(self) -> bool:
+        return self._apply_scope_line_transform(lambda ls: remove_empty_lines(ls, strip_whitespace_only=True))
+
+    def trim_trailing_whitespace_in_scope(self) -> bool:
+        return self._apply_scope_line_transform(trim_trailing_whitespace)
+
+    # -- Notepad++ Pass 3: Non-Destructive Line Bookmarks & Column Editor ------
+    @staticmethod
+    def is_block_bookmarked(block: QTextBlock) -> bool:
+        if not block.isValid():
+            return False
+        data = block.userData()
+        return bool(isinstance(data, _TicketBlockUserData) and data.bookmarked)
+
+    def is_line_bookmarked(self, line_index: int) -> bool:
+        doc = self.document()
+        if doc is None:
+            return False
+        blk = doc.findBlockByNumber(int(line_index))
+        return self.is_block_bookmarked(blk)
+
+    def get_bookmarked_lines(self) -> list[int]:
+        """Returns sorted 0-indexed line numbers currently bookmarked on this document."""
+        doc = self.document()
+        if doc is None:
+            return []
+        result: list[int] = []
+        blk = doc.begin()
+        while blk.isValid():
+            if self.is_block_bookmarked(blk):
+                result.append(blk.blockNumber())
+            blk = blk.next()
+        return result
+
+    def _refresh_bookmark_highlights(self) -> None:
+        if not self.is_line_bookmarks_enabled():
+            if self._bookmark_extra_selections:
+                self._bookmark_extra_selections = []
+                self._refresh_extra_selections()
+            return
+        doc = self.document()
+        if doc is None:
+            self._bookmark_extra_selections = []
+            self._refresh_extra_selections()
+            return
+        bg = QColor(244, 114, 182, 26)  # rgba(244, 114, 182, 0.10)
+        selections: list = []
+        blk = doc.begin()
+        while blk.isValid():
+            if self.is_block_bookmarked(blk):
+                cur = QTextCursor(blk)
+                cur.clearSelection()
+                fmt = QTextCharFormat()
+                fmt.setBackground(bg)
+                fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
+                sel = QTextEdit.ExtraSelection()
+                sel.cursor = cur
+                sel.format = fmt
+                selections.append(sel)
+            blk = blk.next()
+        self._bookmark_extra_selections = selections
+        self._refresh_extra_selections()
+
+    def toggle_bookmark(self, line_index: Optional[int] = None) -> bool:
+        """Toggles a bookmark on line_index (or caret block) without dirtying QTextDocument."""
+        if not self.is_line_bookmarks_enabled():
+            return False
+        doc = self.document()
+        if doc is None:
+            return False
+        target_idx = self.textCursor().blockNumber() if line_index is None else int(line_index)
+        blk = doc.findBlockByNumber(target_idx)
+        if not blk.isValid():
+            return False
+        data = blk.userData()
+        if isinstance(data, _TicketBlockUserData):
+            new_state = not data.bookmarked
+            data.bookmarked = new_state
+        else:
+            new_state = True
+            blk.setUserData(_TicketBlockUserData(bookmarked=True))
+        self._refresh_bookmark_highlights()
+        self.bookmarks_changed.emit()
+        return new_state
+
+    def jump_to_next_bookmark(self, reverse: bool = False) -> bool:
+        """Jumps caret to col 0 of next/previous bookmarked line (wrapping at EOF/BOF)."""
+        if not self.is_line_bookmarks_enabled():
+            return False
+        bookmarked = self.get_bookmarked_lines()
+        target = find_next_bookmark_line(bookmarked, self.textCursor().blockNumber(), reverse=reverse)
+        if target is None:
+            return False
+        doc = self.document()
+        if doc is None:
+            return False
+        blk = doc.findBlockByNumber(target)
+        if not blk.isValid():
+            return False
+        cur = self.textCursor()
+        cur.setPosition(blk.position())
+        self.setTextCursor(cur)
+        self.ensureCursorVisible()
+        return True
+
+    def clear_all_bookmarks(self) -> int:
+        """Clears all bookmarks on this document without modifying HTML or dirty state."""
+        doc = self.document()
+        if doc is None:
+            return 0
+        cleared = 0
+        blk = doc.begin()
+        while blk.isValid():
+            data = blk.userData()
+            if isinstance(data, _TicketBlockUserData) and data.bookmarked:
+                data.bookmarked = False
+                cleared += 1
+            blk = blk.next()
+        if cleared:
+            self._refresh_bookmark_highlights()
+            self.bookmarks_changed.emit()
+        return cleared
+
+    def copy_bookmarked_lines(self, *, include_line_numbers: bool = False) -> int:
+        doc = self.document()
+        if doc is None:
+            return 0
+        lines = self._collect_block_lines(0, max(0, doc.blockCount() - 1))
+        bm_set = set(self.get_bookmarked_lines())
+        text, count = extract_bookmarked_text(lines, bm_set, include_line_numbers=include_line_numbers)
+        if count > 0:
+            QApplication.clipboard().setText(text)
+            self._show_line_op_status(f"Copied {count} bookmarked line{'s' if count != 1 else ''}")
+        return count
+
+    def remove_bookmarked_lines(self, *, keep_bookmarked: bool) -> tuple[int, int]:
+        """Atomically removes bookmarked (or unbookmarked) non-protected blocks in one Ctrl+Z undo."""
+        if self.isReadOnly():
+            return (0, 0)
+        doc = self.document()
+        if doc is None:
+            return (0, 0)
+        bm_set = set(self.get_bookmarked_lines())
+        if not bm_set:
+            return (0, 0)
+
+        remove_targets: list[int] = []
+        skipped_protected = 0
+        blk = doc.begin()
+        while blk.isValid():
+            idx = blk.blockNumber()
+            is_bm = idx in bm_set
+            should_remove = (not is_bm) if keep_bookmarked else is_bm
+            if should_remove:
+                if "\ufffc" in blk.text() or QTextCursor(blk).currentTable() is not None:
+                    skipped_protected += 1
+                else:
+                    remove_targets.append(idx)
+            blk = blk.next()
+
+        if not remove_targets:
+            if skipped_protected:
+                self._show_line_op_status(
+                    f"Preserved {skipped_protected} protected image/table line{'s' if skipped_protected != 1 else ''}."
+                )
+            return (0, skipped_protected)
+
+        cur = self.textCursor()
+        cur.beginEditBlock()
+        try:
+            for idx in reversed(remove_targets):
+                blk = doc.findBlockByNumber(idx)
+                if not blk.isValid():
+                    continue
+                if doc.blockCount() == 1:
+                    cur.setPosition(blk.position())
+                    cur.setPosition(blk.position() + len(blk.text()), QTextCursor.MoveMode.KeepAnchor)
+                    cur.removeSelectedText()
+                    data = blk.userData()
+                    if isinstance(data, _TicketBlockUserData):
+                        data.bookmarked = False
+                elif blk.next().isValid():
+                    cur.setPosition(blk.position())
+                    cur.setPosition(blk.next().position(), QTextCursor.MoveMode.KeepAnchor)
+                    cur.removeSelectedText()
+                elif blk.previous().isValid():
+                    prev_end = blk.previous().position() + len(blk.previous().text())
+                    cur.setPosition(prev_end)
+                    cur.setPosition(blk.position() + len(blk.text()), QTextCursor.MoveMode.KeepAnchor)
+                    cur.removeSelectedText()
+        finally:
+            cur.endEditBlock()
+
+        self.setTextCursor(cur)
+        self._refresh_bookmark_highlights()
+        self.bookmarks_changed.emit()
+        if skipped_protected:
+            self._show_line_op_status(
+                f"Removed {len(remove_targets)} line(s); preserved {skipped_protected} image/table line(s)."
+            )
+        return (len(remove_targets), skipped_protected)
+
+    def cut_bookmarked_lines(self) -> int:
+        count = self.copy_bookmarked_lines(include_line_numbers=False)
+        if count > 0:
+            self.remove_bookmarked_lines(keep_bookmarked=False)
+        return count
+
+    def extract_bookmarked_lines_to_new_tab(self) -> int:
+        doc = self.document()
+        if doc is None:
+            return 0
+        lines = self._collect_block_lines(0, max(0, doc.blockCount() - 1))
+        bm_set = set(self.get_bookmarked_lines())
+        text, count = extract_bookmarked_text(lines, bm_set, include_line_numbers=False)
+        if count == 0:
+            return 0
+        win = self.window()
+        title_label = f"#{self.scratchpad_id}"
+        if win is not None and hasattr(win, "scratchpad_service") and win.scratchpad_service is not None:
+            ticket = win.scratchpad_service.get_ticket(self.scratchpad_id)
+            if isinstance(ticket, dict):
+                title_label = str(ticket.get("title") or ticket.get("ticket_number") or title_label).strip()
+        if win is not None and hasattr(win, "create_extracted_ticket_tab"):
+            win.create_extracted_ticket_tab(f"Bookmarks: {title_label}"[:80], text)
+        self._show_line_op_status(f"Extracted {count} bookmarked line{'s' if count != 1 else ''} to new tab")
+        return count
+
+    def get_column_editor_scope(self) -> tuple[int, int, list[str], set[int], bool]:
+        """Returns (start_idx, end_idx, lines, protected_rel_indices, is_selection_scope)."""
+        doc = self.document()
+        if doc is None:
+            return (0, 0, [""], set(), False)
+        cur = self.textCursor()
+        is_sel = False
+        if cur.hasSelection():
+            s_blk = doc.findBlock(cur.selectionStart())
+            e_blk = doc.findBlock(cur.selectionEnd())
+            start_idx = s_blk.blockNumber()
+            end_idx = e_blk.blockNumber()
+            if end_idx > start_idx and cur.selectionEnd() == e_blk.position():
+                end_idx -= 1
+            is_sel = end_idx > start_idx
+        if not is_sel:
+            start_idx = 0
+            end_idx = max(0, doc.blockCount() - 1)
+
+        lines: list[str] = []
+        protected: set[int] = set()
+        blk = doc.findBlockByNumber(start_idx)
+        rel = 0
+        while blk.isValid() and blk.blockNumber() <= end_idx:
+            txt = blk.text()
+            lines.append(txt)
+            if "\ufffc" in txt or QTextCursor(blk).currentTable() is not None:
+                protected.add(rel)
+            rel += 1
+            blk = blk.next()
+        return (start_idx, end_idx, lines, protected, is_sel)
+
+    def apply_column_transform_spec(self, spec: ColumnTransformSpec) -> tuple[int, int]:
+        """Applies ColumnTransformSpec atomically in one Ctrl+Z step, skipping image/table lines."""
+        if self.isReadOnly():
+            return (0, 0)
+        doc = self.document()
+        if doc is None:
+            return (0, 0)
+        start_idx, end_idx, lines, protected_rel, _is_sel = self.get_column_editor_scope()
+        transformed, t_count, s_count = apply_column_transform(
+            lines,
+            spec,
+            protected_indices=protected_rel,
+        )
+        if not protected_rel:
+            self._replace_block_range_lines(start_idx, end_idx, transformed)
+            if s_count:
+                self._show_line_op_status(f"Column Editor skipped {s_count} protected image/table line(s).")
+            return (t_count, s_count)
+
+        # In-place update for non-protected blocks so embedded images/tables survive intact
+        inner_offset = 1 if spec.wrap_block_prefix else 0
+        inner_transformed = transformed[inner_offset : inner_offset + len(lines)]
+        cur = self.textCursor()
+        cur.beginEditBlock()
+        try:
+            # Append closing wrapper first so earlier offsets stay valid
+            if spec.wrap_block_suffix:
+                end_blk = doc.findBlockByNumber(end_idx)
+                if end_blk.isValid():
+                    cur.setPosition(end_blk.position() + len(end_blk.text()))
+                    cur.insertText(f"\n{spec.wrap_block_suffix}")
+            for rel_i in range(len(lines) - 1, -1, -1):
+                if rel_i in protected_rel:
+                    continue
+                new_line = inner_transformed[rel_i]
+                if new_line == lines[rel_i]:
+                    continue
+                blk = doc.findBlockByNumber(start_idx + rel_i)
+                if not blk.isValid():
+                    continue
+                fmt = QTextCharFormat(QTextCursor(blk).charFormat())
+                if fmt.isAnchor():
+                    fmt = self._plain_non_anchor_format()
+                cur.setPosition(blk.position())
+                cur.setPosition(blk.position() + len(blk.text()), QTextCursor.MoveMode.KeepAnchor)
+                cur.insertText(new_line, fmt)
+            if spec.wrap_block_prefix:
+                start_blk = doc.findBlockByNumber(start_idx)
+                if start_blk.isValid():
+                    cur.setPosition(start_blk.position())
+                    cur.insertText(f"{spec.wrap_block_prefix}\n")
+        finally:
+            cur.endEditBlock()
+        self.setTextCursor(cur)
+        if s_count:
+            self._show_line_op_status(f"Column Editor preserved {s_count} protected image/table line(s).")
+        return (t_count, s_count)
+
+    def open_column_editor_dialog(self) -> bool:
+        """Launches the modal ColumnEditorDialog for the active selection or entire ticket."""
+        if self.isReadOnly() or not self._notepadpp_features_config.column_editor_enabled:
+            return False
+        _s, _e, lines, protected_rel, is_sel = self.get_column_editor_scope()
+        dlg = ColumnEditorDialog(
+            lines,
+            protected_indices=protected_rel,
+            is_selection_scope=is_sel,
+            parent=self.window() or self,
+        )
+        if dlg.exec():
+            self.apply_column_transform_spec(dlg.build_spec())
+            return True
+        return False
+
     def focusNextPrevChild(self, next: bool) -> bool:
-        """Keep Tab / Shift+Tab inside data tables for cell-to-cell navigation."""
+        """Keep Tab / Shift+Tab inside autocomplete popup or data tables."""
+        if self.is_autocomplete_visible():
+            return False
         if not self.isReadOnly() and self._is_data_table(self.textCursor().currentTable()):
             return False
         return super().focusNextPrevChild(next)
@@ -1689,9 +3173,150 @@ class TechPadEditor(QTextEdit):
         has_ctrl = bool(mods & Qt.ControlModifier)
         has_shift = bool(mods & Qt.ShiftModifier)
         has_alt = bool(mods & Qt.AltModifier)
+        has_meta = bool(mods & Qt.MetaModifier)
+        key = event.key()
 
-        if event.key() == Qt.Key_Escape:
+        # Manual auto-completion trigger: Ctrl+Space (without Alt/Shift)
+        if has_ctrl and not has_alt and not has_shift and not has_meta and key == Qt.Key_Space and not self.isReadOnly():
+            if self._autocomplete_config.enabled:
+                self.trigger_autocomplete(manual=True)
+                event.accept()
+                return
+
+        # Strict Key-Priority Matrix when AutocompletePopup is visible
+        popup_was_visible = self.is_autocomplete_visible()
+        if popup_was_visible:
+            popup = self._autocomplete_popup
+            if key == Qt.Key_Down and not (has_ctrl or has_alt or has_meta):
+                if popup is not None:
+                    popup.move_selection(+1)
+                event.accept()
+                return
+            if key == Qt.Key_Up and not (has_ctrl or has_alt or has_meta):
+                if popup is not None:
+                    popup.move_selection(-1)
+                event.accept()
+                return
+            if key == Qt.Key_Escape:
+                self.hide_autocomplete_popup()
+                self.hide_selection_mini_bar()
+                event.accept()
+                return
+            if key == Qt.Key_Tab and not (has_ctrl or has_shift or has_alt or has_meta):
+                if self._autocomplete_config.accept_with_tab:
+                    self._accept_autocomplete_suggestion()
+                    event.accept()
+                    return
+                self.hide_autocomplete_popup()
+            elif key in (Qt.Key_Return, Qt.Key_Enter) and not (has_ctrl or has_shift or has_alt or has_meta):
+                if self._autocomplete_config.accept_with_enter:
+                    self._accept_autocomplete_suggestion()
+                    event.accept()
+                    return
+                self.hide_autocomplete_popup()
+            elif key in (Qt.Key_Return, Qt.Key_Enter) and has_ctrl:
+                # Preserve Ctrl+Enter / Ctrl+Shift+Enter Kaomoji lines even when popup is open
+                self.hide_autocomplete_popup()
+            elif key in (
+                Qt.Key_Left,
+                Qt.Key_Right,
+                Qt.Key_Home,
+                Qt.Key_End,
+                Qt.Key_PageUp,
+                Qt.Key_PageDown,
+                Qt.Key_Space,
+                Qt.Key_Comma,
+                Qt.Key_Colon,
+                Qt.Key_Exclam,
+                Qt.Key_Question,
+                Qt.Key_ParenLeft,
+                Qt.Key_ParenRight,
+                Qt.Key_BracketLeft,
+                Qt.Key_BracketRight,
+            ):
+                self.hide_autocomplete_popup()
+
+        if key == Qt.Key_Escape:
             self.hide_selection_mini_bar()
+
+        # Notepad++ Pass 3: Line Bookmarks (Ctrl+F2 / F2 / Shift+F2) & Column Editor (Alt+C)
+        if self.is_line_bookmarks_enabled() and key == Qt.Key_F2 and not has_alt and not has_meta:
+            if has_ctrl and not has_shift:
+                self.toggle_bookmark()
+                event.accept()
+                return
+            if not has_ctrl and not has_shift:
+                self.jump_to_next_bookmark(reverse=False)
+                event.accept()
+                return
+            if not has_ctrl and has_shift:
+                self.jump_to_next_bookmark(reverse=True)
+                event.accept()
+                return
+        if (
+            self._notepadpp_features_config.column_editor_enabled
+            and has_alt
+            and not has_ctrl
+            and not has_shift
+            and not has_meta
+            and key == Qt.Key_C
+            and not self.isReadOnly()
+        ):
+            self.hide_autocomplete_popup()
+            self.open_column_editor_dialog()
+            event.accept()
+            return
+
+        # Notepad++ Line Operations: Ctrl+D, Ctrl+Shift+Up, Ctrl+Shift+Down
+        if self._notepadpp_features_config.line_operations_enabled:
+            if has_ctrl and not has_shift and not has_alt and not has_meta and key == Qt.Key_D and not self.isReadOnly():
+                self.hide_autocomplete_popup()
+                self.duplicate_current_line_or_selection()
+                event.accept()
+                return
+            if has_ctrl and has_shift and not has_alt and not has_meta and key == Qt.Key_Up and not self.isReadOnly():
+                self.hide_autocomplete_popup()
+                self.move_current_lines_up()
+                event.accept()
+                return
+            if has_ctrl and has_shift and not has_alt and not has_meta and key == Qt.Key_Down and not self.isReadOnly():
+                self.hide_autocomplete_popup()
+                self.move_current_lines_down()
+                event.accept()
+                return
+
+        # Auto-Wrap Quotes & Brackets around active selection (single Ctrl+Z unwrap)
+        if (
+            self._power_ops_config.auto_wrap_pairs_enabled
+            and not self.isReadOnly()
+            and not has_ctrl
+            and not has_alt
+            and not has_meta
+        ):
+            pair = resolve_auto_wrap_pair(event.text(), self.textCursor().hasSelection())
+            if pair is not None:
+                open_ch, close_ch = pair
+                self.hide_autocomplete_popup()
+                self.hide_selection_mini_bar()
+                cur = self.textCursor()
+                sel_start = cur.selectionStart()
+                sel_end = cur.selectionEnd()
+                fmt = QTextCharFormat(cur.charFormat())
+                if fmt.isAnchor():
+                    fmt = self._plain_non_anchor_format()
+                cur.beginEditBlock()
+                cur.setPosition(sel_start)
+                cur.insertText(open_ch, fmt)
+                cur.setPosition(sel_end + len(open_ch))
+                cur.insertText(close_ch, fmt)
+                cur.setPosition(sel_start + len(open_ch))
+                cur.setPosition(sel_end + len(open_ch), QTextCursor.MoveMode.KeepAnchor)
+                cur.endEditBlock()
+                self.setTextCursor(cur)
+                if should_spark:
+                    self._emit_typing_spark()
+                event.accept()
+                return
 
         # Plain-text paste bypass (Ctrl+Shift+V): skip HTML/TSV/Markdown table conversion
         if has_ctrl and has_shift and not has_alt and event.key() == Qt.Key_V and not self.isReadOnly():
@@ -1954,6 +3579,17 @@ class TechPadEditor(QTextEdit):
 
         if should_spark:
             self._emit_typing_spark()
+
+        # Notepad++-style auto-completion refresh after character insertion / visible backspace
+        if not self.isReadOnly() and not has_ctrl and not has_alt and not has_meta:
+            ev_text = event.text()
+            if key == Qt.Key_Backspace:
+                if popup_was_visible:
+                    self.trigger_autocomplete(manual=False)
+            elif key in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Delete):
+                self.hide_autocomplete_popup()
+            elif ev_text and ev_text.isprintable() and not ev_text.isspace():
+                self.trigger_autocomplete(manual=False)
 
     def _auto_link_preceding_word(self, *, on_enter: bool = False) -> None:
         """Links a bare URL immediately preceding Space or Enter in-place without moving the active caret."""
@@ -2428,6 +4064,11 @@ class TechPadEditor(QTextEdit):
         """Populates document, normalizes legacy layout constraints, and loads SQLite images."""
         cleaned_html = self.sanitize_layout_html(html_content or "")
         self._checklist_scan_timer.stop()
+        self._word_index_timer.stop()
+        if hasattr(self, "_spellcheck_timer"):
+            self._spellcheck_timer.stop()
+            self._spellcheck_company_cache = None
+            self._clear_spellcheck_selections()
         self._loading_content = True
         self._content_loaded = True
         self.blockSignals(True)
@@ -2439,7 +4080,14 @@ class TechPadEditor(QTextEdit):
         finally:
             self.blockSignals(False)
             self._loading_content = False
+        self._rebuild_ticket_word_cache()
+        self.reset_horizontal_scroll()
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.update_width()
+            self._line_number_gutter.update()
         self._emit_checklist_stats()
+        if getattr(self, "_spellcheck_config", SpellCheckConfig()).enabled and self.isVisible():
+            self._schedule_spellcheck(150)
 
     def apply_synced_html(
         self,
@@ -2447,14 +4095,22 @@ class TechPadEditor(QTextEdit):
         *,
         scratchpad_id: Optional[int] = None,
         in_memory_images: Optional[dict] = None,
+        in_memory_image_edits: Optional[dict] = None,
     ) -> None:
         """Updates this editor's own QTextDocument from a peer pane without emitting content_modified or sharing documents."""
         if scratchpad_id is not None:
             self.scratchpad_id = scratchpad_id
         if in_memory_images is not None:
             self.in_memory_images = in_memory_images
+        if in_memory_image_edits is not None:
+            self.in_memory_image_edits = in_memory_image_edits
         cleaned_html = self.sanitize_layout_html(html_content or "")
         self._checklist_scan_timer.stop()
+        self._word_index_timer.stop()
+        if hasattr(self, "_spellcheck_timer"):
+            self._spellcheck_timer.stop()
+            self._spellcheck_company_cache = None
+            self._clear_spellcheck_selections()
         self._loading_content = True
         self._content_loaded = True
         self.blockSignals(True)
@@ -2471,7 +4127,14 @@ class TechPadEditor(QTextEdit):
         finally:
             self.blockSignals(False)
             self._loading_content = False
+        self._rebuild_ticket_word_cache()
+        self.reset_horizontal_scroll()
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.update_width()
+            self._line_number_gutter.update()
         self._emit_checklist_stats()
+        if getattr(self, "_spellcheck_config", SpellCheckConfig()).enabled and self.isVisible():
+            self._schedule_spellcheck(150)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls() or event.mimeData().hasImage():
@@ -2641,24 +4304,89 @@ class TechPadEditor(QTextEdit):
         self.viewport().update()
 
     def _open_resize_dialog(self, info: dict) -> None:
-        """Opens the ResizeImageDialog for custom dimensions with aspect ratio lock and markup."""
+        """Opens the ResizeImageDialog for custom dimensions, non-destructive markup, crop, and layers."""
         pos = info["pos"]
         avail_w = max(50, self.viewport().width() - 24)
+        raw_name = info["name"].replace(LOCAL_IMAGE_URL_PREFIX, "").split("/")[-1]
+
+        # Resolve existing lazy non-destructive state (pending cache first, then repository)
+        existing_orig_bytes: Optional[bytes] = None
+        existing_edit_json: str = ""
+        pending_edit = self.in_memory_image_edits.get(raw_name)
+        if isinstance(pending_edit, dict):
+            existing_orig_bytes = pending_edit.get("original_image_data")
+            existing_edit_json = str(pending_edit.get("edit_state_json") or "")
+        elif self.image_service is not None and hasattr(self.image_service, "get_image_edit_state"):
+            stored_state = self.image_service.get_image_edit_state(self.scratchpad_id, raw_name)
+            if isinstance(stored_state, dict):
+                existing_orig_bytes = stored_state.get("original_image_data")
+                existing_edit_json = str(stored_state.get("edit_state_json") or "")
+
+        original_qimage: Optional[QImage] = None
+        if existing_orig_bytes:
+            loaded = QImage()
+            if loaded.loadFromData(existing_orig_bytes):
+                original_qimage = loaded
+
+        parent_win = self.window()
+        settings_svc = getattr(parent_win, "settings_service", None) if parent_win is not None else None
+
         dlg = ResizeImageDialog(
             current_width=info["current_width"],
             current_height=info["current_height"],
-            original_width=info["original_width"],
-            original_height=info["original_height"],
+            original_width=original_qimage.width() if original_qimage is not None else info["original_width"],
+            original_height=original_qimage.height() if original_qimage is not None else info["original_height"],
             max_pane_width=avail_w,
             image=info.get("qimage"),
             parent=self,
             visual_effects_config=self._fx_config,
+            original_image=original_qimage,
+            edit_state_json=existing_edit_json,
+            settings_service=settings_svc,
         )
         if dlg.exec() == QDialog.Accepted:
             annotated = False
             if hasattr(dlg, "was_image_annotated") and dlg.was_image_annotated():
                 annotated_img = dlg.get_annotated_image()
                 if annotated_img and not annotated_img.isNull():
+                    # Determine original_image_data without re-compressing existing stored bytes
+                    burned = bool(hasattr(dlg, "was_redactions_burned") and dlg.was_redactions_burned())
+                    if burned and hasattr(dlg, "get_original_image"):
+                        burned_base = dlg.get_original_image()
+                        if burned_base is not None and not burned_base.isNull():
+                            if self.image_service:
+                                orig_bytes_to_save: Optional[bytes] = self.image_service.compress_qimage_to_jpeg(burned_base)
+                            else:
+                                ba = QByteArray()
+                                buf = QBuffer(ba)
+                                buf.open(QIODevice.WriteOnly)
+                                burned_base.save(buf, "JPEG", 85)
+                                orig_bytes_to_save = bytes(ba.data())
+                        else:
+                            orig_bytes_to_save = None
+                    elif existing_orig_bytes:
+                        orig_bytes_to_save = existing_orig_bytes
+                    else:
+                        # First edit: snapshot pristine raw JPEG bytes lazily
+                        orig_bytes_to_save = self.in_memory_images.get(raw_name)
+                        if not orig_bytes_to_save and self.image_service is not None:
+                            orig_bytes_to_save = self.image_service.get_image_bytes(self.scratchpad_id, raw_name)
+                        if not orig_bytes_to_save and isinstance(info.get("qimage"), QImage) and not info["qimage"].isNull():
+                            if self.image_service:
+                                orig_bytes_to_save = self.image_service.compress_qimage_to_jpeg(info["qimage"])
+                            else:
+                                ba = QByteArray()
+                                buf = QBuffer(ba)
+                                buf.open(QIODevice.WriteOnly)
+                                info["qimage"].save(buf, "JPEG", 85)
+                                orig_bytes_to_save = bytes(ba.data())
+
+                    edit_json = dlg.get_edit_state_json() if hasattr(dlg, "get_edit_state_json") else ""
+                    if orig_bytes_to_save is not None or edit_json:
+                        self.in_memory_image_edits[raw_name] = {
+                            "original_image_data": orig_bytes_to_save,
+                            "edit_state_json": edit_json,
+                        }
                     self._update_annotated_image(info, annotated_img)
                     annotated = True
             new_w, new_h = dlg.get_dimensions()
@@ -2783,6 +4511,7 @@ class TechPadEditor(QTextEdit):
         return super().eventFilter(watched, event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        self.hide_autocomplete_popup()
         self.setFocus()
         self._mark_caret_activity()
         self.editor_focused.emit(self.scratchpad_id)
@@ -2960,24 +4689,40 @@ class TechPadEditor(QTextEdit):
         """Notifies main window when this editor receives focus for active tracking."""
         super().focusInEvent(event)
         self.setFocus()
+        self.sync_editor_overlays()
+        self.reset_horizontal_scroll()
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.resume_animation()
         self._last_caret_activity_ts = time.monotonic()
         self._sync_caret_timer_state()
         self._request_caret_repaint()
         self.editor_focused.emit(self.scratchpad_id)
 
     def focusOutEvent(self, event) -> None:
+        self.hide_autocomplete_popup()
         self.hide_selection_mini_bar()
         self.stop_caret_animation()
         super().focusOutEvent(event)
 
     def hideEvent(self, event) -> None:
+        self.hide_autocomplete_popup()
         self.hide_selection_mini_bar()
         self.stop_caret_animation()
+        if hasattr(self, "_spellcheck_timer"):
+            self._spellcheck_timer.stop()
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.stop_animation()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
+        self.hide_autocomplete_popup()
+        self._word_index_timer.stop()
+        if hasattr(self, "_spellcheck_timer"):
+            self._spellcheck_timer.stop()
         self.hide_selection_mini_bar()
         self.stop_caret_animation()
+        if getattr(self, "_line_number_gutter", None) is not None:
+            self._line_number_gutter.stop_animation()
         if self._active_ai_preview_dialog is not None:
             try:
                 self._active_ai_preview_dialog.close()
@@ -3485,6 +5230,53 @@ class TechPadEditor(QTextEdit):
         anchor = self.anchorAt(pos)
         parent_win = self.window()
 
+        # 0. Spell-Check corrections section (prepended at top when enabled & over a misspelled word)
+        spell_word_folded = ""
+        sc_cfg = getattr(self, "_spellcheck_config", SpellCheckConfig())
+        if (
+            sc_cfg.enabled
+            and is_spellchecker_available()
+            and not self.isReadOnly()
+            and img_info_full is None
+        ):
+            sc_timer = getattr(self, "_spellcheck_timer", None)
+            if sc_timer is not None and sc_timer.isActive():
+                self.run_spellcheck_now()
+            matched_span = self._find_misspelled_span_at_pos(pos)
+            if matched_span is not None:
+                s_start, s_end, s_word = matched_span
+                spell_word_folded = fold_text(s_word)
+                suggestions = self._spellchecker.suggest_corrections(
+                    s_word,
+                    language=sc_cfg.language,
+                    max_suggestions=5,
+                )
+                if suggestions:
+                    for sug in suggestions:
+                        act_sug = menu.addAction(f"✏️ {sug}")
+                        act_sug.triggered.connect(
+                            lambda checked=False, a=s_start, b=s_end, r=sug: self._replace_misspelled_span(a, b, r)
+                        )
+                else:
+                    act_none = menu.addAction("(No spelling suggestions)")
+                    act_none.setEnabled(False)
+
+                if normalize_dictionary_candidate(s_word) is not None:
+                    act_sc_add = menu.addAction(f'➕ Add "{s_word}" to Custom Dictionary')
+                    act_sc_add.setToolTip(
+                        f'Save "{s_word}" to the unified Custom Dictionary (shared with Auto-Completion)'
+                    )
+                    act_sc_add.triggered.connect(
+                        lambda checked=False, w=s_word: self.add_custom_dictionary_requested.emit(w)
+                    )
+
+                act_sc_ignore = menu.addAction(f'🙈 Ignore "{s_word}" (Session)')
+                act_sc_ignore.setToolTip("Ignore this word for the current app session across all editors")
+                act_sc_ignore.triggered.connect(
+                    lambda checked=False, w=s_word: self._ignore_spellcheck_word_for_session(w)
+                )
+                menu.addSeparator()
+
         # 1. Image Actions (if right-clicking an embedded screenshot/image)
         if img_info_full:
             self._selected_image_pos = img_info_full["pos"]
@@ -3571,6 +5363,22 @@ class TechPadEditor(QTextEdit):
             act_wrap_box = menu.addAction("▭ Wrap Selection in Rounded Box")
             act_wrap_box.triggered.connect(self.wrap_selection_in_rounded_box)
             added_context_top = True
+
+        if has_selection:
+            dict_candidate = normalize_dictionary_candidate(cursor.selectedText())
+            if dict_candidate is not None and fold_text(dict_candidate) != spell_word_folded:
+                if fold_text(dict_candidate) in self._custom_dictionary_folded:
+                    act_in_dict = menu.addAction("✓ In Custom Dictionary")
+                    act_in_dict.setEnabled(False)
+                else:
+                    act_add_dict = menu.addAction("➕ Add to Custom Dictionary")
+                    act_add_dict.setToolTip(
+                        f'Save "{dict_candidate}" to Auto-Completion Custom Dictionary'
+                    )
+                    act_add_dict.triggered.connect(
+                        lambda checked=False, t=dict_candidate: self.add_custom_dictionary_requested.emit(t)
+                    )
+                added_context_top = True
 
         if has_selection and parent_win is not None:
             if hasattr(parent_win, "_open_translation_dialog"):
@@ -3683,6 +5491,73 @@ class TechPadEditor(QTextEdit):
             act_copy_md.triggered.connect(
                 lambda checked=False, t=ctx_tbl: self._copy_table_to_clipboard(t, as_markdown=True)
             )
+            menu.addSeparator()
+
+        npp_cfg = getattr(self, "_notepadpp_features_config", NotepadPPFeaturesConfig())
+        added_npp_menu = False
+        if npp_cfg.line_operations_enabled:
+            line_ops_menu = menu.addMenu("📝 Line Operations")
+            act_dup = line_ops_menu.addAction("Duplicate Line(s) (Ctrl+D)")
+            act_dup.triggered.connect(self.duplicate_current_line_or_selection)
+            act_move_up = line_ops_menu.addAction("Move Line(s) Up (Ctrl+Shift+Up)")
+            act_move_up.triggered.connect(self.move_current_lines_up)
+            act_move_dn = line_ops_menu.addAction("Move Line(s) Down (Ctrl+Shift+Down)")
+            act_move_dn.triggered.connect(self.move_current_lines_down)
+            line_ops_menu.addSeparator()
+            act_sort_az = line_ops_menu.addAction("Sort Lines A → Z")
+            act_sort_az.triggered.connect(lambda: self.sort_lines_in_scope(descending=False))
+            act_sort_za = line_ops_menu.addAction("Sort Lines Z → A")
+            act_sort_za.triggered.connect(lambda: self.sort_lines_in_scope(descending=True))
+            act_dedup = line_ops_menu.addAction("Remove Duplicate Lines")
+            act_dedup.triggered.connect(self.remove_duplicate_lines_in_scope)
+            act_rm_empty = line_ops_menu.addAction("Remove Empty Lines")
+            act_rm_empty.triggered.connect(self.remove_empty_lines_in_scope)
+            act_trim = line_ops_menu.addAction("Trim Trailing Whitespace")
+            act_trim.triggered.connect(self.trim_trailing_whitespace_in_scope)
+            if npp_cfg.column_editor_enabled:
+                line_ops_menu.addSeparator()
+                act_col_ed = line_ops_menu.addAction("Column Editor... (Alt+C)")
+                act_col_ed.triggered.connect(self.open_column_editor_dialog)
+            added_npp_menu = True
+        elif npp_cfg.column_editor_enabled:
+            act_col_ed = menu.addAction("🧱 Column Editor... (Alt+C)")
+            act_col_ed.triggered.connect(self.open_column_editor_dialog)
+            added_npp_menu = True
+
+        if npp_cfg.line_bookmarks_enabled:
+            has_bookmarks = bool(self.get_bookmarked_lines())
+            bm_menu = menu.addMenu("🔖 Bookmarks")
+            act_bm_toggle = bm_menu.addAction("Toggle Bookmark (Ctrl+F2)")
+            act_bm_toggle.triggered.connect(lambda: self.toggle_bookmark())
+            act_bm_next = bm_menu.addAction("Next Bookmark (F2)")
+            act_bm_next.setEnabled(has_bookmarks)
+            act_bm_next.triggered.connect(lambda: self.jump_to_next_bookmark(reverse=False))
+            act_bm_prev = bm_menu.addAction("Previous Bookmark (Shift+F2)")
+            act_bm_prev.setEnabled(has_bookmarks)
+            act_bm_prev.triggered.connect(lambda: self.jump_to_next_bookmark(reverse=True))
+            bm_menu.addSeparator()
+            act_bm_copy = bm_menu.addAction("Copy Bookmarked Lines")
+            act_bm_copy.setEnabled(has_bookmarks)
+            act_bm_copy.triggered.connect(lambda: self.copy_bookmarked_lines(include_line_numbers=False))
+            act_bm_cut = bm_menu.addAction("Cut Bookmarked Lines")
+            act_bm_cut.setEnabled(has_bookmarks)
+            act_bm_cut.triggered.connect(self.cut_bookmarked_lines)
+            act_bm_extract = bm_menu.addAction("Extract Bookmarked Lines to New Tab")
+            act_bm_extract.setEnabled(has_bookmarks)
+            act_bm_extract.triggered.connect(self.extract_bookmarked_lines_to_new_tab)
+            act_bm_rm = bm_menu.addAction("Remove Bookmarked Lines")
+            act_bm_rm.setEnabled(has_bookmarks)
+            act_bm_rm.triggered.connect(lambda: self.remove_bookmarked_lines(keep_bookmarked=False))
+            act_bm_rm_un = bm_menu.addAction("Remove Unbookmarked Lines")
+            act_bm_rm_un.setEnabled(has_bookmarks)
+            act_bm_rm_un.triggered.connect(lambda: self.remove_bookmarked_lines(keep_bookmarked=True))
+            bm_menu.addSeparator()
+            act_bm_clear = bm_menu.addAction("Clear All Bookmarks")
+            act_bm_clear.setEnabled(has_bookmarks)
+            act_bm_clear.triggered.connect(self.clear_all_bookmarks)
+            added_npp_menu = True
+
+        if added_npp_menu:
             menu.addSeparator()
 
         insert_menu = menu.addMenu("➕ Insert")

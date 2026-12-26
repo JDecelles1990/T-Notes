@@ -381,6 +381,109 @@ def test_pick_cyber_color_respects_monkeypatch_and_detached_window_tab_color_par
         db_mgr.close()
 
 
+def _avg_interior_luminance(btn: QWidget) -> float:
+    """Average perceived luminance of interior pixels (inset to skip border halo) for contrast checks."""
+    img = btn.grab().toImage()
+    assert not img.isNull()
+    w, h = img.width(), img.height()
+    assert w > 8 and h > 8
+    total = 0.0
+    count = 0
+    for y in range(3, h - 3):
+        for x in range(4, w - 4):
+            c = img.pixelColor(x, y)
+            total += 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
+            count += 1
+    assert count > 0
+    return total / count
+
+
+def test_taxonomy_pills_skip_rainbow_button_fx_and_have_high_selected_contrast(qapp):
+    sample_nodes = [
+        {"slug": "domain.m365.exchange", "axis": "domain", "label": "M365 › Exchange"},
+        {"slug": "domain.endpoint.windows", "axis": "domain", "label": "Endpoint › Windows OS"},
+        {"slug": "symptom.connectivity", "axis": "symptom", "label": "Connectivity"},
+        {"slug": "resolution.dns_fix", "axis": "resolution", "label": "DNS / Network Fix"},
+    ]
+    arch_dlg = ArchiveTaxonomyDialog(
+        ticket_number="INC-4242",
+        client_name="Contoso",
+        title="Mail flow stall",
+        nodes=sample_nodes,
+        suggestions={"domain": [{"slug": "domain.m365.exchange", "confidence": 0.92}]},
+    )
+    edit_dlg = EditTicketTaxonomyDialog(
+        ticket_id=42,
+        ticket_number="INC-4242",
+        client_name="Contoso",
+        title="Mail flow stall",
+        nodes=sample_nodes,
+        saved_tags=[{"slug": "symptom.connectivity", "source": "manual", "confidence": 1.0}],
+    )
+    try:
+        arch_dlg.show()
+        edit_dlg.show()
+        qapp.processEvents()
+
+        # Dialog chrome and primary action buttons stay Cyber Neon styled
+        _assert_cyber_chrome(arch_dlg)
+        _assert_cyber_chrome(edit_dlg)
+        assert isinstance(getattr(arch_dlg.archive_btn, "_cyber_color_btn_fx", None), CyberColorChangingButtonEffect)
+        assert isinstance(getattr(edit_dlg.save_btn, "_cyber_color_btn_fx", None), CyberColorChangingButtonEffect)
+
+        for dlg in (arch_dlg, edit_dlg):
+            assert dlg.pill_selector.clear_all_btn.property("cyberSkipColorButton") is True
+            assert getattr(dlg.pill_selector.clear_all_btn, "_cyber_color_btn_fx", None) is None
+            for pill in dlg.pill_selector.pill_buttons.values():
+                assert pill.property("cyberSkipColorButton") is True
+                assert getattr(pill, "_cyber_color_btn_fx", None) is None
+
+        # Verify auto-suggested prefix and manual toggle ✓ prefix
+        auto_btn = arch_dlg.pill_selector.pill_buttons["domain.m365.exchange"]
+        unselected_btn = arch_dlg.pill_selector.pill_buttons["domain.endpoint.windows"]
+        manual_btn = arch_dlg.pill_selector.pill_buttons["symptom.connectivity"]
+
+        assert auto_btn.property("pillState") == "auto"
+        assert auto_btn.text().startswith("✦ ")
+        assert unselected_btn.property("pillState") == "unselected"
+        assert not unselected_btn.text().startswith("✓ ")
+
+        # Capture unselected luminance before toggling
+        lum_unselected = _avg_interior_luminance(unselected_btn)
+        lum_auto = _avg_interior_luminance(auto_btn)
+
+        # Toggle manual pill on -> bright cyan + ✓ prefix
+        manual_btn.click()
+        qapp.processEvents()
+        assert manual_btn.property("pillState") == "manual"
+        assert manual_btn.text().startswith("✓ ")
+        lum_manual = _avg_interior_luminance(manual_btn)
+
+        assert lum_auto - lum_unselected >= 45.0, (
+            f"Expected auto pill luminance ({lum_auto:.1f}) >= unselected ({lum_unselected:.1f}) + 45"
+        )
+        assert lum_manual - lum_unselected >= 45.0, (
+            f"Expected manual pill luminance ({lum_manual:.1f}) >= unselected ({lum_unselected:.1f}) + 45"
+        )
+
+        # Toggling off reverts to plain label and unselected state
+        manual_btn.click()
+        qapp.processEvents()
+        assert manual_btn.property("pillState") == "unselected"
+        assert manual_btn.text() == "Connectivity"
+
+        # EditTicketTaxonomyDialog saved manual pill also carries ✓ prefix
+        saved_btn = edit_dlg.pill_selector.pill_buttons["symptom.connectivity"]
+        assert saved_btn.property("pillState") == "manual"
+        assert saved_btn.text() == "✓ Connectivity"
+    finally:
+        arch_dlg.close()
+        arch_dlg.deleteLater()
+        edit_dlg.close()
+        edit_dlg.deleteLater()
+        qapp.processEvents()
+
+
 def test_ast_zero_sqlite_and_zero_raw_sql_in_popup_chrome_modules():
     repo_root = Path(__file__).resolve().parents[1]
     targets = [

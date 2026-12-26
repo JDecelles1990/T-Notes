@@ -12,7 +12,7 @@ import validate_operation as v
 ROOT = Path(__file__).resolve().parents[4]
 CONTRACT = ROOT / 'docs/contracts/m365'
 PINS = ROOT / 'assets/m365/contract-review-pins.json'
-REFERENCE = ROOT / 'scripts/m365/entra-id/user-identity'
+REFERENCE = ROOT / 'docs/planning/m365/user-identity-reference-prototype'
 ABI = '''[CmdletBinding()]
 param(
 [Parameter(Mandatory)][System.Collections.Generic.IReadOnlyDictionary[string,object]]$Context,
@@ -62,11 +62,42 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(report['final_disposition'], 'VALIDATED_CANDIDATE', report)
         self.assertFalse(report['dispatchable'])
 
+    def make_synthetic_reference(self) -> Path:
+        ref_pkg = self.library / 'test/ref-fixture'
+        ref_pkg.mkdir(parents=True)
+        template = copy.deepcopy(self.fixtures['user_identity.manifest'])
+        excluded = {
+            'title', 'description', 'tags', 'subcategory',
+            'script_path', 'script_version', 'script_sha256', 'execution_mode',
+        }
+        design = {k: v for k, v in template.items() if k not in excluded}
+        design.update(
+            status='PROVISIONAL_REFERENCE_ONLY_NOT_A_MANIFEST',
+            contract_id='tnotes.m365',
+            contract_version=v.VERSION,
+            script_id='M365.TEST.REFERENCE',
+            reference_source='Get-SyntheticReference.ps1.reference',
+            required_modules=[{'name': 'Microsoft.Graph.Users', 'minimum_version': '2.0.0'}],
+        )
+        ref_abi = ABI.replace("throw 'SYNTHETIC_SOURCE_NEVER_EXECUTED'", "throw 'PROVISIONAL_REFERENCE_ONLY'")
+        (ref_pkg / 'operation.design.json').write_text(json.dumps(design), encoding='utf-8')
+        (ref_pkg / 'Get-SyntheticReference.ps1.reference').write_text(ref_abi, encoding='utf-8')
+        files = {
+            p.relative_to(ref_pkg).as_posix(): v.digest(p)
+            for p in ref_pkg.rglob('*')
+            if p.is_file() and p.name != 'SHA256SUMS.json'
+        }
+        (ref_pkg / 'SHA256SUMS.json').write_text(json.dumps({'algorithm': 'SHA-256', 'files': files}), encoding='utf-8')
+        return ref_pkg
+
     def test_existing_reference_preserved(self):
-        before = {p: v.digest(p) for p in REFERENCE.rglob('*') if p.is_file()}
-        report = v.validate(REFERENCE, CONTRACT, PINS, ROOT / 'scripts/m365')
+        self.assertTrue(REFERENCE.is_dir())
+        ref_pkg = self.make_synthetic_reference()
+        before = {p: v.digest(p) for p in ref_pkg.rglob('*') if p.is_file()}
+        report = v.validate(ref_pkg, CONTRACT, PINS, self.library)
         self.assertEqual(report['validation_status'], 'PASS', report)
         self.assertEqual(report['package_kind'], 'NON_DISPATCHABLE_REFERENCE')
+        self.assertFalse(report['dispatchable'])
         self.assertEqual(before, {p: v.digest(p) for p in before})
 
     def test_missing_contract_field(self):
@@ -178,10 +209,15 @@ class ValidatorTests(unittest.TestCase):
         self.assertFails(self.validate(state='APPROVED_RELEASE'), 'external_release_verifier_required')
 
     def test_reference_promotion(self):
-        shutil.rmtree(self.package)
-        shutil.copytree(REFERENCE, self.package)
-        (self.package / 'Get-UserIdentity.ps1').write_text(ABI, encoding='utf-8')
-        self.assertFails(self.validate(), 'contained_source_and_nonpromotion')
+        ref_pkg = self.make_synthetic_reference()
+        (ref_pkg / 'Get-SyntheticReference.ps1').write_text(ABI, encoding='utf-8')
+        files = {
+            p.relative_to(ref_pkg).as_posix(): v.digest(p)
+            for p in ref_pkg.rglob('*')
+            if p.is_file() and p.name != 'SHA256SUMS.json'
+        }
+        (ref_pkg / 'SHA256SUMS.json').write_text(json.dumps({'algorithm': 'SHA-256', 'files': files}), encoding='utf-8')
+        self.assertFails(v.validate(ref_pkg, CONTRACT, PINS, self.library), 'contained_source_and_nonpromotion')
 
     def test_dependency_hash_required(self):
         self.manifest['required_modules'] = [{'name': 'Synthetic.Module', 'minimum_version': '1.0.0'}]

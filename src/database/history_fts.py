@@ -14,6 +14,7 @@ import sys
 from typing import Iterable, Sequence
 import unicodedata
 
+from src.core.guideit_bridge import expand_filter_slugs_for_history
 from src.core.paths import resource_path
 from src.services.snippet_sanitizer import sanitize_preview_snippet, sanitize_snippet_html
 
@@ -139,7 +140,7 @@ def _create_taxonomy_tables(conn: sqlite3.Connection, schema_kind: str) -> None:
         CREATE TABLE IF NOT EXISTS taxonomy_nodes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             slug TEXT NOT NULL UNIQUE,
-            axis TEXT NOT NULL CHECK(axis IN ('domain', 'symptom', 'resolution')),
+            axis TEXT NOT NULL CHECK(axis IN ('platform', 'domain', 'symptom', 'resolution')),
             label TEXT NOT NULL,
             parent_slug TEXT,
             aliases_json TEXT NOT NULL DEFAULT '[]',
@@ -183,10 +184,75 @@ def _ensure_taxonomy_custom_column(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE taxonomy_nodes ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0")
 
 
+def _ensure_taxonomy_platform_axis(conn: sqlite3.Connection) -> None:
+    """Idempotently rebuild taxonomy_nodes if CHECK(axis) does not yet allow 'platform'.
+
+    Preserves exact primary-key `id` values so `ticket_taxonomy.node_id` FKs never break.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'taxonomy_nodes'"
+    ).fetchone()
+    if row is None:
+        return
+    table_sql = str(row[0] or "")
+    if "'platform'" in table_sql.lower():
+        return
+
+    _ensure_taxonomy_custom_column(conn)
+    fk_was_on = bool(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+    in_tx = bool(conn.in_transaction)
+    if fk_was_on and not in_tx:
+        conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE taxonomy_nodes_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                axis TEXT NOT NULL CHECK(axis IN ('platform', 'domain', 'symptom', 'resolution')),
+                label TEXT NOT NULL,
+                parent_slug TEXT,
+                aliases_json TEXT NOT NULL DEFAULT '[]',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                is_custom INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(parent_slug) REFERENCES taxonomy_nodes(slug) ON DELETE SET NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO taxonomy_nodes_new (
+                id, slug, axis, label, parent_slug, aliases_json,
+                sort_order, is_active, is_custom, created_at, updated_at
+            )
+            SELECT
+                id, slug, axis, label, parent_slug, aliases_json,
+                sort_order, is_active, COALESCE(is_custom, 0), created_at, updated_at
+            FROM taxonomy_nodes
+            """
+        )
+        conn.execute("DROP TABLE taxonomy_nodes")
+        conn.execute("ALTER TABLE taxonomy_nodes_new RENAME TO taxonomy_nodes")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_taxonomy_nodes_axis ON taxonomy_nodes(axis, sort_order)"
+        )
+    finally:
+        if fk_was_on and not in_tx:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+
 def seed_taxonomy_nodes(conn: sqlite3.Connection, seed_path: Path | None = None) -> int:
-    """Idempotently upsert taxonomy nodes from taxonomy_seed.json without touching ticket assignments."""
+    """Idempotently upsert active and legacy taxonomy nodes without touching ticket assignments."""
+    if not _table_exists(conn, "taxonomy_nodes"):
+        return 0
+    _ensure_taxonomy_platform_axis(conn)
+    _ensure_taxonomy_custom_column(conn)
     data = load_taxonomy_seed(seed_path)
     nodes = data.get("nodes", [])
+    legacy_nodes = data.get("legacy_nodes", [])
     upserted = 0
     for node in nodes:
         slug = str(node["slug"]).strip()
@@ -213,7 +279,77 @@ def seed_taxonomy_nodes(conn: sqlite3.Connection, seed_path: Path | None = None)
             (slug, axis, label, parent_val, aliases_json, sort_order),
         )
         upserted += 1
+
+    # Preserve historical legacy domain.* nodes as inactive so existing assignments never orphan
+    for node in legacy_nodes:
+        slug = str(node["slug"]).strip()
+        axis = str(node["axis"]).strip()
+        label = str(node["label"]).strip()
+        parent_slug = node.get("parent_slug")
+        parent_val = str(parent_slug).strip() if parent_slug else None
+        aliases = [str(a).strip() for a in (node.get("aliases") or []) if str(a).strip()]
+        sort_order = int(node.get("sort_order", 0))
+        aliases_json = json.dumps(aliases, ensure_ascii=False)
+        conn.execute(
+            """
+            INSERT INTO taxonomy_nodes (slug, axis, label, parent_slug, aliases_json, sort_order, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, 0)
+            ON CONFLICT(slug) DO UPDATE SET
+                axis = excluded.axis,
+                label = excluded.label,
+                parent_slug = excluded.parent_slug,
+                aliases_json = excluded.aliases_json,
+                sort_order = excluded.sort_order,
+                is_active = 0,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (slug, axis, label, parent_val, aliases_json, sort_order),
+        )
     return upserted
+
+
+def ensure_taxonomy_nodes_registered(
+    conn: sqlite3.Connection,
+    nodes: Sequence[dict[str, object]],
+) -> None:
+    """Idempotently register live GuideIT subjects in taxonomy_nodes before ticket assignment."""
+    if not nodes or not _table_exists(conn, "taxonomy_nodes"):
+        return
+    _ensure_taxonomy_platform_axis(conn)
+    _ensure_taxonomy_custom_column(conn)
+    for node in nodes:
+        slug = str(node.get("slug") or node.get("id") or "").strip()
+        axis = str(node.get("axis") or "domain").strip().lower()
+        label = str(node.get("label") or slug).strip()
+        if not slug or axis not in ("platform", "domain", "symptom", "resolution"):
+            continue
+        parent_val = str(node.get("parent_slug") or node.get("domain_id") or "").strip() or None
+        if parent_val and parent_val != slug:
+            parent_label = str(node.get("domain_label") or parent_val).strip()
+            conn.execute(
+                """
+                INSERT INTO taxonomy_nodes (slug, axis, label, parent_slug, aliases_json, sort_order, is_active)
+                VALUES (?, 'domain', ?, NULL, '[]', 190, 1)
+                ON CONFLICT(slug) DO NOTHING
+                """,
+                (parent_val, parent_label),
+            )
+        aliases = [str(a).strip() for a in (node.get("aliases") or node.get("keywords") or []) if str(a).strip()]
+        aliases_json = json.dumps(aliases, ensure_ascii=False)
+        sort_order = int(node.get("sort_order", 200))
+        conn.execute(
+            """
+            INSERT INTO taxonomy_nodes (slug, axis, label, parent_slug, aliases_json, sort_order, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, 1)
+            ON CONFLICT(slug) DO UPDATE SET
+                label = excluded.label,
+                parent_slug = COALESCE(excluded.parent_slug, taxonomy_nodes.parent_slug),
+                aliases_json = excluded.aliases_json,
+                is_active = 1,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (slug, axis, label, parent_val, aliases_json, sort_order),
+        )
 
 
 def _detect_schema(conn: sqlite3.Connection) -> str:
@@ -693,17 +829,21 @@ def search_history(
         slug_list = [str(s).strip() for s in (taxonomy_slugs or ()) if str(s).strip()]
 
     for slug in slug_list:
+        expanded = expand_filter_slugs_for_history(slug)
+        if not expanded:
+            continue
+        ph = ",".join("?" for _ in expanded)
         filters.append(
-            """
+            f"""
             EXISTS (
                 SELECT 1
                 FROM ticket_taxonomy tt
                 JOIN taxonomy_nodes tn ON tn.id = tt.node_id
-                WHERE tt.ticket_id = h.id AND (tn.slug = ? OR tn.parent_slug = ?)
+                WHERE tt.ticket_id = h.id AND (tn.slug IN ({ph}) OR tn.parent_slug IN ({ph}))
             )
             """
         )
-        filter_params.extend([slug, slug])
+        filter_params.extend([*expanded, *expanded])
 
     # Empty (or punctuation-only) query: browse newest archived directly
     if fts_expr is None:
@@ -1160,8 +1300,8 @@ def create_custom_taxonomy_node(
 ) -> dict[str, object]:
     """Create and persist a custom taxonomy tag under Domain, Symptom, or Resolution."""
     norm_axis = (axis or "").strip().lower()
-    if norm_axis not in ("domain", "symptom", "resolution"):
-        raise ValueError("Category must be Domain, Symptom, or Resolution.")
+    if norm_axis not in ("platform", "domain", "symptom", "resolution"):
+        raise ValueError("Category must be Platform, Domain, Symptom, or Resolution.")
     cleaned_label = re.sub(r"\s+", " ", (label or "").strip())
     if not cleaned_label:
         raise ValueError("Tag name cannot be empty.")
@@ -1335,6 +1475,62 @@ def get_ticket_taxonomy(conn: sqlite3.Connection, ticket_id: int) -> list[dict[s
     ]
 
 
+def persist_taxonomy_assignments(
+    conn: sqlite3.Connection,
+    ticket_id: int,
+    assignments: Sequence[dict[str, object]],
+    *,
+    replace_existing: bool = True,
+    extra_nodes: Sequence[dict[str, object]] | None = None,
+) -> list[dict[str, object]]:
+    """Atomically persist manual/auto taxonomy assignments with per-tag provenance."""
+    normalized: list[tuple[str, str, float]] = []
+    seen: set[str] = set()
+    for entry in assignments:
+        slug = str(entry.get("slug", "")).strip()
+        if not slug or slug in seen:
+            continue
+        seen.add(slug)
+        raw_source = str(entry.get("source", "manual")).strip().lower()
+        source = raw_source if raw_source in ("auto", "manual", "legacy") else "manual"
+        confidence = max(0.0, min(1.0, float(entry.get("confidence", 1.0))))
+        normalized.append((slug, source, confidence))
+
+    in_tx = bool(conn.in_transaction)
+    if not in_tx:
+        conn.execute("BEGIN")
+    try:
+        if extra_nodes:
+            needed = {s for s, _, _ in normalized}
+            to_register = [
+                n for n in extra_nodes if str(n.get("slug") or n.get("id") or "").strip() in needed
+            ]
+            if to_register:
+                ensure_taxonomy_nodes_registered(conn, to_register)
+
+        if replace_existing:
+            assign_ticket_taxonomy(conn, ticket_id, [], replace_existing=True)
+
+        for slug, source, confidence in normalized:
+            assign_ticket_taxonomy(
+                conn,
+                ticket_id,
+                [slug],
+                source=source,
+                confidence=confidence,
+                replace_existing=False,
+            )
+
+        if not in_tx:
+            conn.commit()
+    except Exception:
+        if not in_tx and conn.in_transaction:
+            conn.rollback()
+        raise
+
+    return get_ticket_taxonomy(conn, ticket_id)
+
+
 def suggest_taxonomy_for_text(
     title: str = "",
     body: str = "",
@@ -1343,8 +1539,9 @@ def suggest_taxonomy_for_text(
     seed_path: Path | None = None,
     max_per_axis: int = 2,
 ) -> dict[str, list[dict[str, object]]]:
-    """Suggest top taxonomy nodes per axis (`domain`, `symptom`, `resolution`) via bilingual aliases."""
+    """Suggest top taxonomy nodes per axis (`platform`, `domain`, `symptom`, `resolution`) via bilingual aliases."""
     suggestions: dict[str, list[dict[str, object]]] = {
+        "platform": [],
         "domain": [],
         "symptom": [],
         "resolution": [],
@@ -1377,10 +1574,12 @@ def suggest_taxonomy_for_text(
 
         score = 0.0
         matched_aliases: list[str] = []
+        seen_alias_norms: set[str] = set()
         for raw_alias in aliases:
             alias_norm = re.sub(r"[^a-z0-9]+", " ", _fold_ascii_lower(raw_alias)).strip()
-            if not alias_norm:
+            if not alias_norm or alias_norm in seen_alias_norms:
                 continue
+            seen_alias_norms.add(alias_norm)
             alias_words = alias_norm.split()
             word_bonus = 1.4 if len(alias_words) > 1 else 1.0
 

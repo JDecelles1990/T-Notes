@@ -102,20 +102,39 @@ def test_export_all_notes_to_zip(backup_env):
     with zipfile.ZipFile(str(exported_zip), "r") as zf:
         namelist = zf.namelist()
 
+        # Check explicit category directory entries and zero legacy tickets/ folder
+        assert "current/" in namelist
+        assert "history/" in namelist
+        assert not any(n.startswith("tickets/") for n in namelist)
+
         # Check manifest
         assert "manifest.json" in namelist
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest["current_count"] == 1
+        assert manifest["history_count"] == 1
+        assert manifest["total_count"] == 2
         assert manifest["total_tickets"] == 2
         assert manifest["total_images"] == 1
+        assert manifest["history_company_count"] == 1
+        assert manifest["history_company_counts"] == {"Acme Corp": 1}
 
-        # Check tickets folder
-        ticket_files = [n for n in namelist if n.startswith("tickets/") and n.endswith(".md")]
-        assert len(ticket_files) == 2
+        # Check categorized note files
+        current_files = [n for n in namelist if n.startswith("current/") and n.endswith(".md")]
+        history_files = [n for n in namelist if n.startswith("history/Acme Corp/") and n.endswith(".md")]
+        assert len(current_files) == 1
+        assert len(history_files) == 1
 
-        # Read active ticket markdown
-        active_md = zf.read(ticket_files[0]).decode("utf-8")
-        assert "INC-9999" in active_md or "REQ-1002" in active_md
+        # Read active ticket markdown & verify depth-aware image link
+        active_md = zf.read(current_files[0]).decode("utf-8")
+        assert "INC-9999" in active_md
+        assert 'category: "current"' in active_md
+        assert "../images/test_snap.jpg" in active_md
         assert "---" in active_md  # frontmatter present
+
+        # Read archived ticket markdown
+        history_md = zf.read(history_files[0]).decode("utf-8")
+        assert "REQ-1002" in history_md
+        assert 'category: "history"' in history_md
 
         # Check images folder
         assert "images/test_snap.jpg" in namelist

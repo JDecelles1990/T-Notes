@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.constants import JPEG_COMPRESSION_QUALITY, LOCAL_IMAGE_URL_PREFIX
+from src.core.constants import JPEG_COMPRESSION_QUALITY, LOCAL_IMAGE_URL_PREFIX, TICKET_SKELETONS
 from src.services.image_service import ImageService
 from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome, pick_cyber_color
 from src.ui.components.glow_effect import apply_glow_to_buttons
@@ -219,6 +219,29 @@ class TemplateEditor(QTextEdit):
 
         return img_pattern.sub(repl, html)
 
+    def load_template_html(self, html: str) -> None:
+        """Loads template HTML, unpacking embedded Base64 images into local resources."""
+        self.in_memory_images.clear()
+        data_uri_pattern = re.compile(
+            r'''src=["']data:image/([a-zA-Z0-9+]+);base64,([A-Za-z0-9+/=\s]+)["']''',
+            re.IGNORECASE,
+        )
+
+        def repl(match: re.Match) -> str:
+            b64_str = match.group(2).replace("\n", "").replace("\r", "").strip()
+            try:
+                raw_bytes = base64.b64decode(b64_str)
+                image_name, jpeg_bytes, qimg = self.compress_image_to_jpeg(raw_bytes)
+                self.in_memory_images[image_name] = jpeg_bytes
+                resource_url = f"{LOCAL_IMAGE_URL_PREFIX}{image_name}"
+                self.document().addResource(QTextDocument.ImageResource, QUrl(resource_url), qimg)
+                return f'src="{resource_url}"'
+            except Exception:
+                return match.group(0)
+
+        processed_html = data_uri_pattern.sub(repl, html or "")
+        self.setHtml(processed_html)
+
 
 class AddTemplateDialog(QDialog):
     """
@@ -236,14 +259,17 @@ class AddTemplateDialog(QDialog):
         initial_content: str = "",
         custom_templates: Optional[List[Dict[str, Any]]] = None,
         initial_template_id: Optional[int] = None,
+        initial_builtin_key: Optional[str] = None,
     ):
         super().__init__(parent)
         self.image_service = image_service
         self.scratchpad_service = scratchpad_service
         self._initial_custom_templates = list(custom_templates) if custom_templates is not None else None
         self._cached_templates: List[Dict[str, Any]] = []
+        self._cached_builtin_templates: List[Dict[str, Any]] = []
         self._current_template_id: Optional[int] = None
-        self._action_mode: str = "create"  # "create", "update", or "delete"
+        self._current_builtin_key: Optional[str] = None
+        self._action_mode: str = "create"  # "create", "update", "delete", "update_builtin", "reset_builtin"
         self._was_saved_internally: bool = False
         self._was_modified: bool = False
         self._is_initializing: bool = True
@@ -254,12 +280,15 @@ class AddTemplateDialog(QDialog):
         self.resize(700, 580)
 
         self._setup_ui(initial_title, initial_content)
-        self.reload_templates(select_id=initial_template_id)
-        if initial_template_id is None:
+        self.reload_templates(
+            select_id=initial_template_id,
+            select_builtin_key=initial_builtin_key,
+        )
+        if initial_template_id is None and initial_builtin_key is None:
             if initial_title:
                 self.txt_title.setText(initial_title)
             if initial_content:
-                self.editor.setHtml(initial_content)
+                self.editor.load_template_html(initial_content)
         self._is_initializing = False
 
     def _setup_ui(self, initial_title: str, initial_content: str) -> None:
@@ -543,6 +572,30 @@ class AddTemplateDialog(QDialog):
         self.btn_delete.clicked.connect(self._on_delete_clicked)
         bottom_layout.addWidget(self.btn_delete)
 
+        self.btn_reset_default = QPushButton("↺ Reset to Default")
+        self.btn_reset_default.setToolTip("Restore this built-in template to its original default title and content")
+        self.btn_reset_default.setStyleSheet("""
+            QPushButton {
+                background-color: #422006;
+                border: 1px solid #b45309;
+                border-radius: 4px;
+                padding: 6px 14px;
+                color: #fde68a;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #78350f;
+                border-color: #f59e0b;
+                color: #ffffff;
+            }
+            QPushButton:pressed {
+                background-color: #92400e;
+            }
+        """)
+        self.btn_reset_default.setVisible(False)
+        self.btn_reset_default.clicked.connect(self._on_reset_default_clicked)
+        bottom_layout.addWidget(self.btn_reset_default)
+
         bottom_layout.addStretch()
 
         self.btn_cancel = QPushButton("Cancel")
@@ -600,25 +653,47 @@ class AddTemplateDialog(QDialog):
             from src.ui.components.panel_transition import animate_dialog_show
             animate_dialog_show(self)
 
-    def reload_templates(self, select_id: Optional[int] = None) -> None:
-        """Populates the template dropdown with available custom templates."""
+    def reload_templates(
+        self,
+        select_id: Optional[int] = None,
+        select_builtin_key: Optional[str] = None,
+    ) -> None:
+        """Populates the template dropdown with create option, custom templates, and built-in templates."""
         self.combo_templates.blockSignals(True)
         self.combo_templates.clear()
         self.combo_templates.addItem("➕ [Create New Template]", None)
 
         if self.scratchpad_service is not None:
             templates = self.scratchpad_service.get_custom_templates()
-        elif self._initial_custom_templates is not None:
-            templates = self._initial_custom_templates
+            builtin_templates = self.scratchpad_service.get_builtin_templates()
         else:
-            templates = []
+            templates = self._initial_custom_templates if self._initial_custom_templates is not None else []
+            builtin_templates = [
+                {
+                    "builtin_key": key,
+                    "title": key,
+                    "content_html": html,
+                    "is_builtin": True,
+                    "is_customized": False,
+                }
+                for key, html in TICKET_SKELETONS.items()
+            ]
 
         self._cached_templates = list(templates)
+        self._cached_builtin_templates = list(builtin_templates)
         target_index = 0
         for tmpl in templates:
             idx = self.combo_templates.count()
             self.combo_templates.addItem(f"📋 {tmpl['title']}", tmpl["id"])
-            if select_id is not None and tmpl.get("id") == select_id:
+            if select_builtin_key is None and select_id is not None and tmpl.get("id") == select_id:
+                target_index = idx
+
+        for bt in builtin_templates:
+            idx = self.combo_templates.count()
+            key = bt.get("builtin_key", "")
+            label = f"📌 {bt['title']} (Edited)" if bt.get("is_customized") else f"📌 {bt['title']}"
+            self.combo_templates.addItem(label, f"builtin:{key}")
+            if select_builtin_key is not None and key == select_builtin_key:
                 target_index = idx
 
         self.combo_templates.setCurrentIndex(target_index)
@@ -626,14 +701,16 @@ class AddTemplateDialog(QDialog):
         self._on_template_selected(target_index)
 
     def _on_template_selected(self, index: int) -> None:
-        template_id = self.combo_templates.itemData(index)
-        if template_id is None:
+        data = self.combo_templates.itemData(index)
+        if data is None:
             # Create new template mode
             self._current_template_id = None
+            self._current_builtin_key = None
             self._action_mode = "create"
             self.setWindowTitle("Template Manager — New Template")
             self.btn_save.setText("Save Template")
             self.btn_delete.setVisible(False)
+            self.btn_reset_default.setVisible(False)
             self.lbl_mode_badge.setText("Mode: Create New")
             self.lbl_mode_badge.setStyleSheet("""
                 background-color: #1e3a5f;
@@ -646,18 +723,58 @@ class AddTemplateDialog(QDialog):
             """)
             if not getattr(self, "_is_initializing", False):
                 self.txt_title.clear()
+                self.editor.in_memory_images.clear()
                 self.editor.clear()
+        elif isinstance(data, str) and data.startswith("builtin:"):
+            # Built-in template edit mode
+            builtin_key = data.split("builtin:", 1)[1]
+            self._current_template_id = None
+            self._current_builtin_key = builtin_key
+            self._action_mode = "update_builtin"
+            bt = next((t for t in self._cached_builtin_templates if t.get("builtin_key") == builtin_key), None)
+            if bt:
+                self.setWindowTitle(f"Edit Built-In Template — {bt['title']}")
+                self.txt_title.setText(bt.get("title", ""))
+                self.editor.load_template_html(bt.get("content_html", ""))
+                self.btn_save.setText("Update Template")
+                self.btn_delete.setVisible(False)
+                self.btn_reset_default.setVisible(True)
+                if bt.get("is_customized"):
+                    self.lbl_mode_badge.setText("Mode: Built-In (Edited)")
+                    self.lbl_mode_badge.setStyleSheet("""
+                        background-color: #451a03;
+                        color: #fbbf24;
+                        border: 1px solid #d97706;
+                        border-radius: 3px;
+                        padding: 3px 8px;
+                        font-size: 9pt;
+                        font-weight: bold;
+                    """)
+                else:
+                    self.lbl_mode_badge.setText("Mode: Built-In")
+                    self.lbl_mode_badge.setStyleSheet("""
+                        background-color: #0f3b4a;
+                        color: #38bdf8;
+                        border: 1px solid #0284c7;
+                        border-radius: 3px;
+                        padding: 3px 8px;
+                        font-size: 9pt;
+                        font-weight: bold;
+                    """)
         else:
-            # Modify existing template mode
+            # Modify existing custom template mode
+            template_id = data
             self._current_template_id = template_id
+            self._current_builtin_key = None
             self._action_mode = "update"
             tmpl = next((t for t in self._cached_templates if t.get("id") == template_id), None)
             if tmpl:
                 self.setWindowTitle(f"Modify Template — {tmpl['title']}")
                 self.txt_title.setText(tmpl.get("title", ""))
-                self.editor.setHtml(tmpl.get("content_html", ""))
+                self.editor.load_template_html(tmpl.get("content_html", ""))
                 self.btn_save.setText("Update Template")
                 self.btn_delete.setVisible(True)
+                self.btn_reset_default.setVisible(False)
                 self.lbl_mode_badge.setText(f"Mode: Modify (#{template_id})")
                 self.lbl_mode_badge.setStyleSheet("""
                     background-color: #064e3b;
@@ -672,8 +789,44 @@ class AddTemplateDialog(QDialog):
     def _on_new_template_clicked(self) -> None:
         self.combo_templates.setCurrentIndex(0)
         self.txt_title.clear()
+        self.editor.in_memory_images.clear()
         self.editor.clear()
         self.txt_title.setFocus()
+
+    def _on_reset_default_clicked(self) -> None:
+        if not self._current_builtin_key:
+            return
+
+        builtin_key = self._current_builtin_key
+        title = self.txt_title.text().strip() or builtin_key
+        reply = QMessageBox.question(
+            self,
+            "Reset Built-In Template",
+            f"Reset '{title}' back to its default title and content?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        if self.scratchpad_service is not None:
+            try:
+                self.scratchpad_service.reset_builtin_template(builtin_key)
+            except Exception as e:
+                QMessageBox.warning(self, "Error Resetting Template", f"Failed to reset template: {e}")
+                return
+
+        self._was_modified = True
+
+        QMessageBox.information(
+            self,
+            "Template Reset",
+            f"Built-in template '{builtin_key}' has been restored to default.",
+        )
+
+        self.reload_templates(select_builtin_key=builtin_key)
+        self._action_mode = "reset_builtin"
+        self.editor.setFocus()
 
     def _on_delete_clicked(self) -> None:
         if self._current_template_id is None:
@@ -855,7 +1008,14 @@ class AddTemplateDialog(QDialog):
 
         if self.scratchpad_service is not None:
             try:
-                if self._current_template_id is None:
+                if self._current_builtin_key is not None:
+                    self.scratchpad_service.save_builtin_template_override(
+                        self._current_builtin_key,
+                        title,
+                        content_html,
+                    )
+                    self._action_mode = "update_builtin"
+                elif self._current_template_id is None:
                     self.scratchpad_service.add_custom_template(title, content_html)
                     self._action_mode = "create"
                 else:
@@ -864,11 +1024,14 @@ class AddTemplateDialog(QDialog):
                 self._was_saved_internally = True
                 self._was_modified = True
             except Exception as e:
-                action_word = "saving" if self._current_template_id is None else "updating"
+                action_word = "saving" if (self._current_template_id is None and self._current_builtin_key is None) else "updating"
                 QMessageBox.warning(self, f"Error {action_word.capitalize()} Template", f"Failed to {action_word} template: {e}")
                 return
         else:
-            self._action_mode = "create" if self._current_template_id is None else "update"
+            if self._current_builtin_key is not None:
+                self._action_mode = "update_builtin"
+            else:
+                self._action_mode = "create" if self._current_template_id is None else "update"
             self._was_saved_internally = False
             self._was_modified = True
 
@@ -887,6 +1050,10 @@ class AddTemplateDialog(QDialog):
     def get_target_template_id(self) -> Optional[int]:
         """Returns the database ID of the template being updated/deleted, or None for newly created."""
         return self._current_template_id
+
+    def get_target_builtin_key(self) -> Optional[str]:
+        """Returns the canonical key of the built-in template being edited, or None otherwise."""
+        return self._current_builtin_key
 
     def was_saved_internally(self) -> bool:
         """Returns True if the dialog saved/updated the template directly via scratchpad_service."""

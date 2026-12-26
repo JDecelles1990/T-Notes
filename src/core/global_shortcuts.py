@@ -20,6 +20,8 @@ def match_global_shortcut(
             return "suggest_next_steps"
         if key == Qt.Key_T:
             return "insert_default_table"
+        if key == Qt.Key_D:
+            return "toggle_split_diff"
         return None
     if has_ctrl and has_alt and not has_shift:
         if key == Qt.Key_T:

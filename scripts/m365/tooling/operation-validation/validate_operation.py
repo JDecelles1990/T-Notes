@@ -15,7 +15,7 @@ import subprocess
 import sys
 import uuid
 
-VERSION = '0.3.0-proposed.1'
+VERSION = '0.3.0'
 HERE = Path(__file__).resolve().parent
 STATES = ('DRAFT', 'VALIDATED_CANDIDATE', 'INDEPENDENT_REVIEW_REQUIRED',
           'APPROVED_RELEASE', 'REJECTED', 'RETIRED')

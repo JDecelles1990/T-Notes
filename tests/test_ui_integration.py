@@ -386,11 +386,12 @@ def test_ui_two_row_toolbar_and_no_overflow(main_window):
     assert tb1.act_code is not None
     assert tb1.act_export is not None
 
-    # Row 2 has ticket stopwatch, opacity, history, and settings
+    # Row 2 has ticket stopwatch, compare split, history, and settings; opacity slider lives in title bar
     assert tb2.findChild(type(tb1.stopwatch)) is not None
+    assert tb1.btn_compare_split.parent() == tb2
     assert tb1.btn_history.parent() == tb2
     assert tb1.btn_settings.parent() == tb2
-    assert tb1.slider_opacity.parent() == tb2
+    assert tb1.slider_opacity.parent() == main_window.title_bar
 
 
 def test_ui_system_tray_close_to_tray(main_window):

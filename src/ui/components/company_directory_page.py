@@ -33,12 +33,24 @@ from PySide6.QtWidgets import (
 
 from src.config import DEFAULT_EXPORT_DIR
 from src.core.company_csv_importer import export_companies_to_csv
+from src.core.contacts_model import (
+    ALL_CONTACT_ROLES,
+    ROLE_DISPLAY_LABELS,
+    CompanyContact,
+    format_non_empty_contact_fields,
+    group_company_contacts_by_role,
+)
 from src.ui.components.active_ticket_sidebar import ActiveTicketSidebar
 from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
+from src.ui.components.flow_layout import FlowLayout
 from src.ui.components.glow_effect import apply_glow_to_buttons, apply_glow_to_inputs
 from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
 from src.ui.components.neon_scrollbar import install_neon_scrollbars
 from src.ui.components.panel_transition import PanelWidthTransition
+from src.ui.dialogs.company_contact_dialog import (
+    CompanyContactDialog,
+    build_role_pill_stylesheet,
+)
 from src.ui.dialogs.company_csv_import_dialog import CompanyCsvImportDialog
 
 
@@ -55,6 +67,8 @@ class CompanyDirectoryPage(QWidget):
     note_modified = Signal(int)
     save_requested = Signal(int)
     send_default_email_requested = Signal()
+    edit_template_requested = Signal(object)
+    send_contact_to_m365_requested = Signal(str, str)  # (company_id, email)
 
     def __init__(
         self,
@@ -73,6 +87,8 @@ class CompanyDirectoryPage(QWidget):
         self._filter_mode: str = "all"
         self._compact_mode: bool = False
         self._visible_companies: list[dict[str, Any]] = []
+        self._current_contacts: list[CompanyContact] = []
+        self._contact_cards: list[QFrame] = []
 
         self.setObjectName("companyDirectoryPage")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -331,6 +347,7 @@ class CompanyDirectoryPage(QWidget):
         self.ticket_sidebar.save_requested.connect(self.save_requested.emit)
         self.ticket_sidebar.status_message_requested.connect(self.status_message_requested.emit)
         self.ticket_sidebar.send_default_email_requested.connect(self.send_default_email_requested.emit)
+        self.ticket_sidebar.edit_template_requested.connect(self.edit_template_requested.emit)
         self._ticket_transition = PanelWidthTransition(self.ticket_sidebar, default_width=300)
         self.ticket_sidebar.hide()
 
@@ -428,7 +445,36 @@ class CompanyDirectoryPage(QWidget):
         form.addRow("Defender / CA Notes:", self.txt_defender_ca_notes)
         vbox.addLayout(form)
 
-        lbl_contacts = QLabel("Key Contacts & Approvals", container)
+        # Normalized Multi-Role Key Contacts Section
+        contacts_hdr_row = QHBoxLayout()
+        contacts_hdr_row.setSpacing(8)
+        lbl_key_contacts = QLabel("👥 Key Contacts", container)
+        lbl_key_contacts.setObjectName("lblSectionHeading")
+        contacts_hdr_row.addWidget(lbl_key_contacts, 1)
+
+        self.btn_add_contact = QPushButton("+ Add Contact", container)
+        self.btn_add_contact.setObjectName("btnAddCompanyContact")
+        self.btn_add_contact.setToolTip("Add a multi-role contact to this company")
+        self.btn_add_contact.setEnabled(False)
+        self.btn_add_contact.clicked.connect(self.add_company_contact_dialog)
+        contacts_hdr_row.addWidget(self.btn_add_contact)
+        vbox.addLayout(contacts_hdr_row)
+
+        self.contacts_role_summary_widget = QWidget(container)
+        self.contacts_role_summary_layout = FlowLayout(
+            self.contacts_role_summary_widget, margin=0, h_spacing=6, v_spacing=4
+        )
+        self.contacts_role_summary_widget.setVisible(False)
+        vbox.addWidget(self.contacts_role_summary_widget)
+
+        self.contacts_cards_container = QWidget(container)
+        self.contacts_cards_container.setObjectName("companyContactsCardsContainer")
+        self.contacts_cards_layout = QVBoxLayout(self.contacts_cards_container)
+        self.contacts_cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.contacts_cards_layout.setSpacing(6)
+        vbox.addWidget(self.contacts_cards_container)
+
+        lbl_contacts = QLabel("Legacy Contact Fields & Escalation Rules", container)
         lbl_contacts.setObjectName("lblSectionHeading")
         vbox.addWidget(lbl_contacts)
 
@@ -684,9 +730,16 @@ class CompanyDirectoryPage(QWidget):
         """Detaches the sidebar from the active editor without mutating its QTextDocument."""
         self.ticket_sidebar.unbind_ticket()
 
-    def update_templates_menu(self, custom_templates: Optional[list] = None) -> None:
+    def update_templates_menu(
+        self,
+        custom_templates: Optional[list] = None,
+        builtin_templates: Optional[list] = None,
+    ) -> None:
         """Updates the Active Ticket sidebar template menu with built-in and custom templates."""
-        self.ticket_sidebar.update_templates_menu(custom_templates)
+        self.ticket_sidebar.update_templates_menu(
+            custom_templates,
+            builtin_templates=builtin_templates,
+        )
 
     def _set_filter_mode(self, mode: str) -> None:
         self._filter_mode = mode
@@ -869,6 +922,9 @@ class CompanyDirectoryPage(QWidget):
         self.btn_delete.setEnabled(False)
         self.btn_assign_active.setEnabled(False)
         self.btn_open_m365.setEnabled(False)
+        if hasattr(self, "btn_add_contact"):
+            self.btn_add_contact.setEnabled(False)
+        self.refresh_company_contacts()
         self._refresh_referenced_tickets("")
 
     def _on_selection_changed(self, current: Optional[QListWidgetItem], _prev: Optional[QListWidgetItem]) -> None:
@@ -948,7 +1004,236 @@ class CompanyDirectoryPage(QWidget):
         self.btn_delete.setEnabled(True)
         self.btn_assign_active.setEnabled(True)
         self.btn_open_m365.setEnabled(True)
+        if hasattr(self, "btn_add_contact"):
+            self.btn_add_contact.setEnabled(True)
+        self.refresh_company_contacts()
         self._refresh_referenced_tickets(comp["display_name"], company_id=comp["company_id"])
+
+    @staticmethod
+    def _clear_layout(layout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+            elif item.layout() is not None:
+                CompanyDirectoryPage._clear_layout(item.layout())
+
+    def _copy_contact_email(self, email: str) -> None:
+        clean = (email or "").strip()
+        if not clean:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(clean)
+        self.status_message_requested.emit(f"✓ Copied {clean}", 2500)
+
+    def refresh_company_contacts(self) -> None:
+        """Renders deduplicated multi-role contact cards hiding empty roles and empty fields."""
+        if not hasattr(self, "contacts_cards_layout"):
+            return
+        self._clear_layout(self.contacts_role_summary_layout)
+        self._clear_layout(self.contacts_cards_layout)
+        self._contact_cards = []
+        self._current_contacts = []
+
+        if (
+            not self._selected_company_id
+            or self.company_service is None
+            or not hasattr(self.company_service, "list_company_contacts")
+        ):
+            self.contacts_role_summary_widget.setVisible(False)
+            self.contacts_cards_container.setVisible(False)
+            return
+
+        contacts = list(self.company_service.list_company_contacts(self._selected_company_id))
+        self._current_contacts = contacts
+        if not contacts:
+            self.contacts_role_summary_widget.setVisible(False)
+            self.contacts_cards_container.setVisible(False)
+            return
+
+        # Role summary pills (ONLY populated roles)
+        grouped = group_company_contacts_by_role(contacts, include_empty=False)
+        for role_id, members in grouped.items():
+            badge = QLabel(f"{ROLE_DISPLAY_LABELS[role_id]} ({len(members)})", self.contacts_role_summary_widget)
+            badge.setProperty("roleId", role_id)
+            badge.setStyleSheet(build_role_pill_stylesheet(role_id))
+            self.contacts_role_summary_layout.addWidget(badge)
+        self.contacts_role_summary_widget.setVisible(bool(grouped))
+
+        # Sort cards: VIPs first, then lowest canonical role index, then name/email
+        role_rank = {r: i for i, r in enumerate(ALL_CONTACT_ROLES)}
+
+        def _sort_key(c: CompanyContact) -> tuple[int, int, str]:
+            vip_prio = 0 if c.is_vip else 1
+            first_role = min((role_rank.get(r, 99) for r in c.roles), default=99)
+            label = (c.full_name or c.email).casefold()
+            return (vip_prio, first_role, label)
+
+        sorted_contacts = sorted(contacts, key=_sort_key)
+        company_id = str(self._selected_company_id)
+
+        for contact in sorted_contacts:
+            card = QFrame(self.contacts_cards_container)
+            card.setObjectName("companyContactCard")
+            border_color = "rgba(250, 204, 21, 0.50)" if contact.is_vip else "rgba(56, 189, 248, 0.30)"
+            card.setStyleSheet(
+                f"QFrame#companyContactCard {{ background: rgba(15, 23, 42, 0.72); "
+                f"border: 1px solid {border_color}; border-radius: 8px; }}"
+            )
+            card_vbox = QVBoxLayout(card)
+            card_vbox.setContentsMargins(10, 7, 10, 7)
+            card_vbox.setSpacing(3)
+
+            top_row = QHBoxLayout()
+            top_row.setSpacing(6)
+            display_title = contact.full_name.strip() or contact.email.strip()
+            lbl_name = QLabel(display_title, card)
+            lbl_name.setObjectName("lblContactCardName")
+            lbl_name.setStyleSheet(
+                f"font-weight: 700; font-size: 9.5pt; color: {'#fde047' if contact.is_vip else '#e2e8f0'}; "
+                "background: transparent; border: none;"
+            )
+            top_row.addWidget(lbl_name)
+
+            for role_id in contact.roles:
+                pill = QLabel(ROLE_DISPLAY_LABELS[role_id], card)
+                pill.setObjectName("lblContactRoleBadge")
+                pill.setProperty("roleId", role_id)
+                pill.setStyleSheet(build_role_pill_stylesheet(role_id))
+                top_row.addWidget(pill)
+
+            top_row.addStretch(1)
+
+            btn_style = (
+                "QPushButton { padding: 2px 6px; font-size: 8.5pt; border-radius: 5px; "
+                "background: rgba(30, 41, 59, 0.85); border: 1px solid rgba(100, 116, 139, 0.45); color: #e2e8f0; }"
+                "QPushButton:hover { border-color: #38bdf8; color: #ffffff; }"
+            )
+
+            email_val = (contact.email or "").strip()
+            if email_val:
+                btn_copy = QPushButton("📋", card)
+                btn_copy.setObjectName("btnContactCopyEmail")
+                btn_copy.setToolTip(f"Copy Email: {email_val}")
+                btn_copy.setStyleSheet(btn_style)
+                btn_copy.clicked.connect(lambda _c=False, e=email_val: self._copy_contact_email(e))
+                top_row.addWidget(btn_copy)
+
+                btn_m365 = QPushButton("⚡ M365", card)
+                btn_m365.setObjectName("btnContactSendM365")
+                btn_m365.setToolTip(f"Send {email_val} to M365 Launcher target")
+                btn_m365.setStyleSheet(btn_style)
+                btn_m365.clicked.connect(
+                    lambda _c=False, cid=company_id, e=email_val: self.send_contact_to_m365_requested.emit(cid, e)
+                )
+                top_row.addWidget(btn_m365)
+
+            btn_edit = QPushButton("✏️", card)
+            btn_edit.setObjectName("btnContactEdit")
+            btn_edit.setToolTip("Edit Contact")
+            btn_edit.setStyleSheet(btn_style)
+            btn_edit.clicked.connect(lambda _c=False, ct=contact: self.edit_company_contact_dialog(ct))
+            top_row.addWidget(btn_edit)
+
+            btn_del = QPushButton("🗑️", card)
+            btn_del.setObjectName("btnContactDelete")
+            btn_del.setToolTip("Delete Contact")
+            btn_del.setStyleSheet(btn_style)
+            btn_del.clicked.connect(lambda _c=False, ct=contact: self.delete_company_contact(ct))
+            top_row.addWidget(btn_del)
+
+            card_vbox.addLayout(top_row)
+
+            # Strictly render ONLY non-empty fields (omitting Name already in card header)
+            for label, value in format_non_empty_contact_fields(contact):
+                if label == "Name":
+                    continue
+                lbl_field = QLabel(f"{label}: {value}", card)
+                lbl_field.setObjectName(f"lblContactField_{label}")
+                lbl_field.setWordWrap(True)
+                lbl_field.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                lbl_field.setStyleSheet(
+                    "font-size: 8.5pt; color: #cbd5e1; background: transparent; border: none;"
+                )
+                card_vbox.addWidget(lbl_field)
+
+            self.contacts_cards_layout.addWidget(card)
+            self._contact_cards.append(card)
+
+        self.contacts_cards_container.setVisible(True)
+
+    def add_company_contact_dialog(self) -> Optional[CompanyContact]:
+        """Opens CompanyContactDialog to add a new contact to the selected company."""
+        if not self._selected_company_id or self.company_service is None:
+            return None
+        dlg = CompanyContactDialog(self._selected_company_id, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        contact = dlg.get_contact()
+        self._internal_mutating = True
+        try:
+            saved = self.company_service.save_company_contact(contact)
+        finally:
+            self._internal_mutating = False
+        self.refresh_company_contacts()
+        self.status_message_requested.emit(
+            f"✓ Added contact '{saved.full_name or saved.email}'", 3000
+        )
+        return saved
+
+    def edit_company_contact_dialog(self, contact: CompanyContact) -> Optional[CompanyContact]:
+        """Opens CompanyContactDialog to edit an existing company contact."""
+        if self.company_service is None:
+            return None
+        dlg = CompanyContactDialog(str(contact.company_id), contact=contact, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        updated_input = dlg.get_contact()
+        self._internal_mutating = True
+        try:
+            saved = self.company_service.save_company_contact(updated_input)
+        finally:
+            self._internal_mutating = False
+        self.refresh_company_contacts()
+        self.status_message_requested.emit(
+            f"✓ Updated contact '{saved.full_name or saved.email}'", 3000
+        )
+        return saved
+
+    def delete_company_contact(
+        self,
+        contact: CompanyContact,
+        *,
+        skip_confirm: bool = False,
+    ) -> bool:
+        """Deletes a company contact while preserving snapshotted details on tickets."""
+        if self.company_service is None or contact.id is None:
+            return False
+        if not skip_confirm:
+            label = contact.full_name or contact.email
+            reply = QMessageBox.question(
+                self,
+                "Delete Contact",
+                f"Delete contact '{label}'?\n\n"
+                "Historical ticket contact snapshots will be preserved.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return False
+        self._internal_mutating = True
+        try:
+            deleted = self.company_service.delete_company_contact(contact.id)
+        finally:
+            self._internal_mutating = False
+        if deleted:
+            self.refresh_company_contacts()
+            self.status_message_requested.emit(
+                f"✓ Deleted contact '{contact.full_name or contact.email}'", 3000
+            )
+        return deleted
 
     def _collect_metadata_payload(self) -> dict[str, str]:
         return {

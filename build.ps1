@@ -35,7 +35,7 @@ try {
     Write-Host "[1/7] Using Python: $PythonExe" -ForegroundColor Cyan
 
     # 2. Verify required packages + PyInstaller
-    & $PythonExe -c "import PySide6, PIL, jsonschema, referencing"
+    & $PythonExe -c "import PySide6, PIL, jsonschema, referencing, spellchecker"
     if ($LASTEXITCODE -ne 0) {
         throw "Missing required Python dependencies in '$PythonExe'. Run: `"$PythonExe`" -m pip install -r requirements.txt"
     }
@@ -107,13 +107,16 @@ try {
         (Join-Path $InternalRoot "assets\m365\contract-review-pins.json"),
         (Join-Path $InternalRoot "assets\m365\synthetic-catalog.json"),
         (Join-Path $InternalRoot "assets\m365_synthetic\catalog.json"),
+        (Join-Path $InternalRoot "assets\m365\skills\m365-powershell-launcher\SKILL.md"),
         (Join-Path $InternalRoot "docs\contracts\m365\schemas\script-manifest.schema.json"),
         (Join-Path $InternalRoot "prototypes\m365_official_engine\protocol.ps1"),
         (Join-Path $InternalRoot "scripts\m365\_host\M365WorkerHost.ps1"),
         (Join-Path $InternalRoot "scripts\m365\_host\M365SyntheticRunner.ps1"),
         (Join-Path $InternalRoot "scripts\m365\_host\M365PreflightProbe.ps1"),
         (Join-Path $InternalRoot "PySide6\plugins\imageformats\qjpeg.dll"),
-        (Join-Path $InternalRoot "PySide6\plugins\platforms\qwindows.dll")
+        (Join-Path $InternalRoot "PySide6\plugins\platforms\qwindows.dll"),
+        (Join-Path $InternalRoot "spellchecker\resources\en.json.gz"),
+        (Join-Path $InternalRoot "spellchecker\resources\fr.json.gz")
     )
 
     foreach ($req in $requiredFiles) {

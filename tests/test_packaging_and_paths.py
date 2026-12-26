@@ -12,9 +12,9 @@ from src.core.paths import (
     get_bundle_root,
     get_legacy_app_data_dir,
     is_frozen,
-    migrate_legacy_user_data,
     resource_path,
 )
+from src.database.legacy_migration import migrate_legacy_user_data
 from src.core.powershell_utils import build_powershell_file_command, hidden_subprocess_kwargs
 from src.database.connection import DatabaseManager
 from src.database.migrations import init_database

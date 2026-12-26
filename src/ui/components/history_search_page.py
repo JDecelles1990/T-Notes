@@ -50,6 +50,7 @@ from src.database.history_fts import (
     get_ticket_taxonomy,
     list_history_clients,
     list_taxonomy_nodes,
+    persist_taxonomy_assignments,
     sanitize_fts5_query,
     search_history,
 )
@@ -72,7 +73,6 @@ from src.ui.components.neon_scrollbar import install_neon_scrollbars
 from src.ui.components.panel_transition import PanelWidthTransition
 from src.ui.dialogs.archive_taxonomy_dialog import (
     EditTicketTaxonomyDialog,
-    persist_taxonomy_assignments,
 )
 from src.ui.dialogs.semantic_settings_dialog import SemanticSettingsDialog
 
@@ -273,6 +273,7 @@ class HistorySearchPage(QWidget):
     note_modified = Signal(int)
     save_requested = Signal(int)
     send_default_email_requested = Signal()
+    edit_template_requested = Signal(object)
     status_message_requested = Signal(str, int)
 
     _PAGE_SIZE = 100
@@ -281,6 +282,7 @@ class HistorySearchPage(QWidget):
         self,
         get_conn: Callable[[], Any],
         parent: QWidget | None = None,
+        guideit_bridge_service: Any = None,
     ) -> None:
         super().__init__(parent)
         self._get_conn = get_conn
@@ -289,6 +291,7 @@ class HistorySearchPage(QWidget):
         self._current_ticket: dict[str, str | int] | None = None
         self.scratchpad_service = None
         self.image_service = None
+        self.guideit_bridge_service = guideit_bridge_service
         self._active_editor: TechPadEditor | None = None
         self._current_ticket_number = ""
         self._taxonomy_labels: dict[str, str] = {}
@@ -390,6 +393,11 @@ class HistorySearchPage(QWidget):
         self.date_combo.addItem("Last 90 Days", 90)
         self.date_combo.setBaseToolTip("Filter by archive date window")
 
+        self.platform_combo = AutoWidthComboBox()
+        self.platform_combo.setMinimumWidth(120)
+        self.platform_combo.addItem("All Platforms", None)
+        self.platform_combo.setBaseToolTip("Filter by Platform (Windows, macOS, Linux, Mobile, Cloud/M365)")
+
         self.domain_combo = AutoWidthComboBox()
         self.domain_combo.setMinimumWidth(130)
         self.domain_combo.addItem("All Domains", None)
@@ -414,6 +422,7 @@ class HistorySearchPage(QWidget):
         for combo in (
             self.client_combo,
             self.date_combo,
+            self.platform_combo,
             self.domain_combo,
             self.symptom_combo,
             self.resolution_combo,
@@ -541,6 +550,7 @@ class HistorySearchPage(QWidget):
         self.ticket_sidebar.save_requested.connect(self.save_requested.emit)
         self.ticket_sidebar.status_message_requested.connect(self.status_message_requested.emit)
         self.ticket_sidebar.send_default_email_requested.connect(self.send_default_email_requested.emit)
+        self.ticket_sidebar.edit_template_requested.connect(self.edit_template_requested.emit)
 
         self.ticket_header_card = self.ticket_sidebar.ticket_header_card
         self.lbl_ticket_id = self.ticket_sidebar.lbl_ticket_id
@@ -584,6 +594,7 @@ class HistorySearchPage(QWidget):
         self.search_input.returnPressed.connect(self._run_fresh_search)
         self.client_combo.currentIndexChanged.connect(self._run_fresh_search)
         self.date_combo.currentIndexChanged.connect(self._run_fresh_search)
+        self.platform_combo.currentIndexChanged.connect(self._run_fresh_search)
         self.domain_combo.currentIndexChanged.connect(self._run_fresh_search)
         self.symptom_combo.currentIndexChanged.connect(self._run_fresh_search)
         self.resolution_combo.currentIndexChanged.connect(self._run_fresh_search)
@@ -630,7 +641,7 @@ class HistorySearchPage(QWidget):
         self._reload_taxonomy_filters()
         clean_query = (query or "").strip()
 
-        for combo in (self.domain_combo, self.symptom_combo, self.resolution_combo):
+        for combo in (self.platform_combo, self.domain_combo, self.symptom_combo, self.resolution_combo):
             combo.blockSignals(True)
             combo.setCurrentIndex(0)
             combo.blockSignals(False)
@@ -682,12 +693,36 @@ class HistorySearchPage(QWidget):
 
     def _reload_taxonomy_filters(self) -> None:
         try:
-            nodes = list_taxonomy_nodes(self._get_conn(), active_only=True)
+            all_nodes = list_taxonomy_nodes(self._get_conn(), active_only=False)
         except DatabaseError:
-            nodes = []
-        self._taxonomy_labels = {str(n["slug"]): str(n["label"]) for n in nodes}
+            all_nodes = []
+        nodes = [n for n in all_nodes if n.get("is_active", True)]
+        self._taxonomy_labels = {str(n["slug"]): str(n["label"]) for n in all_nodes}
+
+        # Merge live GuideIT synced domain subjects when bridge service is configured
+        if self.guideit_bridge_service is not None:
+            try:
+                loaded = self.guideit_bridge_service.load_taxonomy()
+                existing_slugs = {str(n["slug"]) for n in nodes}
+                for subj in loaded.domain_tags:
+                    self._taxonomy_labels.setdefault(subj.id, subj.label)
+                    self._taxonomy_labels.setdefault(subj.domain_id, subj.domain_label)
+                    if subj.id not in existing_slugs:
+                        nodes.append(
+                            {
+                                "slug": subj.id,
+                                "axis": "domain",
+                                "label": subj.label,
+                                "parent_slug": subj.domain_id,
+                                "is_active": True,
+                            }
+                        )
+                        existing_slugs.add(subj.id)
+            except Exception:
+                pass
 
         combos = (
+            (self.platform_combo, "All Platforms", "platform"),
             (self.domain_combo, "All Domains", "domain"),
             (self.symptom_combo, "All Symptoms", "symptom"),
             (self.resolution_combo, "All Resolutions", "resolution"),
@@ -715,6 +750,7 @@ class HistorySearchPage(QWidget):
         return [
             slug
             for slug in (
+                self.platform_combo.currentData(),
                 self.domain_combo.currentData(),
                 self.symptom_combo.currentData(),
                 self.resolution_combo.currentData(),
@@ -1105,6 +1141,7 @@ class HistorySearchPage(QWidget):
             body_text=str(self._current_ticket["body"]),
             conn=self._get_conn(),
             scratchpad_service=self.scratchpad_service,
+            guideit_bridge_service=self.guideit_bridge_service,
             parent=self,
         )
         self._last_edit_tags_dialog = dlg
@@ -1112,7 +1149,11 @@ class HistorySearchPage(QWidget):
         if getattr(dlg, "custom_tags_changed", False):
             self._reload_taxonomy_filters()
         if accepted:
-            self.apply_ticket_taxonomy_edits(ticket_id, dlg.selected_assignments())
+            self.apply_ticket_taxonomy_edits(
+                ticket_id,
+                dlg.selected_assignments(),
+                extra_nodes=dlg.extra_selector_nodes(),
+            )
             return True
         return False
 
@@ -1120,6 +1161,8 @@ class HistorySearchPage(QWidget):
         self,
         ticket_id: int,
         assignments: Sequence[dict[str, object]],
+        *,
+        extra_nodes: Sequence[dict[str, object]] | None = None,
     ) -> list[dict[str, object]]:
         """Persist updated taxonomy tags and refresh preview + result card without resetting scroll."""
         updated = persist_taxonomy_assignments(
@@ -1127,6 +1170,7 @@ class HistorySearchPage(QWidget):
             ticket_id,
             assignments,
             replace_existing=True,
+            extra_nodes=extra_nodes,
         )
         updated_slugs = tuple(str(n["slug"]) for n in updated)
 
@@ -1232,6 +1276,13 @@ class HistorySearchPage(QWidget):
         self._active_editor = None
         self.ticket_sidebar.unbind_ticket()
 
-    def update_templates_menu(self, custom_templates: list | None = None) -> None:
+    def update_templates_menu(
+        self,
+        custom_templates: list | None = None,
+        builtin_templates: list | None = None,
+    ) -> None:
         """Updates the Active Ticket sidebar template menu with built-in and custom templates."""
-        self.ticket_sidebar.update_templates_menu(custom_templates)
+        self.ticket_sidebar.update_templates_menu(
+            custom_templates,
+            builtin_templates=builtin_templates,
+        )

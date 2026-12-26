@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QWidget,
 )
 
@@ -90,16 +91,20 @@ class CustomTitleBar(QWidget):
     minimize_requested = Signal()
     maximize_restore_requested = Signal()
     close_requested = Signal()
+    opacity_changed = Signal(int)
 
     def __init__(
         self,
         parent: Optional[QWidget] = None,
         title: str = "📝 T-Notes",
         target_window: Optional[QWidget] = None,
+        *,
+        show_opacity_controls: bool = False,
     ) -> None:
         super().__init__(parent)
         self._target_window_ref: Optional[QWidget] = target_window
         self._manual_drag_offset: Optional[QPoint] = None
+        self._compact_opacity: bool = False
 
         self.setObjectName("CustomTitleBar")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -126,6 +131,29 @@ class CustomTitleBar(QWidget):
         self.drag_strip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.drag_strip.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         layout.addWidget(self.drag_strip, 1)
+
+        # Right-side opacity controls (placed immediately left of Minimize on main/detached windows)
+        if show_opacity_controls:
+            self.lbl_opacity: Optional[QLabel] = QLabel("👁️ 100%", self)
+            self.lbl_opacity.setObjectName("titleBarOpacityLabel")
+            self.lbl_opacity.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+            self.lbl_opacity.setToolTip("Window Opacity (60% – 100%)")
+            layout.addWidget(self.lbl_opacity)
+
+            self.slider_opacity: Optional[QSlider] = QSlider(Qt.Horizontal, self)
+            self.slider_opacity.setObjectName("titleBarOpacitySlider")
+            self.slider_opacity.setRange(60, 100)
+            self.slider_opacity.setValue(100)
+            self.slider_opacity.setFixedWidth(64)
+            self.slider_opacity.setFocusPolicy(Qt.NoFocus)
+            self.slider_opacity.setToolTip("Window Opacity (60% – 100%)")
+            self.slider_opacity.setAccessibleName("Window Opacity")
+            self.slider_opacity.valueChanged.connect(self._on_opacity_changed)
+            layout.addWidget(self.slider_opacity)
+            layout.addSpacing(4)
+        else:
+            self.lbl_opacity = None
+            self.slider_opacity = None
 
         # Right: Emoji-only window control buttons
         self.btn_minimize = QPushButton("➖", self)
@@ -169,6 +197,41 @@ class CustomTitleBar(QWidget):
     def set_title(self, text: str) -> None:
         """Updates the title label displayed on the left side of the bar."""
         self.title_label.setText(text)
+
+    def _format_opacity_label(self, value: int) -> str:
+        return f"{value}%" if self._compact_opacity else f"👁️ {value}%"
+
+    def _on_opacity_changed(self, value: int) -> None:
+        clamped = max(60, min(100, int(value)))
+        if self.lbl_opacity is not None:
+            self.lbl_opacity.setText(self._format_opacity_label(clamped))
+        self.opacity_changed.emit(clamped)
+
+    def set_opacity_value(self, val: int) -> None:
+        """Sets the opacity slider and label without emitting opacity_changed."""
+        if self.slider_opacity is None or self.lbl_opacity is None:
+            return
+        clamped = max(60, min(100, int(val)))
+        self.slider_opacity.blockSignals(True)
+        self.slider_opacity.setValue(clamped)
+        self.slider_opacity.blockSignals(False)
+        self.lbl_opacity.setText(self._format_opacity_label(clamped))
+
+    def set_compact_opacity(self, compact: bool) -> None:
+        """Shrinks the opacity slider and hides the eye icon on narrow/Mini-HUD widths."""
+        if self.slider_opacity is None or self.lbl_opacity is None:
+            return
+        flag = bool(compact)
+        if self._compact_opacity == flag:
+            return
+        self._compact_opacity = flag
+        self.slider_opacity.setFixedWidth(44 if flag else 64)
+        self.lbl_opacity.setText(self._format_opacity_label(self.slider_opacity.value()))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.slider_opacity is not None:
+            self.set_compact_opacity(self.width() < 520)
 
     def sync_window_state(self, is_maximized: bool) -> None:
         """Updates the maximize/restore button glyph and tooltip to match window state."""

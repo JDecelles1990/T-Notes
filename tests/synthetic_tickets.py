@@ -1007,7 +1007,7 @@ def populate_500_ticket_benchmark_db(
     init_database(db_mgr)
     conn = db_mgr.get_connection()
 
-    valid_slugs = {str(n["slug"]) for n in list_taxonomy_nodes(conn, active_only=True)}
+    valid_slugs = {str(n["slug"]) for n in list_taxonomy_nodes(conn, active_only=False)}
     archived_templates = [s for s in SYNTHETIC_TICKETS if s.is_archived and s.has_technical_cues]
 
     inserted_rows: list[tuple[int, list[str]]] = []

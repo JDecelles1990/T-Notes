@@ -9,9 +9,9 @@ from src.core.paths import (
     get_bundle_root,
     get_legacy_app_data_dir,
     is_frozen,
-    migrate_legacy_user_data,
     resource_path,
 )
+from src.database.legacy_migration import migrate_legacy_user_data
 
 # Bundle / repository root (_MEIPASS when frozen, repository root in source mode)
 BASE_DIR = get_bundle_root()

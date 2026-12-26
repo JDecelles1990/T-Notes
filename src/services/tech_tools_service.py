@@ -24,6 +24,14 @@ class TechToolsService:
         r"\b(?:INC|SR|CHG|PRB|TASK|REQ|RITM|TKT|CASE)-?\d{3,10}\b",
         re.IGNORECASE,
     )
+    _AADSTS_RE = re.compile(r"\bAADSTS\d{4,6}\b", re.IGNORECASE)
+    _HRESULT_RE = re.compile(r"\b0x[0-9a-fA-F]{8}\b")
+    _SMTP_NDR_RE = re.compile(r"(?<![\d.])(?:[45]\.\d{1,3}\.\d{1,3})(?![\d.])")
+    _EVENT_ID_RE = re.compile(r"\bEvent\s*(?:ID|#)\s*[:#-]?\s*(\d{2,5})\b", re.IGNORECASE)
+    _MAC_RE = re.compile(
+        r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|\b(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\b"
+    )
+    _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 
     _SYMBOLS = "@#$%!&*?"
     _LOWER = "abcdefghjkmnpqrstuvwxyz"
@@ -32,7 +40,7 @@ class TechToolsService:
 
     @classmethod
     def extract_entities(cls, text: str) -> Dict[str, List[str]]:
-        """Extract deduplicated Emails/UPNs, GUIDs, IPv4s, URLs, and Ticket IDs."""
+        """Extract deduplicated technical indicators from ticket note text."""
         if not text:
             return {
                 "emails": [],
@@ -40,6 +48,10 @@ class TechToolsService:
                 "ips": [],
                 "urls": [],
                 "tickets": [],
+                "error_codes": [],
+                "event_ids": [],
+                "macs": [],
+                "jwts": [],
             }
 
         def _dedupe(items: List[str], normalizer=lambda s: s) -> List[str]:
@@ -69,12 +81,25 @@ class TechToolsService:
 
         tickets = _dedupe([t.upper() for t in cls._TICKET_RE.findall(text)])
 
+        err_candidates = [m.upper() for m in cls._AADSTS_RE.findall(text)]
+        err_candidates.extend("0x" + m[2:].upper() for m in cls._HRESULT_RE.findall(text))
+        err_candidates.extend(cls._SMTP_NDR_RE.findall(text))
+        error_codes = _dedupe(err_candidates, lambda s: s.lower())
+
+        event_ids = _dedupe(cls._EVENT_ID_RE.findall(text))
+        macs = _dedupe([m.upper() for m in cls._MAC_RE.findall(text)], lambda s: re.sub(r"[:\-.]", "", s).lower())
+        jwts = _dedupe(cls._JWT_RE.findall(text))
+
         return {
             "emails": emails,
             "guids": guids,
             "ips": ips,
             "urls": urls,
             "tickets": tickets,
+            "error_codes": error_codes,
+            "event_ids": event_ids,
+            "macs": macs,
+            "jwts": jwts,
         }
 
     @staticmethod

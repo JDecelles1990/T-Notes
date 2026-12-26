@@ -1,10 +1,23 @@
 """Database migration and initialization utilities."""
 
+import json
 import sqlite3
 from pathlib import Path
+from src.core.contacts_model import (
+    ROLE_MAIN_CONTACT,
+    ROLE_SUPERVISOR_PERMS,
+    ROLE_SUPERVISOR_TECH,
+    ROLE_VIP,
+    normalize_roles,
+    parse_legacy_contact_entries,
+)
 from src.core.paths import resource_path
 from src.database.connection import DatabaseManager
-from src.database.history_fts import migrate_history_fts
+from src.database.history_fts import (
+    _ensure_taxonomy_platform_axis,
+    migrate_history_fts,
+    seed_taxonomy_nodes,
+)
 from src.database.semantic_search import migrate_semantic_embeddings
 
 
@@ -128,6 +141,16 @@ def init_database(db_manager: DatabaseManager) -> None:
             );
         """)
 
+        # 7b. Ensure builtin_template_overrides table exists
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS builtin_template_overrides (
+                builtin_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                content_html TEXT NOT NULL DEFAULT '',
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
         # 8. Ensure M365 directory metadata singleton row exists
         conn.execute("""
             INSERT OR IGNORE INTO m365_directory_meta (id, revision, updated_at)
@@ -140,12 +163,17 @@ def init_database(db_manager: DatabaseManager) -> None:
     # 8c. Ensure scratchpads.company_id FK exists and backfill exact case-insensitive matches
     _migrate_scratchpads_company_link(conn)
 
+    # 8d. Create company_contacts table, add scratchpads contact columns, and backfill legacy contacts
+    _migrate_company_and_ticket_contacts(conn)
+
     # 9. Apply versioned history FTS5 migration, sync triggers, and initial backfill
     migrate_history_fts(conn)
+    _ensure_taxonomy_platform_axis(conn)
     with conn:
         tax_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(taxonomy_nodes);").fetchall()}
         if tax_cols and "is_custom" not in tax_cols:
             conn.execute("ALTER TABLE taxonomy_nodes ADD COLUMN is_custom INTEGER NOT NULL DEFAULT 0;")
+        seed_taxonomy_nodes(conn)
     # 10. Apply versioned semantic embeddings migration (PRAGMA user_version = 4)
     migrate_semantic_embeddings(conn)
     # 11. Ensure scratchpad_embeddings table exists idempotently for Local AI Related Notes
@@ -168,6 +196,66 @@ def init_database(db_manager: DatabaseManager) -> None:
 
     # 12. Ensure additive scratchpad_images Vision OCR columns & companion FTS5 index exist
     _migrate_screenshot_ocr_fts(conn)
+
+    # 13. Ensure M365 skill version history and custom scripts tables exist
+    _migrate_m365_skills_and_custom_scripts(conn)
+
+    # 14. Ensure additive scratchpad_images non-destructive edit columns exist
+    _migrate_image_edit_state(conn)
+
+
+def _migrate_image_edit_state(conn: sqlite3.Connection) -> None:
+    """Idempotently adds original_image_data and edit_state_json columns to scratchpad_images."""
+    with conn:
+        img_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(scratchpad_images);").fetchall()}
+        if not img_cols:
+            return
+        if "original_image_data" not in img_cols:
+            conn.execute("ALTER TABLE scratchpad_images ADD COLUMN original_image_data BLOB DEFAULT NULL;")
+        if "edit_state_json" not in img_cols:
+            conn.execute("ALTER TABLE scratchpad_images ADD COLUMN edit_state_json TEXT NOT NULL DEFAULT '';")
+
+
+def _migrate_m365_skills_and_custom_scripts(conn: sqlite3.Connection) -> None:
+    """Idempotently creates m365_skill_versions and m365_custom_scripts tables."""
+    with conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS m365_skill_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                version_number INTEGER NOT NULL UNIQUE,
+                content TEXT NOT NULL,
+                change_note TEXT NOT NULL DEFAULT '',
+                sha256 TEXT NOT NULL,
+                is_bundled_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_m365_skill_versions_num "
+            "ON m365_skill_versions(version_number DESC);"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS m365_custom_scripts (
+                script_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                category_id TEXT NOT NULL,
+                provider TEXT NOT NULL CHECK(provider IN ('graph', 'exo')),
+                target_type TEXT NOT NULL DEFAULT 'user',
+                description TEXT NOT NULL DEFAULT '',
+                relative_path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_m365_custom_scripts_category "
+            "ON m365_custom_scripts(category_id, display_name COLLATE NOCASE);"
+        )
 
 
 def _migrate_screenshot_ocr_fts(conn: sqlite3.Connection) -> None:
@@ -272,6 +360,174 @@ def _migrate_scratchpads_company_link(conn: sqlite3.Connection) -> None:
                   );
                 """
             )
+
+
+def _migrate_company_and_ticket_contacts(conn: sqlite3.Connection) -> None:
+    """Idempotently creates company_contacts, adds per-ticket contact columns, and backfills legacy contacts."""
+    with conn:
+        has_companies = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'm365_companies';"
+            ).fetchone()
+            is not None
+        )
+        if has_companies:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS company_contacts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    company_id TEXT NOT NULL REFERENCES m365_companies(company_id) ON DELETE CASCADE,
+                    full_name TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL DEFAULT '',
+                    phone TEXT NOT NULL DEFAULT '',
+                    job_title TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    roles_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_company_contacts_company_id ON company_contacts(company_id);"
+            )
+
+        scratch_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(scratchpads);").fetchall()}
+        if scratch_cols:
+            additive_cols = (
+                ("main_contact_id", "INTEGER DEFAULT NULL"),
+                ("main_contact_name", "TEXT NOT NULL DEFAULT ''"),
+                ("main_contact_email", "TEXT NOT NULL DEFAULT ''"),
+                ("main_contact_phone", "TEXT NOT NULL DEFAULT ''"),
+                ("creator_same_as_main", "INTEGER NOT NULL DEFAULT 0"),
+                ("creator_contact_id", "INTEGER DEFAULT NULL"),
+                ("creator_contact_name", "TEXT NOT NULL DEFAULT ''"),
+                ("creator_contact_email", "TEXT NOT NULL DEFAULT ''"),
+                ("creator_contact_phone", "TEXT NOT NULL DEFAULT ''"),
+            )
+            for col_name, col_def in additive_cols:
+                if col_name not in scratch_cols:
+                    conn.execute(f"ALTER TABLE scratchpads ADD COLUMN {col_name} {col_def};")
+
+        if not has_companies:
+            return
+
+        comp_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(m365_companies);").fetchall()}
+        sel_name = "COALESCE(contact_name, '')" if "contact_name" in comp_cols else "''"
+        sel_email = "COALESCE(contact_email, '')" if "contact_email" in comp_cols else "''"
+        sel_phone = "COALESCE(contact_phone, '')" if "contact_phone" in comp_cols else "''"
+        sel_meta = "COALESCE(metadata_json, '{}')" if "metadata_json" in comp_cols else "'{}'"
+        sel_created = "COALESCE(created_at, datetime('now'))" if "created_at" in comp_cols else "datetime('now')"
+        sel_updated = "COALESCE(updated_at, datetime('now'))" if "updated_at" in comp_cols else "datetime('now')"
+
+        companies = conn.execute(
+            f"""
+            SELECT company_id, {sel_name} AS contact_name, {sel_email} AS contact_email,
+                   {sel_phone} AS contact_phone, {sel_meta} AS metadata_json,
+                   {sel_created} AS created_at, {sel_updated} AS updated_at
+            FROM m365_companies
+            """
+        ).fetchall()
+
+        for comp in companies:
+            cid = str(comp[0])
+            existing_count = conn.execute(
+                "SELECT COUNT(*) FROM company_contacts WHERE company_id = ?",
+                (cid,),
+            ).fetchone()[0]
+            if existing_count > 0:
+                continue
+
+            raw_meta = str(comp[4] or "{}")
+            try:
+                meta = json.loads(raw_meta)
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (ValueError, TypeError):
+                meta = {}
+
+            c_name = str(comp[1] or "").strip() or str(meta.get("contact_name") or "").strip()
+            c_email = str(comp[2] or "").strip() or str(meta.get("contact_email") or "").strip()
+            c_phone = str(comp[3] or "").strip() or str(meta.get("contact_phone") or "").strip()
+            created_at = str(comp[5] or "") or "1970-01-01T00:00:00Z"
+            updated_at = str(comp[6] or "") or created_at
+
+            merged: dict[str, dict[str, object]] = {}
+            order: list[str] = []
+
+            def _merge_candidate(name: str, email: str, phone: str, roles: tuple[str, ...]) -> None:
+                clean_name = name.strip()
+                clean_email = email.strip().lower()
+                clean_phone = phone.strip()
+                if not clean_name and not clean_email:
+                    return
+                key = f"email:{clean_email}" if clean_email else f"name:{clean_name.casefold()}"
+                # Also match an existing name-only entry if a later entry adds the email or matches name
+                if clean_email and key not in merged and clean_name:
+                    name_key = f"name:{clean_name.casefold()}"
+                    if name_key in merged:
+                        entry = merged.pop(name_key)
+                        entry["email"] = clean_email
+                        if clean_phone and not entry["phone"]:
+                            entry["phone"] = clean_phone
+                        entry["roles"] = list(normalize_roles(list(entry["roles"]) + list(roles)))
+                        merged[key] = entry
+                        order[order.index(name_key)] = key
+                        return
+                if not clean_email and clean_name:
+                    for existing_key, existing_entry in merged.items():
+                        if str(existing_entry["full_name"]).strip().casefold() == clean_name.casefold():
+                            existing_entry["roles"] = list(
+                                normalize_roles(list(existing_entry["roles"]) + list(roles))
+                            )
+                            if clean_phone and not existing_entry["phone"]:
+                                existing_entry["phone"] = clean_phone
+                            return
+                if key in merged:
+                    entry = merged[key]
+                    if clean_name and not entry["full_name"]:
+                        entry["full_name"] = clean_name
+                    if clean_phone and not entry["phone"]:
+                        entry["phone"] = clean_phone
+                    entry["roles"] = list(normalize_roles(list(entry["roles"]) + list(roles)))
+                else:
+                    merged[key] = {
+                        "full_name": clean_name,
+                        "email": clean_email,
+                        "phone": clean_phone,
+                        "roles": list(normalize_roles(roles)),
+                    }
+                    order.append(key)
+
+            if c_name or c_email:
+                _merge_candidate(c_name, c_email, c_phone, (ROLE_MAIN_CONTACT, ROLE_SUPERVISOR_TECH))
+
+            for entry_name, entry_email in parse_legacy_contact_entries(str(meta.get("authorized_approvers") or "")):
+                _merge_candidate(entry_name, entry_email, "", (ROLE_SUPERVISOR_PERMS,))
+
+            for entry_name, entry_email in parse_legacy_contact_entries(str(meta.get("vip_users") or "")):
+                _merge_candidate(entry_name, entry_email, "", (ROLE_VIP,))
+
+            for key in order:
+                item = merged[key]
+                conn.execute(
+                    """
+                    INSERT INTO company_contacts (
+                        company_id, full_name, email, phone, job_title, notes,
+                        roles_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, '', '', ?, ?, ?)
+                    """,
+                    (
+                        cid,
+                        str(item["full_name"]),
+                        str(item["email"]),
+                        str(item["phone"]),
+                        json.dumps(list(item["roles"]), ensure_ascii=False),
+                        created_at,
+                        updated_at,
+                    ),
+                )
 
 
 def _migrate_m365_companies(conn: sqlite3.Connection) -> None:

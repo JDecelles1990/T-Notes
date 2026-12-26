@@ -333,3 +333,77 @@ def test_split_view_landscape_pdf_render_and_inactive_split_guard(tmp_path: Path
         win.deleteLater()
         app.processEvents()
         manager.close()
+
+
+def test_print_preview_default_margins_1_13mm_and_unclipped_zoom_combobox(tmp_path: Path, monkeypatch):
+    import pytest
+    from PySide6.QtCore import QMarginsF
+    from PySide6.QtPrintSupport import QPrintPreviewDialog
+    from PySide6.QtWidgets import QComboBox
+
+    app = _app()
+    manager, _scratch_repo, scratch_service, img_service, session_service, _ = _build_env(tmp_path)
+    win = TechPadMainWindow(scratch_service, img_service, session_service)
+    try:
+        captured_previews: list[QPrintPreviewDialog] = []
+
+        def _fake_exec(dlg: QPrintPreviewDialog) -> int:
+            captured_previews.append(dlg)
+            dlg.show()
+            app.processEvents()
+            return 0
+
+        monkeypatch.setattr(QPrintPreviewDialog, "exec", _fake_exec)
+
+        # Invoke via main window AND verify detached window delegates to same path
+        win._on_print_active_ticket()
+        assert len(captured_previews) == 1
+        preview = captured_previews[0]
+
+        printer = preview.printer()
+        assert printer.fullPage() is True
+        margins = printer.pageLayout().margins(QPageLayout.Unit.Millimeter)
+        assert margins.left() == pytest.approx(1.13, abs=0.01)
+        assert margins.top() == pytest.approx(1.13, abs=0.01)
+        assert margins.right() == pytest.approx(1.13, abs=0.01)
+        assert margins.bottom() == pytest.approx(1.13, abs=0.01)
+
+        zoom_boxes = [cb for cb in preview.findChildren(QComboBox) if cb.isEditable()]
+        assert zoom_boxes, "Expected editable zoom percentage QComboBox in QPrintPreviewDialog"
+        for cb in zoom_boxes:
+            le = cb.lineEdit()
+            assert le is not None
+            assert le.contentsRect().height() >= le.fontMetrics().height(), (
+                f"Clipped vertically: contentsRect={le.contentsRect()} fontH={le.fontMetrics().height()}"
+            )
+            assert le.contentsRect().width() >= le.fontMetrics().horizontalAdvance("100,0%") + 8, (
+                f"Clipped horizontally: contentsRect={le.contentsRect()}"
+            )
+
+        handlers = win._build_detached_action_handlers()
+        handlers["print_active"](win._get_active_editor())
+        assert len(captured_previews) == 2
+        det_margins = captured_previews[1].printer().pageLayout().margins(QPageLayout.Unit.Millimeter)
+        assert det_margins.left() == pytest.approx(1.13, abs=0.01)
+        assert det_margins.top() == pytest.approx(1.13, abs=0.01)
+        assert det_margins.right() == pytest.approx(1.13, abs=0.01)
+        assert det_margins.bottom() == pytest.approx(1.13, abs=0.01)
+
+        # Render multi-page HTML in FullPageMode with 1.13 mm margins to PDF
+        pdf_path = tmp_path / "fullpage_1_13mm.pdf"
+        pdf_printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        pdf_printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+        pdf_printer.setOutputFileName(str(pdf_path))
+        pdf_printer.setFullPage(True)
+        pdf_printer.setPageMargins(QMarginsF(1.13, 1.13, 1.13, 1.13), QPageLayout.Unit.Millimeter)
+        multi_html = "<html><body>" + "".join(f"<p>Line {i}: T-Notes FullPageMode pagination check.</p>" for i in range(120)) + "</body></html>"
+        TechPadMainWindow.render_print_html_to_printer(multi_html, pdf_printer)
+        raw_pdf = pdf_path.read_bytes()
+        assert raw_pdf.startswith(b"%PDF-")
+        assert len(raw_pdf) > 1000
+    finally:
+        win.quit_application()
+        app.removeEventFilter(win)
+        win.deleteLater()
+        app.processEvents()
+        manager.close()

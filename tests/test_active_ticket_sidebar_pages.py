@@ -299,10 +299,145 @@ def test_detached_window_parity_and_isolation(workspace, qapp):
     assert "Detached Company Edit" not in main_ed.toPlainText()
 
 
+def test_company_directory_bottom_bar_active_ticket_button_and_detached_parity(workspace, qapp):
+    win, scratch_service, _mgr = workspace
+
+    # Main T-Notes: hidden in Notes, History Search, and M365 modes
+    assert win.btn_company_active_ticket.text() == "👉"
+    assert win.btn_company_active_ticket.isCheckable() is True
+    assert win.btn_company_active_ticket.isVisible() is False
+
+    win.open_history_search_page()
+    qapp.processEvents()
+    assert win.btn_company_active_ticket.isVisible() is False
+
+    win.show_m365_workspace()
+    qapp.processEvents()
+    assert win.btn_company_active_ticket.isVisible() is False
+    assert win.btn_m365_active_ticket.isVisible() is True
+
+    # Main T-Notes Company Directory: visible to the right of 🏢, M365 👉 stays hidden
+    win.open_company_directory_page()
+    qapp.processEvents()
+    assert win.is_company_directory_page is True
+    assert win.btn_company_active_ticket.isVisible() is True
+    assert win.btn_m365_active_ticket.isVisible() is False
+    assert win.btn_companies.x() < win.btn_company_active_ticket.x()
+    assert win.btn_company_active_ticket.isChecked() is False
+
+    # Remains visible during temporary status bar message
+    win.status_bar.showMessage("Temp company notice", 1000)
+    qapp.processEvents()
+    assert win.btn_company_active_ticket.isVisible() is True
+    assert win.btn_m365_active_ticket.isVisible() is False
+
+    # Clicking bottom 👉 opens sidebar and syncs top-bar 🗒️
+    win.btn_company_active_ticket.click()
+    qapp.processEvents()
+    assert win.company_directory_page.ticket_sidebar.isVisible() is True
+    assert win.btn_company_active_ticket.isChecked() is True
+    assert win.toolbar.btn_history.isChecked() is True
+
+    # Clicking bottom 👉 again closes sidebar and unchecks both
+    win.btn_company_active_ticket.click()
+    qapp.processEvents()
+    assert win.company_directory_page.ticket_sidebar.isHidden() is True
+    assert win.btn_company_active_ticket.isChecked() is False
+    assert win.toolbar.btn_history.isChecked() is False
+
+    # Top-bar 🗒️ opens sidebar & checks bottom 👉; corner ✕ closes & unchecks both
+    win.toolbar.btn_history.click()
+    qapp.processEvents()
+    assert win.company_directory_page.ticket_sidebar.isVisible() is True
+    assert win.btn_company_active_ticket.isChecked() is True
+
+    assert win.company_directory_page.ticket_sidebar.btn_close is not None
+    win.company_directory_page.ticket_sidebar.btn_close.click()
+    qapp.processEvents()
+    assert win.company_directory_page.ticket_sidebar.isHidden() is True
+    assert win.btn_company_active_ticket.isChecked() is False
+    assert win.toolbar.btn_history.isChecked() is False
+
+    # Closing Company Directory hides bottom 👉
+    win.close_company_directory_page()
+    qapp.processEvents()
+    assert win.btn_company_active_ticket.isVisible() is False
+
+    # DetachedTicketWindow parity
+    ticket_b = scratch_service.create_ticket(
+        ticket_number="INC-3003",
+        client_name="ParityClient",
+        title="Detached Company Button",
+        content_html="<p>Parity body</p>",
+    )
+    det_ed = win._create_editor(ticket_b["id"], ticket_b["content_html"])
+    idx_b = win.tab_widget.add_ticket_tab(ticket_b, det_ed)
+    win.tab_widget.setCurrentIndex(idx_b)
+    qapp.processEvents()
+
+    detached = win.detach_active_ticket()
+    assert detached is not None
+    detached.show()
+    qapp.processEvents()
+
+    assert detached.btn_company_active_ticket.text() == "👉"
+    assert detached.btn_company_active_ticket.isCheckable() is True
+    assert detached.btn_company_active_ticket.isVisible() is False
+
+    assert detached.open_history_search_page() is True
+    qapp.processEvents()
+    assert detached.btn_company_active_ticket.isVisible() is False
+
+    assert detached.show_m365_workspace() is True
+    qapp.processEvents()
+    assert detached.btn_company_active_ticket.isVisible() is False
+    assert detached.btn_m365_active_ticket.isVisible() is True
+
+    assert detached.open_company_directory_page() is True
+    qapp.processEvents()
+    assert detached.btn_company_active_ticket.isVisible() is True
+    assert detached.btn_m365_active_ticket.isVisible() is False
+    assert (
+        detached.btn_companies.x()
+        < detached.btn_dock_back.x()
+        < detached.btn_company_active_ticket.x()
+    )
+
+    detached.status_bar.showMessage("Temp detached company notice", 1000)
+    qapp.processEvents()
+    assert detached.btn_company_active_ticket.isVisible() is True
+    assert detached.btn_m365_active_ticket.isVisible() is False
+
+    detached.btn_company_active_ticket.click()
+    qapp.processEvents()
+    assert detached.company_directory_page.ticket_sidebar.isVisible() is True
+    assert detached.btn_company_active_ticket.isChecked() is True
+    assert detached.toolbar.btn_history.isChecked() is True
+
+    detached.company_directory_page.ticket_sidebar.btn_close.click()
+    qapp.processEvents()
+    assert detached.company_directory_page.ticket_sidebar.isHidden() is True
+    assert detached.btn_company_active_ticket.isChecked() is False
+    assert detached.toolbar.btn_history.isChecked() is False
+
+    detached.btn_company_active_ticket.click()
+    qapp.processEvents()
+    assert detached.company_directory_page.ticket_sidebar.isVisible() is True
+    detached.toolbar.btn_history.click()
+    qapp.processEvents()
+    assert detached.company_directory_page.ticket_sidebar.isHidden() is True
+    assert detached.btn_company_active_ticket.isChecked() is False
+
+    detached.close_company_directory_page()
+    qapp.processEvents()
+    assert detached.btn_company_active_ticket.isVisible() is False
+
+
 @pytest.mark.parametrize(
     "rel_path",
     [
         "src/ui/components/active_ticket_sidebar.py",
+        "src/ui/components/window_chrome.py",
         "src/ui/main_window.py",
         "src/ui/detached_window.py",
         "src/ui/components/history_search_page.py",

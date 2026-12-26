@@ -242,3 +242,59 @@ def test_geometry_clamped_to_available_geometry(main_window):
     assert geo.height() <= avail.height()
     assert geo.right() <= avail.right()
     assert geo.bottom() <= avail.bottom()
+
+
+def test_title_bar_opacity_left_of_minimize_and_compare_split_in_top_bar_parity(main_window):
+    main_window.resize(1100, 720)
+    main_window.show()
+    QApplication.processEvents()
+
+    # Main T-Notes: opacity controls sit immediately to the left of Minimize in CustomTitleBar
+    tb = main_window.title_bar
+    assert tb.lbl_opacity is not None
+    assert tb.slider_opacity is not None
+    assert tb.slider_opacity.parent() is tb
+    assert tb.lbl_opacity.parent() is tb
+    assert tb.lbl_opacity.geometry().right() <= tb.slider_opacity.geometry().left()
+    assert tb.slider_opacity.geometry().right() <= tb.btn_minimize.geometry().left()
+    tb.slider_opacity.setValue(80)
+    assert round(main_window.windowOpacity(), 2) == 0.80
+    assert "80%" in tb.lbl_opacity.text()
+    tb.slider_opacity.setValue(100)
+
+    # Compare Split Panes (⇄) lives in Row 2 next to Split (◫), not on the bottom status bar
+    assert main_window.btn_compare_split is main_window.toolbar.btn_compare_split
+    assert main_window.btn_compare_split.parent() is main_window.toolbar.secondary_toolbar
+    assert main_window.btn_compare_split not in main_window.status_bar.findChildren(type(main_window.btn_compare_split))
+    assert main_window.toolbar.btn_split.geometry().right() <= main_window.btn_compare_split.geometry().left()
+
+    # Pop-up CustomTitleBar (default show_opacity_controls=False) omits opacity controls
+    popup_tb = CustomTitleBar(title="Popup")
+    assert popup_tb.slider_opacity is None
+    assert popup_tb.lbl_opacity is None
+    popup_tb.deleteLater()
+
+    # Detached Window 1:1 parity
+    main_window.create_new_tab()
+    det = main_window.detach_active_ticket()
+    assert det is not None
+    det.resize(1000, 680)
+    det.show()
+    QApplication.processEvents()
+
+    det_tb = det.title_bar
+    assert det_tb.lbl_opacity is not None
+    assert det_tb.slider_opacity is not None
+    assert det_tb.lbl_opacity.geometry().right() <= det_tb.slider_opacity.geometry().left()
+    assert det_tb.slider_opacity.geometry().right() <= det_tb.btn_minimize.geometry().left()
+    det_tb.slider_opacity.setValue(75)
+    assert round(det.windowOpacity(), 2) == 0.75
+    assert "75%" in det_tb.lbl_opacity.text()
+
+    assert det.btn_compare_split is det.toolbar.btn_compare_split
+    assert det.btn_compare_split.parent() is det.toolbar.secondary_toolbar
+    assert det.btn_compare_split not in det.status_bar.findChildren(type(det.btn_compare_split))
+    assert det.toolbar.btn_split.geometry().right() <= det.btn_compare_split.geometry().left()
+
+    det.close()
+    QApplication.processEvents()

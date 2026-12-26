@@ -1,183 +1,1050 @@
 {
-  "version": 1,
-  "axes": ["domain", "symptom", "resolution"],
+  "version": 2,
+  "axes": ["platform", "domain", "symptom", "resolution"],
+  "platform": [
+    {
+      "id": "platform::windows",
+      "label": "Windows",
+      "keywords": [
+        "windows", "win10", "win11", "windows 10", "windows 11",
+        "windows server", "powershell", "gpo", "regedit", "bitlocker",
+        "bsod", "rdp", "event viewer", "poste windows", "démarrage",
+        "écran bleu", "demarrage", "ecran bleu"
+      ]
+    },
+    {
+      "id": "platform::macos",
+      "label": "macOS",
+      "keywords": [
+        "macos", "macbook", "imac", "apple silicon", "finder",
+        "keychain", "gatekeeper", "filevault", "dmg", "homebrew",
+        "spotlight", "jamf", "trousseau", "mac os"
+      ]
+    },
+    {
+      "id": "platform::linux",
+      "label": "Linux",
+      "keywords": [
+        "linux", "ubuntu", "debian", "rhel", "centos", "fedora",
+        "systemd", "journalctl", "ssh", "bash", "apt", "dnf",
+        "docker", "oom", "fstab", "serveur linux"
+      ]
+    },
+    {
+      "id": "platform::mobile",
+      "label": "iOS / Android",
+      "keywords": [
+        "ios", "iphone", "ipad", "android", "samsung", "pixel",
+        "authenticator", "company portal", "portail d'entreprise",
+        "mobile", "cellulaire", "téléphone", "telephone", "tablette",
+        "mdm mobile"
+      ]
+    },
+    {
+      "id": "platform::cloud-m365",
+      "label": "Cloud / M365",
+      "keywords": [
+        "m365", "microsoft 365", "office 365", "entra", "azure",
+        "exchange online", "sharepoint", "onedrive", "teams", "intune",
+        "purview", "defender", "gcp", "google cloud", "aws", "saas",
+        "infonuagique", "boîte aux lettres", "boite aux lettres"
+      ]
+    }
+  ],
+  "domains": [
+    {
+      "id": "01_Identity_AD_Entra",
+      "code": "01",
+      "label": "Identity / AD & Entra ID",
+      "chip_label": "01 Identity",
+      "subjects": [
+        {
+          "id": "01_Identity_AD_Entra::lockout-mfa-account-recovery",
+          "label": "Lockout, MFA & Account Recovery",
+          "pill_label": "Lockout / MFA",
+          "is_general_tag": false,
+          "legacy_aliases": ["Identity › Entra / MFA"],
+          "legacy_slugs": ["domain.identity.entra_mfa"],
+          "keywords": [
+            "entra", "entra id", "azure ad", "aad", "aadsts50076", "aadsts50079",
+            "aadsts50158", "mfa", "2fa", "authenticator", "microsoft authenticator",
+            "reinitialisation mfa", "sso", "sspr", "fido2", "token", "jeton",
+            "double facteur", "authentification multifacteur",
+            "account recovery", "lockout", "verrouille", "verrouillé",
+            "compte verrouille", "compte verrouillé", "account locked",
+            "mot de passe expire", "expired password"
+          ]
+        },
+        {
+          "id": "01_Identity_AD_Entra::active-directory-gpo-hybrid-sync",
+          "label": "Active Directory, GPO & Hybrid Sync",
+          "pill_label": "AD / GPO / Sync",
+          "is_general_tag": false,
+          "legacy_aliases": ["Identity › Active Directory / GPO"],
+          "legacy_slugs": ["domain.identity.ad_gpo"],
+          "keywords": [
+            "active directory", "gpo", "ldap", "kerberos", "ntlm", "sysvol",
+            "domain controller", "controleur de domaine", "ou", "group policy",
+            "strategie de groupe", "gpupdate", "azure ad connect", "entra connect",
+            "ad sync", "hybrid sync", "synchronisation hybride", "sid",
+            "lecteur reseau", "mapped drive"
+          ]
+        },
+        {
+          "id": "01_Identity_AD_Entra::entra-apps-geo-conditional-access",
+          "label": "Entra Apps & Geo/Conditional Access",
+          "pill_label": "Entra Apps / CA",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "enterprise application", "entra app", "app registration",
+            "conditional access", "acces conditionnel", "accès conditionnel",
+            "named location", "geo block", "geoblocking", "blocage geo",
+            "saml", "oauth", "openid"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "02_M365_Email_Collab",
+      "code": "02",
+      "label": "Microsoft 365 / Email & Collaboration",
+      "chip_label": "02 M365",
+      "subjects": [
+        {
+          "id": "02_M365_Email_Collab::outlook-exchange-mail-flow",
+          "label": "Outlook, Exchange & Mail Flow",
+          "pill_label": "Outlook / Exchange",
+          "is_general_tag": false,
+          "legacy_aliases": ["M365 › Exchange"],
+          "legacy_slugs": ["domain.m365.exchange"],
+          "keywords": [
+            "exchange", "exchange online", "exo", "outlook", "ost", "pst",
+            "autodiscover", "autodiscover loop", "boucle autodiscover",
+            "cache exchange", "gal", "carnet d'adresses",
+            "shared mailbox", "boite partagee", "boîte partagée",
+            "boite aux lettres", "boîte aux lettres",
+            "courriel", "courriels", "messagerie", "mail", "email", "smtp", "imap",
+            "oab", "oof", "out of office", "absence", "distribution list",
+            "liste de distribution", "transport rule", "mail flow", "flux de messagerie",
+            "quarantine", "quarantaine", "ndr", "bounce"
+          ]
+        },
+        {
+          "id": "02_M365_Email_Collab::docs-onedrive-teams-collab",
+          "label": "Docs, OneDrive & Teams Collab",
+          "pill_label": "OneDrive / Teams",
+          "is_general_tag": false,
+          "legacy_aliases": ["M365 › Teams / SharePoint"],
+          "legacy_slugs": ["domain.m365.teams_sharepoint"],
+          "keywords": [
+            "teams", "microsoft teams", "teams cache", "cache teams", "new teams",
+            "sharepoint", "bibliotheque sharepoint", "bibliothèque sharepoint",
+            "onedrive", "onedrive sync", "synchronisation onedrive", "synchro onedrive",
+            "canal", "channel", "synchronisation", "fichier partage", "fichier partagé",
+            "bibliotheque", "bibliothèque", "document library", "meeting",
+            "reunion", "réunion", "appel teams", "co-authoring", "coauthoring"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "03_Windows_Endpoints",
+      "code": "03",
+      "label": "Windows Endpoints",
+      "chip_label": "03 Windows",
+      "subjects": [
+        {
+          "id": "03_Windows_Endpoints::updates-win11-upgrade-licensing",
+          "label": "Updates, Win11 Upgrade & Licensing",
+          "pill_label": "Updates / Win11",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "windows update", "mise a jour windows", "mise à jour windows",
+            "win11 upgrade", "windows 11 upgrade", "feature update", "23h2", "24h2",
+            "wsus", "windows licensing", "kms", "mak", "activation windows",
+            "tpm", "secure boot", "demarrage securise", "wu"
+          ]
+        },
+        {
+          "id": "03_Windows_Endpoints::bitlocker-bsod-performance",
+          "label": "BitLocker, BSOD & Performance",
+          "pill_label": "BitLocker / BSOD",
+          "is_general_tag": false,
+          "legacy_aliases": ["Endpoint › Windows OS"],
+          "legacy_slugs": ["domain.endpoint.windows_os"],
+          "keywords": [
+            "windows", "win10", "win11", "bsod", "blue screen", "ecran bleu", "écran bleu",
+            "bitlocker", "recovery key", "cle bitlocker", "clé bitlocker",
+            "sfc", "dism", "wmi", "regedit", "registry", "registre",
+            "event viewer", "observateur", "slow windows", "windows slow",
+            "high cpu", "ram", "disk 100", "crash", "plantage", "poste windows"
+          ]
+        },
+        {
+          "id": "03_Windows_Endpoints::user-profiles-audio-webcam",
+          "label": "User Profiles, Audio & Webcam",
+          "pill_label": "Profiles / Audio",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "profil windows", "profil temporaire", "temp profile", "temporary profile",
+            "user profile", "explorer", "explorateur windows", "taskbar",
+            "audio", "microphone", "micro", "haut-parleur", "speaker",
+            "webcam", "camera", "caméra", "realtek", "son windows"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "04_Network_VPN_VoIP",
+      "code": "04",
+      "label": "Network, VPN & VoIP",
+      "chip_label": "04 Network/VoIP",
+      "subjects": [
+        {
+          "id": "04_Network_VPN_VoIP::dns-dhcp-wifi-voip",
+          "label": "DNS, DHCP, Wi-Fi & VoIP",
+          "pill_label": "DNS / Wi-Fi / VoIP",
+          "is_general_tag": false,
+          "legacy_aliases": ["Network › VPN / DNS / Wi-Fi"],
+          "legacy_slugs": ["domain.network.vpn_dns_wifi"],
+          "keywords": [
+            "dns", "resolution dns", "résolution dns", "dhcp", "wifi", "wi-fi",
+            "sans fil", "voip", "sip", "pbx", "yealink", "polycom", "softphone",
+            "teams phone", "telephonie", "téléphonie", "ipconfig", "nslookup",
+            "ping", "flushdns", "gateway", "passerelle", "ssid", "roaming",
+            "vpn", "forticlient", "fortinet", "sonicwall", "meraki", "cisco",
+            "anyconnect", "globalprotect", "wireguard", "openvpn", "split tunnel"
+          ]
+        },
+        {
+          "id": "04_Network_VPN_VoIP::smb-drives-ipsec-vpn-tunnels",
+          "label": "SMB Drives & IPsec VPN Tunnels",
+          "pill_label": "SMB / VPN Tunnels",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "smb", "smb share", "partage smb", "unc path", "lecteur partage",
+            "lecteur partagé", "net use", "ipsec", "ikev2", "site-to-site",
+            "vpn tunnel", "tunnel vpn", "phase 1", "phase 2", "pfs",
+            "pare-feu", "firewall", "fortigate"
+          ]
+        },
+        {
+          "id": "04_Network_VPN_VoIP::ethernet-vlan-proxy-web-filtering",
+          "label": "Ethernet, VLAN, Proxy & Web Filtering",
+          "pill_label": "VLAN / Proxy",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "ethernet", "vlan", "802.1x", "switch", "commutateur", "port",
+            "proxy", "pac file", "web filtering", "filtrage web", "url blocked",
+            "site bloque", "site bloqué", "nic", "carte reseau", "carte réseau",
+            "packet loss", "perte de paquets"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "05_Printers_Devices",
+      "code": "05",
+      "label": "Printers & Peripherals",
+      "chip_label": "05 Printers",
+      "subjects": [
+        {
+          "id": "05_Printers_Devices::printers-spooler-scan-to-email",
+          "label": "Printers, Spooler & Scan-to-Email",
+          "pill_label": "Printers / Spooler",
+          "is_general_tag": false,
+          "legacy_aliases": ["Hardware › Printers / Peripherals"],
+          "legacy_slugs": ["domain.hardware.printers_peripherals"],
+          "keywords": [
+            "printer", "printers", "imprimante", "imprimantes", "spooler",
+            "spouleur", "print spooler", "spouleur d'impression",
+            "0x0000011b", "0x00000709", "print", "impression", "kyocera",
+            "zebra", "toner", "scan-to-email", "scan to email", "smtp relay",
+            "bourrage", "paper jam", "file d'attente"
+          ]
+        },
+        {
+          "id": "05_Printers_Devices::bluetooth-usb-c-docks-displays",
+          "label": "Bluetooth, USB-C Docks & Displays",
+          "pill_label": "Docks / Displays",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "bluetooth", "usb-c", "usb", "thunderbolt", "dock", "docking station",
+            "station d'accueil", "display", "monitor", "ecran", "écran", "moniteur",
+            "hdmi", "displayport", "double ecran", "keyboard", "clavier",
+            "mouse", "souris", "headset", "casque"
+          ]
+        },
+        {
+          "id": "05_Printers_Devices::printer-deployment-trays-scanners",
+          "label": "Printer Deployment, Trays & Scanners",
+          "pill_label": "Deploy / Scanners",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "printer deployment", "deploiement imprimante", "déploiement imprimante",
+            "print server", "serveur d'impression", "tray", "bac papier",
+            "scanner", "numeriseur", "numériseur", "twain", "wia", "ipp", "pcl6", "wds"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "06_Security_Access",
+      "code": "06",
+      "label": "Security & Access",
+      "chip_label": "06 Security",
+      "subjects": [
+        {
+          "id": "06_Security_Access::bec-compromise-defender-asr",
+          "label": "BEC Compromise & Defender ASR",
+          "pill_label": "BEC / Defender ASR",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "bec", "business email compromise", "compte compromis", "compromised",
+            "compromis", "inbox rule", "regle boite", "defender asr", "asr",
+            "attack surface reduction", "edr", "xdr", "ransomware", "rancongiciel",
+            "malware", "antivirus"
+          ]
+        },
+        {
+          "id": "06_Security_Access::tls-ssl-certs-purview-dlp-labels",
+          "label": "TLS/SSL Certs, Purview DLP & Labels",
+          "pill_label": "Certs / Purview DLP",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "tls", "ssl", "certificate", "certificat", "cert expire", "x509",
+            "purview", "dlp", "sensitivity label", "etiquette de confidentialite",
+            "étiquette de confidentialité", "retention policy", "aip", "ome",
+            "chiffrement", "encryption"
+          ]
+        },
+        {
+          "id": "06_Security_Access::phishing-triage-risky-sign-in-containment",
+          "label": "Phishing Triage, Risky Sign-In & Containment",
+          "pill_label": "Phishing / Risky Sign-In",
+          "is_general_tag": false,
+          "legacy_aliases": ["Security › Defender / Phishing"],
+          "legacy_slugs": ["domain.security.defender_phishing"],
+          "keywords": [
+            "phishing", "hameconnage", "hameçonnage", "defender", "smartscreen",
+            "spam", "pourriel", "risky sign-in", "connexion risquee",
+            "connexion risquée", "containment", "confinement", "alert", "alerte",
+            "quarantine", "quarantaine", "faux positif", "false positive",
+            "securite", "sécurité"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "07_macOS_Mobile_MDM",
+      "code": "07",
+      "label": "macOS, Mobile & MDM",
+      "chip_label": "07 macOS/MDM",
+      "subjects": [
+        {
+          "id": "07_macOS_Mobile_MDM::macos",
+          "label": "macOS",
+          "pill_label": "macOS",
+          "is_general_tag": true,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "macos", "macbook", "imac", "apple silicon", "finder",
+            "keychain", "gatekeeper", "filevault", "dmg", "homebrew",
+            "spotlight", "jamf", "trousseau", "mac os"
+          ]
+        },
+        {
+          "id": "07_macOS_Mobile_MDM::intune-enrollment-autopilot-compliance",
+          "label": "Intune Enrollment, Autopilot & Compliance",
+          "pill_label": "Intune / Autopilot",
+          "is_general_tag": false,
+          "legacy_aliases": ["Endpoint › Intune / RMM"],
+          "legacy_slugs": ["domain.endpoint.intune_rmm"],
+          "keywords": [
+            "intune", "autopilot", "mdm", "mam", "rmm", "compliance",
+            "conformite", "conformité", "compliance policy", "conformite intune",
+            "company portal", "portail d'entreprise", "enrollment",
+            "enrolement", "enrôlement", "ninjarmm", "ninjaone", "datto",
+            "connectwise", "automate", "abm", "dep", "apns", "ios", "iphone",
+            "ipad", "android", "mobile"
+          ]
+        },
+        {
+          "id": "07_macOS_Mobile_MDM::macos-basics-gatekeeper-keychain-smb",
+          "label": "macOS Basics, Gatekeeper, Keychain & SMB",
+          "pill_label": "macOS Keychain / SMB",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "gatekeeper", "keychain", "trousseau", "mac smb", "macos smb",
+            "finder smb", "xattr", "quarantine flag", "macos basics",
+            "macos permissions", "fda", "full disk access", "homebrew", "dmg"
+          ]
+        },
+        {
+          "id": "07_macOS_Mobile_MDM::macos-disk-full-recovery-mode",
+          "label": "macOS Disk Full & Recovery Mode",
+          "pill_label": "macOS Disk / Recovery",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "disk full mac", "macos disk", "disque plein mac", "recovery mode",
+            "mode recuperation", "mode récupération", "apfs", "tmutil",
+            "time machine", "filevault recovery", "system data mac", "purgeable"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "08_Servers_Cloud_Infra",
+      "code": "08",
+      "label": "Servers, Cloud & Infrastructure",
+      "chip_label": "08 Servers/Cloud",
+      "subjects": [
+        {
+          "id": "08_Servers_Cloud_Infra::windows-server-rdp-dhcp-dns-sql",
+          "label": "Windows Server, RDP, DHCP/DNS & SQL",
+          "pill_label": "Win Server / RDP / SQL",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "windows server", "server 2019", "server 2022", "server 2025",
+            "rdp", "rds", "remote desktop", "bureau a distance", "bureau à distance",
+            "sql server", "mssql", "iis", "dhcp server", "dns server", "failover cluster"
+          ]
+        },
+        {
+          "id": "08_Servers_Cloud_Infra::linux-services-cpu-disk-network-ssh",
+          "label": "Linux Services, CPU/Disk, Network & SSH",
+          "pill_label": "Linux / SSH",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "linux", "ubuntu", "debian", "rhel", "centos", "fedora",
+            "systemd", "journalctl", "ssh", "sshd", "bash", "apt", "dnf",
+            "oom", "fstab", "serveur linux", "inode", "df -h", "systemctl", "nginx"
+          ]
+        },
+        {
+          "id": "08_Servers_Cloud_Infra::data-center-ipmi-raid-fiber-boot",
+          "label": "Data Center IPMI/RAID, Fiber & Boot",
+          "pill_label": "DC / IPMI / RAID",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "ipmi", "idrac", "ilo", "raid", "esxi", "vmware", "hyper-v",
+            "fiber", "fibre", "sfp", "san", "nas", "boot failure", "pxe",
+            "data center", "centre de donnees", "pdu", "ups"
+          ]
+        },
+        {
+          "id": "08_Servers_Cloud_Infra::azure-google-cloud-containers",
+          "label": "Azure, Google Cloud & Containers",
+          "pill_label": "Azure / GCP / Docker",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "azure", "azure vm", "vnet", "nsg", "app service", "gcp",
+            "google cloud", "aws", "ec2", "s3", "docker", "container",
+            "conteneur", "kubernetes", "k8s", "helm", "terraform", "infonuagique"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "09_Apps_LOB",
+      "code": "09",
+      "label": "Applications & LOB",
+      "chip_label": "09 Apps/LOB",
+      "subjects": [
+        {
+          "id": "09_Apps_LOB::office-add-ins-pdf-adobe-licensing",
+          "label": "Office Add-ins, PDF & Adobe Licensing",
+          "pill_label": "Office / PDF / Adobe",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "office add-in", "add-in", "com add-in", "complement office",
+            "complément office", "pdf", "adobe", "acrobat", "reader",
+            "creative cloud", "foxit", "excel crash", "word crash",
+            "macro", "office licensing", "licence office", "adobe licensing"
+          ]
+        },
+        {
+          "id": "09_Apps_LOB::browsers-lob-sso-dev-tooling",
+          "label": "Browsers, LOB SSO & Dev Tooling",
+          "pill_label": "Browsers / LOB SSO",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "chrome", "edge", "firefox", "safari", "browser", "navigateur",
+            "extension", "lob sso", "vscode", "vs code", "git", "python",
+            "nodejs", "npm", "postman", "devtools", "cache navigateur"
+          ]
+        },
+        {
+          "id": "09_Apps_LOB::accounting-lob-multi-user-runtimes-msi",
+          "label": "Accounting/LOB Multi-User & Runtimes/MSI",
+          "pill_label": "Accounting / MSI",
+          "is_general_tag": false,
+          "legacy_aliases": [],
+          "legacy_slugs": [],
+          "keywords": [
+            "quickbooks", "sage", "acomba", "accounting", "comptabilite",
+            "comptabilité", "multi-user", "multi-utilisateur", "msi", "msix",
+            "exe", "installer", "installateur", "vcredist", ".net", "dotnet",
+            "java", "runtime", "erp", "crm", "lob"
+          ]
+        }
+      ]
+    }
+  ],
   "nodes": [
     {
-      "slug": "domain.m365",
-      "axis": "domain",
-      "label": "M365",
+      "slug": "platform::windows",
+      "axis": "platform",
+      "label": "Windows",
       "parent_slug": null,
-      "sort_order": 10,
-      "aliases": ["m365", "microsoft 365", "office 365", "o365"]
-    },
-    {
-      "slug": "domain.m365.exchange",
-      "axis": "domain",
-      "label": "M365 \u203a Exchange",
-      "parent_slug": "domain.m365",
-      "sort_order": 11,
+      "sort_order": 1,
       "aliases": [
-        "exchange", "exchange online", "exo", "outlook", "ost", "pst",
-        "autodiscover", "autodiscover loop", "boucle autodiscover",
-        "cache exchange", "gal", "carnet d'adresses",
-        "shared mailbox", "boite partagee", "boite aux lettres",
-        "courriel", "courriels", "messagerie", "mail", "email", "smtp", "imap",
-        "oab", "oof", "out of office", "absence", "distribution list",
-        "liste de distribution", "transport rule", "quarantine", "quarantaine"
+        "windows", "win10", "win11", "windows 10", "windows 11",
+        "windows server", "powershell", "gpo", "regedit", "bitlocker",
+        "bsod", "rdp", "event viewer", "poste windows", "démarrage",
+        "écran bleu", "demarrage", "ecran bleu"
       ]
     },
     {
-      "slug": "domain.m365.teams_sharepoint",
-      "axis": "domain",
-      "label": "M365 \u203a Teams / SharePoint",
-      "parent_slug": "domain.m365",
-      "sort_order": 12,
+      "slug": "platform::macos",
+      "axis": "platform",
+      "label": "macOS",
+      "parent_slug": null,
+      "sort_order": 2,
       "aliases": [
-        "teams", "microsoft teams", "teams cache", "cache teams", "new teams",
-        "sharepoint", "bibliotheque sharepoint", "onedrive", "onedrive sync",
-        "synchronisation onedrive", "canal", "channel", "synchro onedrive",
-        "synchronisation", "fichier partage", "bibliotheque",
-        "document library", "meeting", "reunion", "appel teams"
+        "macos", "macbook", "imac", "apple silicon", "finder",
+        "keychain", "gatekeeper", "filevault", "dmg", "homebrew",
+        "spotlight", "jamf", "trousseau", "mac os"
       ]
     },
     {
-      "slug": "domain.identity",
-      "axis": "domain",
-      "label": "Identity",
+      "slug": "platform::linux",
+      "axis": "platform",
+      "label": "Linux",
       "parent_slug": null,
-      "sort_order": 20,
+      "sort_order": 3,
+      "aliases": [
+        "linux", "ubuntu", "debian", "rhel", "centos", "fedora",
+        "systemd", "journalctl", "ssh", "bash", "apt", "dnf",
+        "docker", "oom", "fstab", "serveur linux"
+      ]
+    },
+    {
+      "slug": "platform::mobile",
+      "axis": "platform",
+      "label": "iOS / Android",
+      "parent_slug": null,
+      "sort_order": 4,
+      "aliases": [
+        "ios", "iphone", "ipad", "android", "samsung", "pixel",
+        "authenticator", "company portal", "portail d'entreprise",
+        "mobile", "cellulaire", "téléphone", "telephone", "tablette",
+        "mdm mobile"
+      ]
+    },
+    {
+      "slug": "platform::cloud-m365",
+      "axis": "platform",
+      "label": "Cloud / M365",
+      "parent_slug": null,
+      "sort_order": 5,
+      "aliases": [
+        "m365", "microsoft 365", "office 365", "entra", "azure",
+        "exchange online", "sharepoint", "onedrive", "teams", "intune",
+        "purview", "defender", "gcp", "google cloud", "aws", "saas",
+        "infonuagique", "boîte aux lettres", "boite aux lettres"
+      ]
+    },
+
+    {
+      "slug": "01_Identity_AD_Entra",
+      "axis": "domain",
+      "label": "Identity / AD & Entra ID",
+      "parent_slug": null,
+      "sort_order": 100,
       "aliases": ["identity", "identite", "iam"]
     },
     {
-      "slug": "domain.identity.entra_mfa",
+      "slug": "01_Identity_AD_Entra::lockout-mfa-account-recovery",
       "axis": "domain",
-      "label": "Identity \u203a Entra / MFA",
-      "parent_slug": "domain.identity",
-      "sort_order": 21,
+      "label": "Lockout, MFA & Account Recovery",
+      "parent_slug": "01_Identity_AD_Entra",
+      "sort_order": 101,
       "aliases": [
         "entra", "entra id", "azure ad", "aad", "aadsts50076", "aadsts50079",
         "aadsts50158", "mfa", "2fa", "authenticator", "microsoft authenticator",
-        "reinitialisation mfa", "conditional access", "acces conditionnel",
-        "sso", "sspr", "fido2", "token", "jeton", "double facteur",
-        "authentification multifacteur"
+        "reinitialisation mfa", "sso", "sspr", "fido2", "token", "jeton",
+        "double facteur", "authentification multifacteur",
+        "account recovery", "lockout", "verrouille", "verrouillé",
+        "compte verrouille", "compte verrouillé", "account locked",
+        "mot de passe expire", "expired password"
       ]
     },
     {
-      "slug": "domain.identity.ad_gpo",
+      "slug": "01_Identity_AD_Entra::active-directory-gpo-hybrid-sync",
       "axis": "domain",
-      "label": "Identity \u203a Active Directory / GPO",
-      "parent_slug": "domain.identity",
-      "sort_order": 22,
+      "label": "Active Directory, GPO & Hybrid Sync",
+      "parent_slug": "01_Identity_AD_Entra",
+      "sort_order": 102,
       "aliases": [
         "active directory", "gpo", "ldap", "kerberos", "ntlm", "sysvol",
         "domain controller", "controleur de domaine", "ou", "group policy",
         "strategie de groupe", "gpupdate", "azure ad connect", "entra connect",
-        "ad sync", "sid", "lecteur reseau", "mapped drive",
-        "compte verrouille", "account locked", "mot de passe expire", "expired password"
+        "ad sync", "hybrid sync", "synchronisation hybride", "sid",
+        "lecteur reseau", "mapped drive"
       ]
     },
     {
-      "slug": "domain.endpoint",
+      "slug": "01_Identity_AD_Entra::entra-apps-geo-conditional-access",
       "axis": "domain",
-      "label": "Endpoint",
+      "label": "Entra Apps & Geo/Conditional Access",
+      "parent_slug": "01_Identity_AD_Entra",
+      "sort_order": 103,
+      "aliases": [
+        "enterprise application", "entra app", "app registration",
+        "conditional access", "acces conditionnel", "accès conditionnel",
+        "named location", "geo block", "geoblocking", "blocage geo",
+        "saml", "oauth", "openid"
+      ]
+    },
+
+    {
+      "slug": "02_M365_Email_Collab",
+      "axis": "domain",
+      "label": "Microsoft 365 / Email & Collaboration",
       "parent_slug": null,
-      "sort_order": 30,
+      "sort_order": 110,
+      "aliases": ["m365", "microsoft 365", "office 365", "o365"]
+    },
+    {
+      "slug": "02_M365_Email_Collab::outlook-exchange-mail-flow",
+      "axis": "domain",
+      "label": "Outlook, Exchange & Mail Flow",
+      "parent_slug": "02_M365_Email_Collab",
+      "sort_order": 111,
+      "aliases": [
+        "exchange", "exchange online", "exo", "outlook", "ost", "pst",
+        "autodiscover", "autodiscover loop", "boucle autodiscover",
+        "cache exchange", "gal", "carnet d'adresses",
+        "shared mailbox", "boite partagee", "boîte partagée",
+        "boite aux lettres", "boîte aux lettres",
+        "courriel", "courriels", "messagerie", "mail", "email", "smtp", "imap",
+        "oab", "oof", "out of office", "absence", "distribution list",
+        "liste de distribution", "transport rule", "mail flow", "flux de messagerie",
+        "quarantine", "quarantaine", "ndr", "bounce"
+      ]
+    },
+    {
+      "slug": "02_M365_Email_Collab::docs-onedrive-teams-collab",
+      "axis": "domain",
+      "label": "Docs, OneDrive & Teams Collab",
+      "parent_slug": "02_M365_Email_Collab",
+      "sort_order": 112,
+      "aliases": [
+        "teams", "microsoft teams", "teams cache", "cache teams", "new teams",
+        "sharepoint", "bibliotheque sharepoint", "bibliothèque sharepoint",
+        "onedrive", "onedrive sync", "synchronisation onedrive", "synchro onedrive",
+        "canal", "channel", "synchronisation", "fichier partage", "fichier partagé",
+        "bibliotheque", "bibliothèque", "document library", "meeting",
+        "reunion", "réunion", "appel teams", "co-authoring", "coauthoring"
+      ]
+    },
+
+    {
+      "slug": "03_Windows_Endpoints",
+      "axis": "domain",
+      "label": "Windows Endpoints",
+      "parent_slug": null,
+      "sort_order": 120,
       "aliases": ["endpoint", "poste", "workstation", "laptop", "portable"]
     },
     {
-      "slug": "domain.endpoint.windows_os",
+      "slug": "03_Windows_Endpoints::updates-win11-upgrade-licensing",
       "axis": "domain",
-      "label": "Endpoint \u203a Windows OS",
-      "parent_slug": "domain.endpoint",
-      "sort_order": 31,
+      "label": "Updates, Win11 Upgrade & Licensing",
+      "parent_slug": "03_Windows_Endpoints",
+      "sort_order": 121,
       "aliases": [
-        "windows", "win10", "win11", "bsod", "blue screen", "ecran bleu",
-        "explorer", "explorateur windows", "regedit", "registry", "registre",
-        "wu", "windows update", "mise a jour windows", "sfc", "dism", "wmi",
-        "event viewer", "observateur", "bitlocker", "profil windows",
-        "profil temporaire", "temp profile", "user profile"
+        "windows update", "mise a jour windows", "mise à jour windows",
+        "win11 upgrade", "windows 11 upgrade", "feature update", "23h2", "24h2",
+        "wsus", "windows licensing", "kms", "mak", "activation windows",
+        "tpm", "secure boot", "demarrage securise", "wu"
       ]
     },
     {
-      "slug": "domain.endpoint.intune_rmm",
+      "slug": "03_Windows_Endpoints::bitlocker-bsod-performance",
       "axis": "domain",
-      "label": "Endpoint \u203a Intune / RMM",
-      "parent_slug": "domain.endpoint",
-      "sort_order": 32,
+      "label": "BitLocker, BSOD & Performance",
+      "parent_slug": "03_Windows_Endpoints",
+      "sort_order": 122,
       "aliases": [
-        "intune", "autopilot", "mdm", "mam", "rmm", "compliance", "conformite",
-        "compliance policy", "conformite intune", "company portal",
-        "portail d'entreprise", "enrollment", "enrolement", "ninjarmm",
-        "ninjaone", "datto", "connectwise", "automate"
+        "windows", "win10", "win11", "bsod", "blue screen", "ecran bleu", "écran bleu",
+        "bitlocker", "recovery key", "cle bitlocker", "clé bitlocker",
+        "sfc", "dism", "wmi", "regedit", "registry", "registre",
+        "event viewer", "observateur", "slow windows", "windows slow",
+        "high cpu", "ram", "disk 100", "crash", "plantage", "poste windows"
       ]
     },
     {
-      "slug": "domain.network",
+      "slug": "03_Windows_Endpoints::user-profiles-audio-webcam",
       "axis": "domain",
-      "label": "Network",
+      "label": "User Profiles, Audio & Webcam",
+      "parent_slug": "03_Windows_Endpoints",
+      "sort_order": 123,
+      "aliases": [
+        "profil windows", "profil temporaire", "temp profile", "temporary profile",
+        "user profile", "explorer", "explorateur windows", "taskbar",
+        "audio", "microphone", "micro", "haut-parleur", "speaker",
+        "webcam", "camera", "caméra", "realtek", "son windows"
+      ]
+    },
+
+    {
+      "slug": "04_Network_VPN_VoIP",
+      "axis": "domain",
+      "label": "Network, VPN & VoIP",
       "parent_slug": null,
-      "sort_order": 40,
-      "aliases": ["network", "reseau"]
+      "sort_order": 130,
+      "aliases": ["network", "reseau", "réseau"]
     },
     {
-      "slug": "domain.network.vpn_dns_wifi",
+      "slug": "04_Network_VPN_VoIP::dns-dhcp-wifi-voip",
       "axis": "domain",
-      "label": "Network \u203a VPN / DNS / Wi-Fi",
-      "parent_slug": "domain.network",
-      "sort_order": 41,
+      "label": "DNS, DHCP, Wi-Fi & VoIP",
+      "parent_slug": "04_Network_VPN_VoIP",
+      "sort_order": 131,
       "aliases": [
+        "dns", "resolution dns", "résolution dns", "dhcp", "wifi", "wi-fi",
+        "sans fil", "voip", "sip", "pbx", "yealink", "polycom", "softphone",
+        "teams phone", "telephonie", "téléphonie", "ipconfig", "nslookup",
+        "ping", "flushdns", "gateway", "passerelle", "ssid", "roaming",
         "vpn", "forticlient", "fortinet", "sonicwall", "meraki", "cisco",
-        "anyconnect", "globalprotect", "wireguard", "openvpn", "split tunnel",
-        "dns", "resolution dns", "dhcp", "vlan", "wifi", "wi-fi", "sans fil",
-        "802.1x", "ethernet", "reseau", "pare-feu", "firewall", "proxy", "rdp",
-        "gateway", "passerelle", "ipconfig", "nslookup", "ping", "nic", "carte reseau"
+        "anyconnect", "globalprotect", "wireguard", "openvpn", "split tunnel"
       ]
     },
     {
-      "slug": "domain.hardware",
+      "slug": "04_Network_VPN_VoIP::smb-drives-ipsec-vpn-tunnels",
       "axis": "domain",
-      "label": "Hardware",
-      "parent_slug": null,
-      "sort_order": 50,
-      "aliases": ["hardware", "materiel"]
+      "label": "SMB Drives & IPsec VPN Tunnels",
+      "parent_slug": "04_Network_VPN_VoIP",
+      "sort_order": 132,
+      "aliases": [
+        "smb", "smb share", "partage smb", "unc path", "lecteur partage",
+        "lecteur partagé", "net use", "ipsec", "ikev2", "site-to-site",
+        "vpn tunnel", "tunnel vpn", "phase 1", "phase 2", "pfs",
+        "pare-feu", "firewall", "fortigate"
+      ]
     },
     {
-      "slug": "domain.hardware.printers_peripherals",
+      "slug": "04_Network_VPN_VoIP::ethernet-vlan-proxy-web-filtering",
       "axis": "domain",
-      "label": "Hardware \u203a Printers / Peripherals",
-      "parent_slug": "domain.hardware",
-      "sort_order": 51,
+      "label": "Ethernet, VLAN, Proxy & Web Filtering",
+      "parent_slug": "04_Network_VPN_VoIP",
+      "sort_order": 133,
+      "aliases": [
+        "ethernet", "vlan", "802.1x", "switch", "commutateur", "port",
+        "proxy", "pac file", "web filtering", "filtrage web", "url blocked",
+        "site bloque", "site bloqué", "nic", "carte reseau", "carte réseau",
+        "packet loss", "perte de paquets"
+      ]
+    },
+
+    {
+      "slug": "05_Printers_Devices",
+      "axis": "domain",
+      "label": "Printers & Peripherals",
+      "parent_slug": null,
+      "sort_order": 140,
+      "aliases": ["hardware", "materiel", "matériel"]
+    },
+    {
+      "slug": "05_Printers_Devices::printers-spooler-scan-to-email",
+      "axis": "domain",
+      "label": "Printers, Spooler & Scan-to-Email",
+      "parent_slug": "05_Printers_Devices",
+      "sort_order": 141,
       "aliases": [
         "printer", "printers", "imprimante", "imprimantes", "spooler",
-        "spouleur", "print spooler", "spouleur d'impression", "0x0000011b",
-        "0x00000709", "print", "impression", "kyocera", "zebra", "scanner",
-        "numeriseur", "dock", "docking station", "station d'accueil", "usb",
-        "monitor", "ecran", "moniteur", "keyboard", "clavier", "mouse",
-        "souris", "headset", "casque", "toner"
+        "spouleur", "print spooler", "spouleur d'impression",
+        "0x0000011b", "0x00000709", "print", "impression", "kyocera",
+        "zebra", "toner", "scan-to-email", "scan to email", "smtp relay",
+        "bourrage", "paper jam", "file d'attente"
       ]
     },
     {
-      "slug": "domain.security",
+      "slug": "05_Printers_Devices::bluetooth-usb-c-docks-displays",
       "axis": "domain",
-      "label": "Security",
-      "parent_slug": null,
-      "sort_order": 60,
-      "aliases": ["security", "securite"]
-    },
-    {
-      "slug": "domain.security.defender_phishing",
-      "axis": "domain",
-      "label": "Security \u203a Defender / Phishing",
-      "parent_slug": "domain.security",
-      "sort_order": 61,
+      "label": "Bluetooth, USB-C Docks & Displays",
+      "parent_slug": "05_Printers_Devices",
+      "sort_order": 142,
       "aliases": [
-        "defender", "phishing", "hameconnage", "malware", "edr", "xdr", "asr",
-        "smartscreen", "ransomware", "rancongiciel", "spam", "pourriel",
-        "compromised", "compromis", "risky sign-in", "connexion risquee",
-        "alert", "alerte", "quarantine", "quarantaine", "faux positif",
-        "false positive", "antivirus"
+        "bluetooth", "usb-c", "usb", "thunderbolt", "dock", "docking station",
+        "station d'accueil", "display", "monitor", "ecran", "écran", "moniteur",
+        "hdmi", "displayport", "double ecran", "keyboard", "clavier",
+        "mouse", "souris", "headset", "casque"
       ]
     },
+    {
+      "slug": "05_Printers_Devices::printer-deployment-trays-scanners",
+      "axis": "domain",
+      "label": "Printer Deployment, Trays & Scanners",
+      "parent_slug": "05_Printers_Devices",
+      "sort_order": 143,
+      "aliases": [
+        "printer deployment", "deploiement imprimante", "déploiement imprimante",
+        "print server", "serveur d'impression", "tray", "bac papier",
+        "scanner", "numeriseur", "numériseur", "twain", "wia", "ipp", "pcl6", "wds"
+      ]
+    },
+
+    {
+      "slug": "06_Security_Access",
+      "axis": "domain",
+      "label": "Security & Access",
+      "parent_slug": null,
+      "sort_order": 150,
+      "aliases": ["security", "securite", "sécurité"]
+    },
+    {
+      "slug": "06_Security_Access::bec-compromise-defender-asr",
+      "axis": "domain",
+      "label": "BEC Compromise & Defender ASR",
+      "parent_slug": "06_Security_Access",
+      "sort_order": 151,
+      "aliases": [
+        "bec", "business email compromise", "compte compromis", "compromised",
+        "compromis", "inbox rule", "regle boite", "defender asr", "asr",
+        "attack surface reduction", "edr", "xdr", "ransomware", "rancongiciel",
+        "malware", "antivirus"
+      ]
+    },
+    {
+      "slug": "06_Security_Access::tls-ssl-certs-purview-dlp-labels",
+      "axis": "domain",
+      "label": "TLS/SSL Certs, Purview DLP & Labels",
+      "parent_slug": "06_Security_Access",
+      "sort_order": 152,
+      "aliases": [
+        "tls", "ssl", "certificate", "certificat", "cert expire", "x509",
+        "purview", "dlp", "sensitivity label", "etiquette de confidentialite",
+        "étiquette de confidentialité", "retention policy", "aip", "ome",
+        "chiffrement", "encryption"
+      ]
+    },
+    {
+      "slug": "06_Security_Access::phishing-triage-risky-sign-in-containment",
+      "axis": "domain",
+      "label": "Phishing Triage, Risky Sign-In & Containment",
+      "parent_slug": "06_Security_Access",
+      "sort_order": 153,
+      "aliases": [
+        "phishing", "hameconnage", "hameçonnage", "defender", "smartscreen",
+        "spam", "pourriel", "risky sign-in", "connexion risquee",
+        "connexion risquée", "containment", "confinement", "alert", "alerte",
+        "quarantine", "quarantaine", "faux positif", "false positive",
+        "securite", "sécurité"
+      ]
+    },
+
+    {
+      "slug": "07_macOS_Mobile_MDM",
+      "axis": "domain",
+      "label": "macOS, Mobile & MDM",
+      "parent_slug": null,
+      "sort_order": 160,
+      "aliases": ["macos", "mobile", "mdm", "intune", "jamf"]
+    },
+    {
+      "slug": "07_macOS_Mobile_MDM::macos",
+      "axis": "domain",
+      "label": "macOS",
+      "parent_slug": "07_macOS_Mobile_MDM",
+      "sort_order": 161,
+      "aliases": [
+        "macos", "macbook", "imac", "apple silicon", "finder",
+        "keychain", "gatekeeper", "filevault", "dmg", "homebrew",
+        "spotlight", "jamf", "trousseau", "mac os"
+      ]
+    },
+    {
+      "slug": "07_macOS_Mobile_MDM::intune-enrollment-autopilot-compliance",
+      "axis": "domain",
+      "label": "Intune Enrollment, Autopilot & Compliance",
+      "parent_slug": "07_macOS_Mobile_MDM",
+      "sort_order": 162,
+      "aliases": [
+        "intune", "autopilot", "mdm", "mam", "rmm", "compliance",
+        "conformite", "conformité", "compliance policy", "conformite intune",
+        "company portal", "portail d'entreprise", "enrollment",
+        "enrolement", "enrôlement", "ninjarmm", "ninjaone", "datto",
+        "connectwise", "automate", "abm", "dep", "apns", "ios", "iphone",
+        "ipad", "android", "mobile"
+      ]
+    },
+    {
+      "slug": "07_macOS_Mobile_MDM::macos-basics-gatekeeper-keychain-smb",
+      "axis": "domain",
+      "label": "macOS Basics, Gatekeeper, Keychain & SMB",
+      "parent_slug": "07_macOS_Mobile_MDM",
+      "sort_order": 163,
+      "aliases": [
+        "gatekeeper", "keychain", "trousseau", "mac smb", "macos smb",
+        "finder smb", "xattr", "quarantine flag", "macos basics",
+        "macos permissions", "fda", "full disk access", "homebrew", "dmg"
+      ]
+    },
+    {
+      "slug": "07_macOS_Mobile_MDM::macos-disk-full-recovery-mode",
+      "axis": "domain",
+      "label": "macOS Disk Full & Recovery Mode",
+      "parent_slug": "07_macOS_Mobile_MDM",
+      "sort_order": 164,
+      "aliases": [
+        "disk full mac", "macos disk", "disque plein mac", "recovery mode",
+        "mode recuperation", "mode récupération", "apfs", "tmutil",
+        "time machine", "filevault recovery", "system data mac", "purgeable"
+      ]
+    },
+
+    {
+      "slug": "08_Servers_Cloud_Infra",
+      "axis": "domain",
+      "label": "Servers, Cloud & Infrastructure",
+      "parent_slug": null,
+      "sort_order": 170,
+      "aliases": ["server", "serveur", "cloud", "infra", "infrastructure"]
+    },
+    {
+      "slug": "08_Servers_Cloud_Infra::windows-server-rdp-dhcp-dns-sql",
+      "axis": "domain",
+      "label": "Windows Server, RDP, DHCP/DNS & SQL",
+      "parent_slug": "08_Servers_Cloud_Infra",
+      "sort_order": 171,
+      "aliases": [
+        "windows server", "server 2019", "server 2022", "server 2025",
+        "rdp", "rds", "remote desktop", "bureau a distance", "bureau à distance",
+        "sql server", "mssql", "iis", "dhcp server", "dns server", "failover cluster"
+      ]
+    },
+    {
+      "slug": "08_Servers_Cloud_Infra::linux-services-cpu-disk-network-ssh",
+      "axis": "domain",
+      "label": "Linux Services, CPU/Disk, Network & SSH",
+      "parent_slug": "08_Servers_Cloud_Infra",
+      "sort_order": 172,
+      "aliases": [
+        "linux", "ubuntu", "debian", "rhel", "centos", "fedora",
+        "systemd", "journalctl", "ssh", "sshd", "bash", "apt", "dnf",
+        "oom", "fstab", "serveur linux", "inode", "df -h", "systemctl", "nginx"
+      ]
+    },
+    {
+      "slug": "08_Servers_Cloud_Infra::data-center-ipmi-raid-fiber-boot",
+      "axis": "domain",
+      "label": "Data Center IPMI/RAID, Fiber & Boot",
+      "parent_slug": "08_Servers_Cloud_Infra",
+      "sort_order": 173,
+      "aliases": [
+        "ipmi", "idrac", "ilo", "raid", "esxi", "vmware", "hyper-v",
+        "fiber", "fibre", "sfp", "san", "nas", "boot failure", "pxe",
+        "data center", "centre de donnees", "pdu", "ups"
+      ]
+    },
+    {
+      "slug": "08_Servers_Cloud_Infra::azure-google-cloud-containers",
+      "axis": "domain",
+      "label": "Azure, Google Cloud & Containers",
+      "parent_slug": "08_Servers_Cloud_Infra",
+      "sort_order": 174,
+      "aliases": [
+        "azure", "azure vm", "vnet", "nsg", "app service", "gcp",
+        "google cloud", "aws", "ec2", "s3", "docker", "container",
+        "conteneur", "kubernetes", "k8s", "helm", "terraform", "infonuagique"
+      ]
+    },
+
+    {
+      "slug": "09_Apps_LOB",
+      "axis": "domain",
+      "label": "Applications & LOB",
+      "parent_slug": null,
+      "sort_order": 180,
+      "aliases": ["apps", "applications", "lob", "logiciel"]
+    },
+    {
+      "slug": "09_Apps_LOB::office-add-ins-pdf-adobe-licensing",
+      "axis": "domain",
+      "label": "Office Add-ins, PDF & Adobe Licensing",
+      "parent_slug": "09_Apps_LOB",
+      "sort_order": 181,
+      "aliases": [
+        "office add-in", "add-in", "com add-in", "complement office",
+        "complément office", "pdf", "adobe", "acrobat", "reader",
+        "creative cloud", "foxit", "excel crash", "word crash",
+        "macro", "office licensing", "licence office", "adobe licensing"
+      ]
+    },
+    {
+      "slug": "09_Apps_LOB::browsers-lob-sso-dev-tooling",
+      "axis": "domain",
+      "label": "Browsers, LOB SSO & Dev Tooling",
+      "parent_slug": "09_Apps_LOB",
+      "sort_order": 182,
+      "aliases": [
+        "chrome", "edge", "firefox", "safari", "browser", "navigateur",
+        "extension", "lob sso", "vscode", "vs code", "git", "python",
+        "nodejs", "npm", "postman", "devtools", "cache navigateur"
+      ]
+    },
+    {
+      "slug": "09_Apps_LOB::accounting-lob-multi-user-runtimes-msi",
+      "axis": "domain",
+      "label": "Accounting/LOB Multi-User & Runtimes/MSI",
+      "parent_slug": "09_Apps_LOB",
+      "sort_order": 183,
+      "aliases": [
+        "quickbooks", "sage", "acomba", "accounting", "comptabilite",
+        "comptabilité", "multi-user", "multi-utilisateur", "msi", "msix",
+        "exe", "installer", "installateur", "vcredist", ".net", "dotnet",
+        "java", "runtime", "erp", "crm", "lob"
+      ]
+    },
+
     {
       "slug": "symptom.auth_signin",
       "axis": "symptom",
@@ -282,6 +1149,7 @@
         "not detected", "non detecte"
       ]
     },
+
     {
       "slug": "resolution.profile_cache_rebuild",
       "axis": "resolution",
@@ -404,6 +1272,128 @@
         "opened vendor ticket", "billet ouvert", "support kyocera",
         "support bell", "isp", "bell", "videotron", "rogers"
       ]
+    }
+  ],
+  "legacy_nodes": [
+    {
+      "slug": "domain.m365",
+      "axis": "domain",
+      "label": "M365",
+      "parent_slug": null,
+      "sort_order": 10,
+      "aliases": ["m365", "microsoft 365", "office 365", "o365"]
+    },
+    {
+      "slug": "domain.m365.exchange",
+      "axis": "domain",
+      "label": "M365 › Exchange",
+      "parent_slug": "domain.m365",
+      "sort_order": 11,
+      "aliases": ["exchange", "outlook", "ost", "boite partagee", "courriel"]
+    },
+    {
+      "slug": "domain.m365.teams_sharepoint",
+      "axis": "domain",
+      "label": "M365 › Teams / SharePoint",
+      "parent_slug": "domain.m365",
+      "sort_order": 12,
+      "aliases": ["teams", "sharepoint", "onedrive"]
+    },
+    {
+      "slug": "domain.identity",
+      "axis": "domain",
+      "label": "Identity",
+      "parent_slug": null,
+      "sort_order": 20,
+      "aliases": ["identity", "identite", "iam"]
+    },
+    {
+      "slug": "domain.identity.entra_mfa",
+      "axis": "domain",
+      "label": "Identity › Entra / MFA",
+      "parent_slug": "domain.identity",
+      "sort_order": 21,
+      "aliases": ["entra", "mfa", "2fa", "authenticator"]
+    },
+    {
+      "slug": "domain.identity.ad_gpo",
+      "axis": "domain",
+      "label": "Identity › Active Directory / GPO",
+      "parent_slug": "domain.identity",
+      "sort_order": 22,
+      "aliases": ["active directory", "gpo", "ldap"]
+    },
+    {
+      "slug": "domain.endpoint",
+      "axis": "domain",
+      "label": "Endpoint",
+      "parent_slug": null,
+      "sort_order": 30,
+      "aliases": ["endpoint", "poste", "workstation"]
+    },
+    {
+      "slug": "domain.endpoint.windows_os",
+      "axis": "domain",
+      "label": "Endpoint › Windows OS",
+      "parent_slug": "domain.endpoint",
+      "sort_order": 31,
+      "aliases": ["windows", "win10", "win11", "bsod", "bitlocker"]
+    },
+    {
+      "slug": "domain.endpoint.intune_rmm",
+      "axis": "domain",
+      "label": "Endpoint › Intune / RMM",
+      "parent_slug": "domain.endpoint",
+      "sort_order": 32,
+      "aliases": ["intune", "autopilot", "mdm", "rmm"]
+    },
+    {
+      "slug": "domain.network",
+      "axis": "domain",
+      "label": "Network",
+      "parent_slug": null,
+      "sort_order": 40,
+      "aliases": ["network", "reseau"]
+    },
+    {
+      "slug": "domain.network.vpn_dns_wifi",
+      "axis": "domain",
+      "label": "Network › VPN / DNS / Wi-Fi",
+      "parent_slug": "domain.network",
+      "sort_order": 41,
+      "aliases": ["vpn", "dns", "wifi", "wi-fi"]
+    },
+    {
+      "slug": "domain.hardware",
+      "axis": "domain",
+      "label": "Hardware",
+      "parent_slug": null,
+      "sort_order": 50,
+      "aliases": ["hardware", "materiel"]
+    },
+    {
+      "slug": "domain.hardware.printers_peripherals",
+      "axis": "domain",
+      "label": "Hardware › Printers / Peripherals",
+      "parent_slug": "domain.hardware",
+      "sort_order": 51,
+      "aliases": ["printer", "imprimante", "spooler"]
+    },
+    {
+      "slug": "domain.security",
+      "axis": "domain",
+      "label": "Security",
+      "parent_slug": null,
+      "sort_order": 60,
+      "aliases": ["security", "securite"]
+    },
+    {
+      "slug": "domain.security.defender_phishing",
+      "axis": "domain",
+      "label": "Security › Defender / Phishing",
+      "parent_slug": "domain.security",
+      "sort_order": 61,
+      "aliases": ["defender", "phishing", "hameconnage"]
     }
   ]
 }

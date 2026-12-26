@@ -2,12 +2,15 @@
 
 from datetime import datetime
 import json
+from pathlib import Path
 import threading
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal, QEvent, QThreadPool, QTimer
 from PySide6.QtGui import QTextCursor
+from shiboken6 import isValid as qt_is_valid
 from src.core.constants import LOG_BADGES
+from src.core.m365_custom_script_validator import PROVIDER_LABELS, VALID_CATEGORY_IDS
 from src.core.m365_ticket_context import (
     resolve_target_from_ticket_text,
     suggest_company_from_ticket_text,
@@ -15,7 +18,7 @@ from src.core.m365_ticket_context import (
 from src.ui.components.active_ticket_sidebar import ActiveTicketSidebar, HoverToolButton
 from src.ui.components.panel_transition import PanelWidthTransition
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
     QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QSpinBox, QSplitter, QToolButton, QVBoxLayout, QWidget,
@@ -41,7 +44,9 @@ from src.services.ticket_context_builder import TicketContextBuilder, TicketCont
 from src.ui.components.editor import TechPadEditor
 from src.ui.components.neon_scrollbar import install_iridescent_scrollbars
 from src.ui.dialogs.m365_help_dialog import M365HelpDialog
+from src.ui.m365.add_script_dialog import AddM365ScriptDialog
 from src.ui.m365.company_context_panel import CompanyContextPanel
+from src.ui.m365.skill_editor_dialog import M365SkillEditorDialog
 from src.ui.m365.live_readiness_widgets import (
     M365AuthWorker,
     M365DeviceCodeDialog,
@@ -184,6 +189,7 @@ class M365LauncherWidget(QWidget):
     status_message_requested = Signal(str, int)  # Emits (message, timeout_ms)
     operation_finished = Signal(object)          # Emits ExecutionOutcome
     send_default_email_requested = Signal()      # Emits to open default email client for active ticket
+    edit_template_requested = Signal(object)     # Emits template ref dict when inline ✏️ is clicked
     link_company_to_active_ticket_requested = Signal(str, str)  # (company_id, company_display_name)
     open_company_directory_requested = Signal(str)              # (company_id)
 
@@ -202,11 +208,16 @@ class M365LauncherWidget(QWidget):
         execution_owner: str = "main",
         ollama_client_factory=None,
         diagnosis_service: Optional[M365DiagnosisService] = None,
+        skill_service=None,
+        custom_script_service=None,
     ):
         super().__init__(parent)
         self.company_service = company_service
         self.scratchpad_service = scratchpad_service
         self.image_service = image_service
+        self.skill_service = skill_service
+        self.custom_script_service = custom_script_service
+        self._custom_script_listener_registered = False
         self._execution_coordinator = execution_coordinator
         self._execution_owner = execution_owner or "main"
         self._ollama_client_factory = ollama_client_factory
@@ -239,6 +250,8 @@ class M365LauncherWidget(QWidget):
         self._current_outcome: Optional[ExecutionOutcome] = None
         self._showing_raw_json = False
         self.help_dialog: Optional[M365HelpDialog] = None
+        self.skill_editor_dialog: Optional[M365SkillEditorDialog] = None
+        self.add_script_dialog: Optional[AddM365ScriptDialog] = None
         self.setObjectName("m365LauncherWorkspace")
         self.setAttribute(Qt.WA_StyledBackground, True)
         from src.ui.components.neon_scrollbar import get_global_visual_effects_config
@@ -271,16 +284,68 @@ class M365LauncherWidget(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        # Header Row: Title, Help ('?') & Back Button
+        # Header Row: Title, Skill/Custom Script Actions, Help ('?') & Back Button
         header = QHBoxLayout()
+        header.setSpacing(4)
         title = QVBoxLayout()
+        title.setSpacing(0)
         lbl_title = QLabel("M365 PowerShell Launcher", self)
-        lbl_title.setStyleSheet("font-weight: bold; font-size: 11pt; color: #ffffff;")
+        lbl_title.setMinimumWidth(0)
+        lbl_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lbl_title.setStyleSheet("font-weight: bold; font-size: 10.5pt; color: #ffffff;")
         lbl_sub = QLabel("Microsoft 365 Administration & Troubleshooting", self)
-        lbl_sub.setStyleSheet("color: #888888; font-size: 9pt;")
+        lbl_sub.setMinimumWidth(0)
+        lbl_sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lbl_sub.setStyleSheet("color: #888888; font-size: 8.5pt;")
         title.addWidget(lbl_title)
         title.addWidget(lbl_sub)
         header.addLayout(title, 1)
+
+        header_action_style = """
+            QToolButton {
+                background-color: #21262d; border: 1px solid #30363d; border-radius: 4px;
+                color: #c9d1d9; font-weight: 600; font-size: 8pt; padding: 2px 4px;
+            }
+            QToolButton:hover {
+                background-color: #30363d; border-color: #38bdf8; color: #ffffff;
+            }
+            QToolButton:pressed {
+                background-color: #1f6feb; color: #ffffff;
+            }
+            QToolButton:disabled {
+                color: #6e7681; border-color: #21262d;
+            }
+        """
+
+        self.btn_download_skill = QToolButton(self)
+        self.btn_download_skill.setObjectName("btnM365DownloadSkill")
+        self.btn_download_skill.setText("⬇️ Skill")
+        self.btn_download_skill.setAccessibleName("Download M365 PowerShell Scripting Skill")
+        self.btn_download_skill.setToolTip("Download M365 PowerShell Scripting Skill (SKILL.md)")
+        self.btn_download_skill.setFocusPolicy(Qt.StrongFocus)
+        self.btn_download_skill.setStyleSheet(header_action_style)
+        self.btn_download_skill.clicked.connect(self.download_skill)
+        header.addWidget(self.btn_download_skill)
+
+        self.btn_edit_skill = QToolButton(self)
+        self.btn_edit_skill.setObjectName("btnM365EditSkill")
+        self.btn_edit_skill.setText("📝 Edit Skill")
+        self.btn_edit_skill.setAccessibleName("Edit M365 PowerShell Skill and view version history")
+        self.btn_edit_skill.setToolTip("Edit M365 PowerShell Skill & View Version History")
+        self.btn_edit_skill.setFocusPolicy(Qt.StrongFocus)
+        self.btn_edit_skill.setStyleSheet(header_action_style)
+        self.btn_edit_skill.clicked.connect(self.open_skill_editor_dialog)
+        header.addWidget(self.btn_edit_skill)
+
+        self.btn_add_custom_script = QToolButton(self)
+        self.btn_add_custom_script.setObjectName("btnM365AddCustomScript")
+        self.btn_add_custom_script.setText("➕ Add .ps1")
+        self.btn_add_custom_script.setAccessibleName("Add a contract-validated custom PowerShell script")
+        self.btn_add_custom_script.setToolTip("Add a Contract-Validated Custom PowerShell (.ps1) Script")
+        self.btn_add_custom_script.setFocusPolicy(Qt.StrongFocus)
+        self.btn_add_custom_script.setStyleSheet(header_action_style)
+        self.btn_add_custom_script.clicked.connect(self.open_add_script_dialog)
+        header.addWidget(self.btn_add_custom_script)
 
         self.btn_help = QToolButton(self)
         self.btn_help.setText("?")
@@ -593,12 +658,28 @@ class M365LauncherWidget(QWidget):
         self.operation_list = QListWidget(catalog_group)
         self.operation_list.setAccessibleName("Category operations; metadata preview only")
         self.operation_list.setMinimumHeight(140)
+        self.operation_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.operation_list.customContextMenuRequested.connect(self._on_operation_list_context_menu)
         install_iridescent_scrollbars(
             self.operation_list,
             horizontal_policy=Qt.ScrollBarAsNeeded,
             vertical_policy=Qt.ScrollBarAsNeeded,
         )
         catalog_layout.addWidget(self.operation_list, 2)
+        self.btn_remove_custom_script = QToolButton(catalog_group)
+        self.btn_remove_custom_script.setObjectName("btnRemoveCustomScript")
+        self.btn_remove_custom_script.setText("🗑️ Remove Custom Script")
+        self.btn_remove_custom_script.setAccessibleName("Remove selected custom PowerShell script")
+        self.btn_remove_custom_script.setToolTip("Delete the selected custom .ps1 script (built-in scripts cannot be deleted)")
+        self.btn_remove_custom_script.setVisible(False)
+        self.btn_remove_custom_script.setStyleSheet(
+            "QToolButton { background-color: rgba(185, 28, 28, 0.20); "
+            "border: 1px solid rgba(248, 113, 113, 0.55); border-radius: 4px; "
+            "color: #fecaca; font-size: 8.5pt; font-weight: 600; padding: 2px 6px; } "
+            "QToolButton:hover { background-color: rgba(220, 38, 38, 0.38); color: #ffffff; }"
+        )
+        self.btn_remove_custom_script.clicked.connect(lambda: self.remove_selected_custom_script())
+        catalog_layout.addWidget(self.btn_remove_custom_script)
         self.operation_details = QPlainTextEdit(catalog_group)
         self.operation_details.setReadOnly(True)
         self.operation_details.setAccessibleName("Operation metadata and unavailable reasons")
@@ -824,6 +905,7 @@ class M365LauncherWidget(QWidget):
         self.ticket_sidebar.save_requested.connect(self.save_requested.emit)
         self.ticket_sidebar.status_message_requested.connect(self.status_message_requested.emit)
         self.ticket_sidebar.send_default_email_requested.connect(self.send_default_email_requested.emit)
+        self.ticket_sidebar.edit_template_requested.connect(self.edit_template_requested.emit)
 
         # Mirror sidebar widgets/actions on M365LauncherWidget for backward-compatible callers/tests
         self.ticket_header_card = self.ticket_sidebar.ticket_header_card
@@ -871,6 +953,7 @@ class M365LauncherWidget(QWidget):
         self.workspace_splitter.setSizes([130, 480, 270])
         layout.addWidget(self.workspace_splitter, 1)
         self.scroll_area.viewport().installEventFilter(self)
+        self._register_custom_script_listener()
 
     def apply_theme(self, theme_mode: str) -> None:
         """Restyles M365LauncherWidget and its ActiveTicketSidebar for 'dark' or 'light'."""
@@ -1195,9 +1278,172 @@ class M365LauncherWidget(QWidget):
         self._sync_mode_labels()
         self._update_category_function_card()
 
+    def set_skill_and_custom_services(self, skill_service=None, custom_script_service=None) -> None:
+        """Bind or update shared skill and custom-script services across Main/Detached windows."""
+        self.skill_service = skill_service
+        if self.custom_script_service is not custom_script_service:
+            self._unregister_custom_script_listener()
+            self.custom_script_service = custom_script_service
+            self._register_custom_script_listener()
+            if hasattr(self, "operation_list"):
+                self._refresh_operations()
+
+    def _register_custom_script_listener(self) -> None:
+        if (
+            self.custom_script_service is not None
+            and not self._custom_script_listener_registered
+            and hasattr(self.custom_script_service, "add_listener")
+        ):
+            self.custom_script_service.add_listener(self._on_custom_scripts_changed)
+            self._custom_script_listener_registered = True
+
+    def _unregister_custom_script_listener(self) -> None:
+        if (
+            self.custom_script_service is not None
+            and self._custom_script_listener_registered
+            and hasattr(self.custom_script_service, "remove_listener")
+        ):
+            self.custom_script_service.remove_listener(self._on_custom_scripts_changed)
+            self._custom_script_listener_registered = False
+
+    def _on_custom_scripts_changed(self) -> None:
+        try:
+            if not qt_is_valid(self) or not hasattr(self, "operation_list"):
+                return
+            self._refresh_operations()
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _is_custom_operation_id(op_id: Optional[str]) -> bool:
+        return isinstance(op_id, str) and op_id.startswith("custom:")
+
+    @staticmethod
+    def _strip_custom_prefix(op_id: str) -> str:
+        return op_id[len("custom:"):] if op_id.startswith("custom:") else op_id
+
+    def download_skill(self) -> Optional[Path]:
+        """Export the active SKILL.md version via save dialog."""
+        if self.skill_service is None:
+            QMessageBox.information(
+                self,
+                "Skill Unavailable",
+                "The M365 PowerShell Skill service is not attached to this window.",
+            )
+            return None
+        active = self.skill_service.get_active_skill()
+        dest_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Download M365 PowerShell Skill",
+            "tnotes-m365-powershell-SKILL.md",
+            "Markdown Files (*.md);;All Files (*)",
+        )
+        if not dest_str:
+            return None
+        exported = self.skill_service.export_skill_to_file(Path(dest_str), active.version_number)
+        self.status_message_requested.emit(
+            f"Exported M365 Skill v{active.version_number} to {exported}", 5000
+        )
+        return exported
+
+    def open_skill_editor_dialog(self) -> Optional[M365SkillEditorDialog]:
+        """Open the M365 PowerShell Skill Editor & Version History dialog."""
+        if self.skill_service is None:
+            QMessageBox.information(
+                self,
+                "Skill Unavailable",
+                "The M365 PowerShell Skill service is not attached to this window.",
+            )
+            return None
+        if self.skill_editor_dialog is not None and qt_is_valid(self.skill_editor_dialog):
+            self.skill_editor_dialog.reload_versions(sync_editor=True)
+            self.skill_editor_dialog.show()
+            self.skill_editor_dialog.raise_()
+            self.skill_editor_dialog.activateWindow()
+            return self.skill_editor_dialog
+        dlg = M365SkillEditorDialog(
+            self.skill_service,
+            parent=self,
+            status_callback=self.status_message_requested.emit,
+        )
+        self.skill_editor_dialog = dlg
+        dlg.open()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
+    def open_add_script_dialog(self) -> Optional[AddM365ScriptDialog]:
+        """Open the Add Contract-Validated Custom .ps1 Script dialog."""
+        if self.custom_script_service is None:
+            QMessageBox.information(
+                self,
+                "Custom Scripts Unavailable",
+                "The Custom M365 Scripts service is not attached to this window.",
+            )
+            return None
+        cur_cat = self.current_category_id
+        initial_cat = cur_cat if cur_cat in VALID_CATEGORY_IDS else "general"
+        dlg = AddM365ScriptDialog(
+            self.custom_script_service,
+            parent=self,
+            initial_category_id=initial_cat,
+            status_callback=self.status_message_requested.emit,
+        )
+        self.add_script_dialog = dlg
+        dlg.open()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
+    def _on_operation_list_context_menu(self, pos) -> None:
+        item = self.operation_list.itemAt(pos)
+        if item is None:
+            return
+        op_id = item.data(Qt.UserRole)
+        if not self._is_custom_operation_id(op_id):
+            return
+        menu = IridescentGlassMenu(parent=self.operation_list)
+        act_remove = menu.addAction("🗑️ Remove Custom Script")
+        chosen = menu.exec(self.operation_list.viewport().mapToGlobal(pos))
+        if chosen is act_remove:
+            self.remove_selected_custom_script(op_id)
+
+    def remove_selected_custom_script(
+        self,
+        op_id: Optional[str] = None,
+        *,
+        confirm: bool = True,
+    ) -> bool:
+        """Delete a user-added custom `.ps1` script (never touches built-in scripts)."""
+        target_id = op_id or self.current_operation_id
+        if not self._is_custom_operation_id(target_id) or self.custom_script_service is None:
+            return False
+        raw_id = self._strip_custom_prefix(target_id)
+        meta = self.custom_script_service.get_script(raw_id)
+        if meta is None:
+            return False
+        if confirm:
+            ans = QMessageBox.question(
+                self,
+                "Remove Custom Script",
+                f"Remove custom script '{meta.display_name}' ({meta.script_id}.ps1) from {meta.category_id}?\n\n"
+                "Built-in M365 scripts are never affected.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return False
+        deleted = self.custom_script_service.delete_custom_script(raw_id)
+        if deleted:
+            self.status_message_requested.emit(
+                f"Removed custom script '{meta.display_name}'.", 4000
+            )
+        return deleted
+
     def shutdown(self) -> None:
         """Synchronously stop any running M365 workers and disconnect live sessions."""
         self.pause_suggestions()
+        self._unregister_custom_script_listener()
         self._diagnosis_request_seq += 1
         try:
             self.execution_service.request_cancel()
@@ -1260,6 +1506,8 @@ class M365LauncherWidget(QWidget):
         self.operation_details.clear()
         self._clear_parameters_form()
         self.btn_run_operation.setEnabled(False)
+        if hasattr(self, "btn_remove_custom_script"):
+            self.btn_remove_custom_script.setVisible(False)
         operations = self.catalog_service.operations(category.id, self.search_input.text(),
                                                       self.risk_filter.currentData(), self.lifecycle_filter.currentData())
         is_live = bool(getattr(self.context_service, "is_live", False))
@@ -1269,16 +1517,43 @@ class M365LauncherWidget(QWidget):
             item.setData(Qt.UserRole, operation.id)
             item.setToolTip(operation.description)
             self.operation_list.addItem(item)
+
+        custom_scripts = []
+        if category.kind == "operations" and self.custom_script_service is not None:
+            risk_f = self.risk_filter.currentData()
+            lifecycle_f = self.lifecycle_filter.currentData()
+            words = self.search_input.text().casefold().split()
+            if risk_f in ("all", "read_only") and lifecycle_f in ("current", "all"):
+                for meta in self.custom_script_service.list_scripts(category.id):
+                    haystack = " ".join([
+                        meta.script_id,
+                        meta.display_name,
+                        meta.description,
+                        meta.provider,
+                        meta.category_id,
+                        "custom",
+                    ]).casefold()
+                    if all(w in haystack for w in words):
+                        custom_scripts.append(meta)
+                        prov_label = PROVIDER_LABELS.get(meta.provider, meta.provider)
+                        item = QListWidgetItem(f"{meta.display_name} [Custom] ({prov_label})")
+                        item.setData(Qt.UserRole, f"custom:{meta.script_id}")
+                        item.setToolTip(meta.description or f"Custom {prov_label} read-only script")
+                        self.operation_list.addItem(item)
+
+        total_count = len(operations) + len(custom_scripts)
         if category.id == "dashboard":
             message = "No service connections or recent activity. Select a category to browse its catalog."
         elif category.id == "companies":
             message = "Manage company and administrator metadata above."
         elif category.kind == "workflow":
             message = "No approved workflows registered. Each future step requires its own operation validation."
-        elif operations and is_live:
-            message = f"{len(operations)} read-only Live Pilot operation(s) loaded."
-        elif operations:
-            message = f"{len(operations)} operation(s) available for metadata review. Execution is unavailable."
+        elif total_count and is_live:
+            custom_note = f" (including {len(custom_scripts)} custom)" if custom_scripts else ""
+            message = f"{total_count} read-only Live Pilot operation(s) loaded{custom_note}."
+        elif total_count:
+            custom_note = f" + {len(custom_scripts)} custom" if custom_scripts else ""
+            message = f"{len(operations)} operation(s) available for metadata review{custom_note}."
         elif self.search_input.text() or self.risk_filter.currentData() != "all" or self.lifecycle_filter.currentData() != "current":
             message = "No operations match these filters. Clear the search or adjust the filters."
         else:
@@ -1287,7 +1562,7 @@ class M365LauncherWidget(QWidget):
             message += " Catalog contains rejected metadata; review the registration files."
         self.catalog_status.setText(message)
         self._update_category_function_card()
-        if operations:
+        if total_count:
             self.operation_list.setCurrentRow(0)
 
     def _update_category_function_card(self) -> None:
@@ -1519,13 +1794,55 @@ class M365LauncherWidget(QWidget):
 
     def _operation_changed(self, item, *_):
         self._clear_parameters_form()
+        if hasattr(self, "btn_remove_custom_script"):
+            self.btn_remove_custom_script.setVisible(False)
         if item is None:
             self.operation_details.clear()
             self.btn_run_operation.setEnabled(False)
             self.parameters_status.setText("Select an operation to inspect or configure parameters.")
             return
+        op_id = item.data(Qt.UserRole)
+        if self._is_custom_operation_id(op_id):
+            raw_id = self._strip_custom_prefix(op_id)
+            meta = self.custom_script_service.get_script(raw_id) if self.custom_script_service else None
+            if meta is None:
+                self.operation_details.setPlainText("Custom script metadata unavailable.")
+                self.btn_run_operation.setEnabled(False)
+                return
+            if hasattr(self, "btn_remove_custom_script"):
+                self.btn_remove_custom_script.setVisible(True)
+            prov_label = PROVIDER_LABELS.get(meta.provider, meta.provider)
+            detail_json = json.dumps(
+                {
+                    "custom": True,
+                    "script_id": meta.script_id,
+                    "category_id": meta.category_id,
+                    "provider": prov_label,
+                    "target_type": meta.target_type,
+                    "risk": "read_only",
+                    "sha256": meta.sha256,
+                    "file_path": meta.file_path,
+                    "created_at": meta.created_at,
+                    "updated_at": meta.updated_at,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            self.operation_details.setPlainText(
+                f"{meta.display_name} [Custom]\n"
+                f"{meta.description or 'User-added contract-validated read-only PowerShell 7 script.'}\n\n"
+                "Execution Note:\n"
+                "• SHA-256 tamper protection is verified before every run.\n"
+                "• In Offline Synthetic mode, preview output is clearly marked synthetic.\n\n"
+                f"{detail_json}"
+            )
+            self.parameters_status.setText(
+                f"{meta.display_name} [Custom]: Uses Active Context target (no extra parameters)."
+            )
+            self.btn_run_operation.setEnabled(self.execution_service.state != "running")
+            return
         try:
-            operation = self.catalog_service.operation(item.data(Qt.UserRole))
+            operation = self.catalog_service.operation(op_id)
         except CatalogError:
             self.operation_details.setPlainText("Unknown or invalid operation. Metadata unavailable.")
             self.btn_run_operation.setEnabled(False)
@@ -1614,6 +1931,10 @@ class M365LauncherWidget(QWidget):
         script_id = self.current_operation_id
         if not script_id:
             return None
+        is_custom = self._is_custom_operation_id(script_id)
+        raw_custom_id = self._strip_custom_prefix(script_id) if is_custom else ""
+        if is_custom and self.custom_script_service is None:
+            return None
         if not self._acquire_execution_lock(script_id):
             return None
         params = self.collect_parameters()
@@ -1625,7 +1946,12 @@ class M365LauncherWidget(QWidget):
         if async_mode:
             def _worker():
                 try:
-                    outcome = self.execution_service.execute(script_id, params, ticket_id=ticket_id)
+                    if is_custom:
+                        outcome = self.execution_service.execute_custom_script(
+                            self.custom_script_service, raw_custom_id, ticket_id=ticket_id
+                        )
+                    else:
+                        outcome = self.execution_service.execute(script_id, params, ticket_id=ticket_id)
                 finally:
                     self._release_execution_lock()
                 self.operation_finished.emit(outcome)
@@ -1635,7 +1961,12 @@ class M365LauncherWidget(QWidget):
             return None
 
         try:
-            outcome = self.execution_service.execute(script_id, params, ticket_id=ticket_id)
+            if is_custom:
+                outcome = self.execution_service.execute_custom_script(
+                    self.custom_script_service, raw_custom_id, ticket_id=ticket_id
+                )
+            else:
+                outcome = self.execution_service.execute(script_id, params, ticket_id=ticket_id)
         finally:
             self._release_execution_lock()
         self._on_operation_finished(outcome)
@@ -2322,10 +2653,17 @@ class M365LauncherWidget(QWidget):
         self.ticket_sidebar.unbind_ticket()
         self._sync_diagnosis_link_ui()
 
-    def update_templates_menu(self, custom_templates: Optional[list] = None) -> None:
+    def update_templates_menu(
+        self,
+        custom_templates: Optional[list] = None,
+        builtin_templates: Optional[list] = None,
+    ) -> None:
         """Updates the sidebar template menu with built-in and custom templates."""
         if hasattr(self, "ticket_sidebar"):
-            self.ticket_sidebar.update_templates_menu(custom_templates)
+            self.ticket_sidebar.update_templates_menu(
+                custom_templates,
+                builtin_templates=builtin_templates,
+            )
 
     def _arrange_content_columns(self, num_columns: int) -> None:
         """Arranges existing groupboxes into 1 or 2 columns without recreation."""

@@ -35,7 +35,9 @@ Alt+F8 toggles Notes and M365 from focus inside either workspace. The visible
 M365 Launcher and Back buttons use the same `switch_workspace()` entry point,
 including the pending/dirty save barrier and failure refusal. Repeated keys reuse
 the same pages, tabs and editors. Auto-repeat is disabled to prevent held-key
-page cycling. This is an application shortcut, not a Windows global hotkey.
+page cycling. This is a window-scoped shortcut (`Qt.WindowShortcut`) per window
+so `TechPadMainWindow` and `DetachedTicketWindow` never collide, not a Windows
+global hotkey.
 
 An application-modal dialog, shutdown, hidden/minimized window or already-active
 transition suppresses this route. From Mini-HUD it restores the saved normal
@@ -66,14 +68,20 @@ Tabs display concise metadata, real-time troubleshooting elapsed minutes, and li
 - Switching tabs seamlessly pauses the outgoing tab's stopwatch, persists elapsed seconds to SQLite, and loads/starts the incoming tab's stopwatch.
 
 ### Rich Tab Hover Tooltips
-Hovering over any tab header displays an instant summary of ticket details, task completion breakdown, and accumulated troubleshooting time:
+Hovering over any tab header (in both `TechPadMainWindow` and `DetachedTicketWindow`) displays an instant summary of ticket details, task completion breakdown, accumulated troubleshooting time, all existing ticket metadata contacts (omitting empty fields and deduplicating multi-role company contacts), and assigned tags:
 ```text
 Ticket: INC-4092
 Client: Acme Corp
 Title: Server Migration
+Requester: ⭐ VIP
 Tasks: 3/5 completed (60%)
 Troubleshooting Time: 14m
+Contacts:
+  • Main Contact: Jane Doe (jane@acme.com • 555-0100) [⭐ VIP]
+  • Ticket Creator: Paul Smith (paul@acme.com)
+  • Supervisor 1 (Tech), VIP ⭐: Alex Martin (CTO • alex@acme.com)
 ```
+Contacts refresh live whenever ticket metadata, company links, or company contact records change, and persist across stopwatch ticks and tag updates.
 
 ### Automatic Tab Color Ownership (Unique Color per Ticket)
 To prevent disorientation across concurrent support sessions, each tab automatically and permanently owns a distinct, vibrant accent color from a curated 12-color technician palette:
@@ -177,6 +185,8 @@ Right-clicking any tab header (or empty space on the tab bar) triggers `TechPadT
 | **Close Other Tabs** | `Close Other Tabs` | Archives all other tabs, keeping only the targeted tab open. |
 | **New Ticket Tab** | `➕ New Ticket Tab (Ctrl+T)` | Instantiates a fresh ticket scratchpad. |
 
+> **Detached Window Parity (`DetachedTicketWindow`):** Right-clicking any detached tab exposes matching `Rename`, `Duplicate Ticket Note` (cloning ticket metadata and embedded image BLOBs directly into the same detached pane via `TicketPlacementManager`), `Copy Formatted Note`, `Copy Clean Note`, `Move to Split Pane (Left)` / `Move to Right Pane` (or `Open in Split Sidebar (Alt+Z)` when only one tab is open in `Detached Left`), `Open in GuideIT`, `Dock Back to Main T-Notes`, and `Archive to History`. Window-scoped `Alt+F8`, `Ctrl+,`, and `Ctrl+K` match `TechPadMainWindow` with zero ambiguous shortcut collisions (`workspace_shortcut` uses `Qt.WindowShortcut` on both windows).
+
 ---
 
 ## 4. Tab Operations & State Transitions
@@ -194,6 +204,11 @@ Right-clicking any tab header (or empty space on the tab bar) triggers `TechPadT
 4. **`🏷️ Suggest from Note` (`ticket_suggest_metadata`, Main & Detached 1:1 Parity):** Reads the ticket note via `OllamaActionWorker` (`qwen3.5:4b`, `num_ctx=16384`, `temperature=0.0`, `think=False`) against `CompanyService.list_companies()`, surfaces a non-destructive Suggestion Strip with canonical company matching (rejecting hallucinated companies not in the directory) and an opt-in checkbox (`Insert [<pill>] triage badge into note on Save` using single-step `Ctrl+Z` undo via `TechPadEditor.insert_triage_badge()`). Nothing modifies ticket fields or note HTML until **Apply Suggestion** and **Save Details** are clicked.
 5. A live preview demonstrates the formatted tab header as the technician types.
 6. On `Save Details`, `ScratchpadService.update_metadata()` updates SQLite and immediately updates the tab header text, tooltip, and bottom `Active Ticket:` readout in the originating window (`TechPadMainWindow` or `DetachedTicketWindow`).
+7. **Multi-Role Contacts, Auto-Shown Escalation Strip & Live `⭐ VIP` Badges (1:1 Main & Detached Parity):**
+   - `CompanyDirectoryPage` (`Overview` tab) renders deduplicated multi-role `company_contacts` cards (`Main Contact`, `Ticket Creator`, `Supervisor 1 (Tech)`, `Supervisor 2 (Permissions)`, `VIP ⭐`) hiding empty roles and empty fields completely, with inline `📋 Copy Email` and `⚡ M365` target handoff buttons visible only when an email is populated, plus `✏️` Edit and `🗑️` Delete.
+   - `EditTicketDialog` provides compact per-ticket `Main Contact` and `Ticket Creator` pickers (with `Same as Main Contact` collapsible checkbox, one-off entry, and `➕ Save` to Company) and an auto-shown read-only Company Key Contacts strip (`Supervisor 1 (Tech)`, `Supervisor 2 (Permissions)`, `VIP ⭐`) that omits empty roles and empty fields.
+   - Whenever `TicketContactsBundle.has_vip_requester` is `True`, a subtle gold **`⭐ VIP`** pill renders on the ticket tab label/tooltip, bottom status bar (`lbl_vip_badge`), and `ActiveTicketSidebar` header in both `TechPadMainWindow` and `DetachedTicketWindow`, clearing immediately when changed to a non-VIP.
+   - `SummaryFormatterDialog` (`Ctrl+Alt+M`) pre-fills editable `To:` and `CC:` `mailto:` fields from `resolve_summary_mailto_recipients(bundle)`.
 
 ### 4.2b Company Directory Page (`🏢`) & M365 Active-Ticket Auto-Preselect
 - **Bottom-Left `🏢` Button (`Company Directory`):** Placed immediately to the right of `🕰️` in both `TechPadMainWindow` (`📌`, `◫`, `🪟`, `🕰️`, `🏢`, `↗`) and `DetachedTicketWindow` (`📌`, `◫`, `🪟`, `🕰️`, `🏢`, `↩`). Toggles the full-page Cyber Neon `CompanyDirectoryPage` (4-tab workspace: `Overview`, `Environment`, `Notes`, and `Tickets` grouped into Active Tabs and Archived History, with `All` / `⭐ VIP` / `☁️ M365 Linked` filter chips, right-click row context menu, collapsible list below `750 px`, direct `Open M365 ⚡` launch, safe delete without removing tickets, and double-click navigation to Active Tabs or Archived History restore/split-view), restoring `editor.sync_document_width()` on return.

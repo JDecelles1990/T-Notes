@@ -15,6 +15,15 @@ CREATE TABLE IF NOT EXISTS scratchpads (
     status TEXT DEFAULT 'active' CHECK(status IN ('active', 'archived', 'deleted')),
     tab_order INTEGER DEFAULT 0,
     elapsed_seconds INTEGER DEFAULT 0,
+    main_contact_id INTEGER DEFAULT NULL,
+    main_contact_name TEXT NOT NULL DEFAULT '',
+    main_contact_email TEXT NOT NULL DEFAULT '',
+    main_contact_phone TEXT NOT NULL DEFAULT '',
+    creator_same_as_main INTEGER NOT NULL DEFAULT 0,
+    creator_contact_id INTEGER DEFAULT NULL,
+    creator_contact_name TEXT NOT NULL DEFAULT '',
+    creator_contact_email TEXT NOT NULL DEFAULT '',
+    creator_contact_phone TEXT NOT NULL DEFAULT '',
     archived_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -29,6 +38,8 @@ CREATE TABLE IF NOT EXISTS scratchpad_images (
     image_name TEXT NOT NULL,
     image_data BLOB NOT NULL,
     mime_type TEXT DEFAULT 'image/jpeg',
+    original_image_data BLOB DEFAULT NULL,
+    edit_state_json TEXT NOT NULL DEFAULT '',
     ocr_summary TEXT NOT NULL DEFAULT '',
     ocr_text TEXT NOT NULL DEFAULT '',
     ocr_model TEXT NOT NULL DEFAULT '',
@@ -100,6 +111,14 @@ CREATE TABLE IF NOT EXISTS custom_templates (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- User overrides for built-in ticket skeleton templates
+CREATE TABLE IF NOT EXISTS builtin_template_overrides (
+    builtin_key TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    content_html TEXT NOT NULL DEFAULT '',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Non-secret M365 customer tenant profiles (zero credentials/tokens)
 CREATE TABLE IF NOT EXISTS m365_directory_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -143,6 +162,23 @@ CREATE TABLE IF NOT EXISTS m365_administrators (
     FOREIGN KEY(company_id) REFERENCES m365_companies(company_id) ON DELETE CASCADE,
     UNIQUE(company_id, upn COLLATE NOCASE)
 );
+
+-- Multi-role contacts belonging to a company (non-secret)
+CREATE TABLE IF NOT EXISTS company_contacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id TEXT NOT NULL REFERENCES m365_companies(company_id) ON DELETE CASCADE,
+    full_name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    phone TEXT NOT NULL DEFAULT '',
+    job_title TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    roles_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_company_contacts_company_id
+ON company_contacts(company_id);
 
 -- 3-Axis Technical Troubleshooting Taxonomy
 CREATE TABLE IF NOT EXISTS taxonomy_nodes (
@@ -197,3 +233,34 @@ CREATE TABLE IF NOT EXISTS scratchpad_embeddings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_scratchpad_embeddings_model ON scratchpad_embeddings(model);
+
+-- Versioned M365 PowerShell scripting skill history (SKILL.md)
+CREATE TABLE IF NOT EXISTS m365_skill_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_number INTEGER NOT NULL UNIQUE,
+    content TEXT NOT NULL,
+    change_note TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL,
+    is_bundled_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_m365_skill_versions_num
+ON m365_skill_versions(version_number DESC);
+
+-- User-added contract-validated custom M365 PowerShell scripts
+CREATE TABLE IF NOT EXISTS m365_custom_scripts (
+    script_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    provider TEXT NOT NULL CHECK(provider IN ('graph', 'exo')),
+    target_type TEXT NOT NULL DEFAULT 'user',
+    description TEXT NOT NULL DEFAULT '',
+    relative_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_m365_custom_scripts_category
+ON m365_custom_scripts(category_id, display_name COLLATE NOCASE);

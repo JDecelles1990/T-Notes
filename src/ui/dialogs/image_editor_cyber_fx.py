@@ -166,43 +166,66 @@ def style_cyber_button(
     *,
     compact: bool = False,
     radius: int = 6,
+    theme_mode: str = "dark",
 ) -> None:
-    """Applies a colorful glossy Cyber Neon gradient stylesheet to a button."""
+    """Applies Refined Cyber Neon Aurora styling (calm glass at rest, vivid gradient on active/hover)."""
     spec = CYBER_BUTTON_THEMES.get(theme_key, CYBER_BUTTON_THEMES["cyan"])
+    is_light = str(theme_mode).strip().lower() == "light"
     cls = "QToolButton" if isinstance(button, QToolButton) else "QPushButton"
-    pad = "3px 4px" if compact else "5px 12px"
+    pad = "2px 4px" if compact else "5px 12px"
     font_size = "9pt" if compact else "9.5pt"
     button.setProperty("cyberTheme", theme_key)
+    button.setProperty("cyberCompact", bool(compact))
+    accent = spec["border"]
+    if is_light:
+        rest_bg = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:1 #f1f5f9)"
+        rest_border = "#cbd5e1"
+        rest_text = "#0f172a"
+        disabled_bg = "#f8fafc"
+        disabled_border = "#e2e8f0"
+        disabled_text = "#94a3b8"
+        checked_border = "#0f172a"
+        hover_text = "#ffffff"
+    else:
+        rest_bg = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1a2138, stop:1 #11162a)"
+        rest_border = "#2d3756"
+        rest_text = "#e2e8f0"
+        disabled_bg = "#121524"
+        disabled_border = "#232842"
+        disabled_text = "#64748b"
+        checked_border = "#ffffff"
+        hover_text = "#ffffff"
     button.setStyleSheet(
         f"""
         {cls} {{
-            background: {spec['bg']};
-            color: {spec['text']};
-            border: 1px solid {spec['border']};
+            background: {rest_bg};
+            color: {rest_text};
+            border: 1px solid {rest_border};
             border-radius: {radius}px;
             padding: {pad};
             font-size: {font_size};
-            font-weight: 700;
+            font-weight: 600;
         }}
         {cls}:hover {{
             background: {spec['hover']};
-            border: 1px solid #ffffff;
-            color: #ffffff;
+            border: 1px solid {accent};
+            color: {hover_text};
         }}
         {cls}:pressed {{
             background: {spec['checked']};
-            border: 1px solid #ffffff;
+            border: 1px solid {checked_border};
             color: #ffffff;
         }}
         {cls}:checked {{
             background: {spec['checked']};
-            border: 2px solid #ffffff;
+            border: 1.5px solid {checked_border};
             color: #ffffff;
+            font-weight: 700;
         }}
         {cls}:disabled {{
-            background: #17142b;
-            border: 1px solid #302850;
-            color: #6b6789;
+            background: {disabled_bg};
+            border: 1px solid {disabled_border};
+            color: {disabled_text};
         }}
         """
     )
@@ -319,6 +342,7 @@ class CyberNeonLine(QWidget):
         self._orientation = orientation
         self._phase_offset = float(phase_offset)
         self._thickness = max(2, int(thickness))
+        self._theme_mode = "dark"
         if orientation == Qt.Horizontal:
             self.setFixedHeight(self._thickness + 4)
         else:
@@ -326,6 +350,10 @@ class CyberNeonLine(QWidget):
             self.setMinimumHeight(20)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._clock.tick.connect(self._on_tick)
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        self.update()
 
     def _on_tick(self, _phase: float) -> None:
         try:
@@ -340,8 +368,9 @@ class CyberNeonLine(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        is_light = self._theme_mode == "light"
         if not self._clock.is_enabled:
-            slate = QColor("#334155")
+            slate = QColor("#cbd5e1") if is_light else QColor("#293452")
             if self._orientation == Qt.Horizontal:
                 cy = h / 2.0
                 painter.setPen(QPen(slate, 1.0))
@@ -353,39 +382,37 @@ class CyberNeonLine(QWidget):
             painter.end()
             return
         phase = (self._clock.phase + self._phase_offset) % 1.0
+        tm = self._theme_mode
+        alpha_core = 140 if is_light else 180
+        alpha_aura = 38 if is_light else 60
 
         if self._orientation == Qt.Horizontal:
             grad = QLinearGradient(0.0, 0.0, float(w), 0.0)
             for i in range(6):
                 t = i / 5.0
-                grad.setColorAt(t, sample_cyber_rainbow(phase + t * 0.75, 240))
+                grad.setColorAt(t, sample_cyber_rainbow(phase + t * 0.75, alpha_core, theme=tm))
             cy = h / 2.0
-            # Soft outer neon aura
             aura = QLinearGradient(0.0, 0.0, float(w), 0.0)
             for i in range(6):
                 t = i / 5.0
-                aura.setColorAt(t, sample_cyber_rainbow(phase + t * 0.75, 95))
-            painter.setPen(QPen(QBrush(aura), float(self._thickness + 3), Qt.SolidLine, Qt.RoundCap))
+                aura.setColorAt(t, sample_cyber_rainbow(phase + t * 0.75, alpha_aura, theme=tm))
+            painter.setPen(QPen(QBrush(aura), float(self._thickness + 2), Qt.SolidLine, Qt.RoundCap))
             painter.drawLine(QPointF(2.0, cy), QPointF(w - 2.0, cy))
-            # Vivid core
-            painter.setPen(QPen(QBrush(grad), float(self._thickness), Qt.SolidLine, Qt.RoundCap))
+            painter.setPen(QPen(QBrush(grad), float(max(1.2, self._thickness - 0.8)), Qt.SolidLine, Qt.RoundCap))
             painter.drawLine(QPointF(2.0, cy), QPointF(w - 2.0, cy))
-            # White-hot specular gleam
-            painter.setPen(QPen(QColor(255, 255, 255, 130), 1.0, Qt.SolidLine, Qt.RoundCap))
-            painter.drawLine(QPointF(4.0, cy - 0.5), QPointF(w - 4.0, cy - 0.5))
         else:
             grad = QLinearGradient(0.0, 0.0, 0.0, float(h))
             for i in range(5):
                 t = i / 4.0
-                grad.setColorAt(t, sample_cyber_rainbow(phase + t * 0.75, 235))
+                grad.setColorAt(t, sample_cyber_rainbow(phase + t * 0.75, alpha_core, theme=tm))
             cx = w / 2.0
             aura = QLinearGradient(0.0, 0.0, 0.0, float(h))
             for i in range(5):
                 t = i / 4.0
-                aura.setColorAt(t, sample_cyber_rainbow(phase + t * 0.75, 90))
-            painter.setPen(QPen(QBrush(aura), float(self._thickness + 2), Qt.SolidLine, Qt.RoundCap))
+                aura.setColorAt(t, sample_cyber_rainbow(phase + t * 0.75, alpha_aura, theme=tm))
+            painter.setPen(QPen(QBrush(aura), float(self._thickness + 1), Qt.SolidLine, Qt.RoundCap))
             painter.drawLine(QPointF(cx, 3.0), QPointF(cx, h - 3.0))
-            painter.setPen(QPen(QBrush(grad), float(max(1.5, self._thickness - 0.5)), Qt.SolidLine, Qt.RoundCap))
+            painter.setPen(QPen(QBrush(grad), float(max(1.0, self._thickness - 0.8)), Qt.SolidLine, Qt.RoundCap))
             painter.drawLine(QPointF(cx, 3.0), QPointF(cx, h - 3.0))
         painter.end()
 
@@ -396,79 +423,65 @@ def _paint_cyber_rainbow_frame(
     *,
     radius: float = 10.0,
     phase_offset: float = 0.0,
-    bg_top: str = "#130b2b",
-    bg_bottom: str = "#090617",
-    corner_ticks: bool = True,
+    bg_top: str = "#111629",
+    bg_bottom: str = "#0b0f1e",
+    corner_ticks: bool = False,
+    theme_mode: str = "dark",
 ) -> None:
-    """Shared painter rendering cyber-glass surface + rotating rainbow border + HUD ticks."""
-    rect = QRectF(widget.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+    """Shared painter rendering refined dark/light glass surface + subtle aurora border."""
+    rect = QRectF(widget.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
     if rect.width() <= 4 or rect.height() <= 4:
         return
 
+    is_light = str(theme_mode).strip().lower() == "light"
     painter = QPainter(widget)
     painter.setRenderHint(QPainter.Antialiasing, True)
 
     path = QPainterPath()
     path.addRoundedRect(rect, radius, radius)
 
-    # 1. Deep cyber-glass body gradient
     bg = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    bg.setColorAt(0.0, QColor(bg_top))
-    bg.setColorAt(0.55, QColor("#0d0924"))
-    bg.setColorAt(1.0, QColor(bg_bottom))
+    if is_light:
+        bg.setColorAt(0.0, QColor("#ffffff"))
+        bg.setColorAt(0.55, QColor("#f8fafc"))
+        bg.setColorAt(1.0, QColor("#f1f5f9"))
+    else:
+        bg.setColorAt(0.0, QColor(bg_top))
+        bg.setColorAt(0.55, QColor("#0e1324"))
+        bg.setColorAt(1.0, QColor(bg_bottom))
     painter.fillPath(path, QBrush(bg))
 
-    # 2. Subtle glossy top specular sheen
-    sheen_rect = QRectF(rect.left() + 1, rect.top() + 1, rect.width() - 2, min(26.0, rect.height() * 0.42))
-    sheen_path = QPainterPath()
-    sheen_path.addRoundedRect(sheen_rect, max(2.0, radius - 1), max(2.0, radius - 1))
-    sheen = QLinearGradient(sheen_rect.topLeft(), sheen_rect.bottomLeft())
-    sheen.setColorAt(0.0, QColor(255, 255, 255, 28))
-    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-    painter.fillPath(sheen_path, QBrush(sheen))
-
-    # 3. Animated rainbow perimeter glow + crisp border
     eff_phase = (phase + phase_offset) % 1.0
+    stops = LIGHT_IRIDESCENT_STOPS if is_light else CYBER_RAINBOW_STOPS
     grad = QConicalGradient(rect.center(), -eff_phase * 360.0)
-    n = len(CYBER_RAINBOW_STOPS)
-    for idx, hex_col in enumerate(CYBER_RAINBOW_STOPS):
+    n = len(stops)
+    for idx, hex_col in enumerate(stops):
         grad.setColorAt(idx / float(n), QColor(hex_col))
-    grad.setColorAt(1.0, QColor(CYBER_RAINBOW_STOPS[0]))
+    grad.setColorAt(1.0, QColor(stops[0]))
 
-    # Outer soft bloom stroke
-    painter.setPen(QPen(QBrush(grad), 4.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setOpacity(0.28)
+    painter.setPen(QPen(QBrush(grad), 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setOpacity(0.10 if is_light else 0.16)
     painter.drawPath(path)
 
-    # Crisp neon tube border
-    painter.setOpacity(0.95)
-    painter.setPen(QPen(QBrush(grad), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setOpacity(0.52 if is_light else 0.58)
+    painter.setPen(QPen(QBrush(grad), 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     painter.drawPath(path)
 
-    # 4. Futuristic HUD corner reticles
     if corner_ticks and rect.width() > 60 and rect.height() > 28:
-        tick = 8.0
-        c_cyan = sample_cyber_rainbow(eff_phase + 0.55, 230)
-        c_mag = sample_cyber_rainbow(eff_phase, 230)
-        painter.setPen(QPen(c_cyan, 2.0, Qt.SolidLine, Qt.RoundCap))
-        # Top-left & bottom-right
+        tick = 7.0
+        c_cyan = sample_cyber_rainbow(eff_phase + 0.55, 165, theme=theme_mode)
+        painter.setOpacity(0.7)
+        painter.setPen(QPen(c_cyan, 1.5, Qt.SolidLine, Qt.RoundCap))
         painter.drawLine(QPointF(rect.left() + 2, rect.top() + tick), QPointF(rect.left() + 2, rect.top() + 2))
         painter.drawLine(QPointF(rect.left() + 2, rect.top() + 2), QPointF(rect.left() + tick, rect.top() + 2))
         painter.drawLine(QPointF(rect.right() - tick, rect.bottom() - 2), QPointF(rect.right() - 2, rect.bottom() - 2))
         painter.drawLine(QPointF(rect.right() - 2, rect.bottom() - tick), QPointF(rect.right() - 2, rect.bottom() - 2))
 
-        painter.setPen(QPen(c_mag, 2.0, Qt.SolidLine, Qt.RoundCap))
-        # Top-right & bottom-left
-        painter.drawLine(QPointF(rect.right() - tick, rect.top() + 2), QPointF(rect.right() - 2, rect.top() + 2))
-        painter.drawLine(QPointF(rect.right() - 2, rect.top() + 2), QPointF(rect.right() - 2, rect.top() + tick))
-        painter.drawLine(QPointF(rect.left() + 2, rect.bottom() - tick), QPointF(rect.left() + 2, rect.bottom() - 2))
-        painter.drawLine(QPointF(rect.left() + 2, rect.bottom() - 2), QPointF(rect.left() + tick, rect.bottom() - 2))
-
     painter.end()
 
 
 class CyberRainbowBorderFrame(QFrame):
-    """Dark cyber-glass container framed with a rotating rainbow neon tube border."""
+    """Refined glass container framed with a subtle rotating aurora neon border."""
 
     def __init__(
         self,
@@ -476,7 +489,7 @@ class CyberRainbowBorderFrame(QFrame):
         *,
         radius: float = 10.0,
         phase_offset: float = 0.0,
-        corner_ticks: bool = True,
+        corner_ticks: bool = False,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -484,7 +497,12 @@ class CyberRainbowBorderFrame(QFrame):
         self._radius = float(radius)
         self._phase_offset = float(phase_offset)
         self._corner_ticks = corner_ticks
+        self._theme_mode = "dark"
         self._clock.tick.connect(self._on_tick)
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        self.update()
 
     def _on_tick(self, _phase: float) -> None:
         try:
@@ -494,15 +512,16 @@ class CyberRainbowBorderFrame(QFrame):
             pass
 
     def paintEvent(self, event: QPaintEvent) -> None:
+        is_light = self._theme_mode == "light"
         if not self._clock.is_enabled:
-            rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+            rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
             if rect.width() > 4 and rect.height() > 4:
                 painter = QPainter(self)
                 painter.setRenderHint(QPainter.Antialiasing, True)
                 path = QPainterPath()
                 path.addRoundedRect(rect, self._radius, self._radius)
-                painter.fillPath(path, QColor("#0d111e"))
-                painter.setPen(QPen(QColor("#334155"), 1.0))
+                painter.fillPath(path, QColor("#ffffff") if is_light else QColor("#0e1324"))
+                painter.setPen(QPen(QColor("#cbd5e1") if is_light else QColor("#293452"), 1.0))
                 painter.drawPath(path)
                 painter.end()
             return
@@ -512,6 +531,7 @@ class CyberRainbowBorderFrame(QFrame):
             radius=self._radius,
             phase_offset=self._phase_offset,
             corner_ticks=self._corner_ticks,
+            theme_mode=self._theme_mode,
         )
 
 
@@ -879,8 +899,13 @@ class _CyberNeonSplitterHandle(QSplitterHandle):
         super().__init__(orientation, parent)
         self._clock = clock
         self._hovered = False
+        self._theme_mode = "dark"
         self.setMouseTracking(True)
         self._clock.tick.connect(self._on_tick)
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        self.update()
 
     def _on_tick(self, _phase: float) -> None:
         try:
@@ -903,25 +928,28 @@ class _CyberNeonSplitterHandle(QSplitterHandle):
         w, h = self.width(), self.height()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor("#080518"))
+        is_light = self._theme_mode == "light"
+        painter.fillRect(self.rect(), QColor("#e2e8f0") if is_light else QColor("#0b0f1c"))
 
         phase = self._clock.phase
         grad = QLinearGradient(0.0, 0.0, 0.0, float(h))
         for i in range(6):
             t = i / 5.0
-            grad.setColorAt(t, sample_cyber_rainbow(phase + t * 0.85, 255 if self._hovered else 175))
+            grad.setColorAt(
+                t,
+                sample_cyber_rainbow(phase + t * 0.85, 210 if self._hovered else (95 if is_light else 120), theme=self._theme_mode),
+            )
 
         cx = w / 2.0
-        painter.setPen(QPen(QBrush(grad), 3.0 if self._hovered else 1.8, Qt.SolidLine, Qt.RoundCap))
+        painter.setPen(QPen(QBrush(grad), 2.5 if self._hovered else 1.4, Qt.SolidLine, Qt.RoundCap))
         painter.drawLine(QPointF(cx, 6.0), QPointF(cx, h - 6.0))
 
-        # Three glowing plasma grip dots at center
         cy = h / 2.0
         for dy in (-14.0, 0.0, 14.0):
-            dot_col = sample_cyber_rainbow(phase + (dy + 14.0) * 0.015, 240)
+            dot_col = sample_cyber_rainbow(phase + (dy + 14.0) * 0.015, 210 if not is_light else 170, theme=self._theme_mode)
             painter.setPen(Qt.NoPen)
             painter.setBrush(dot_col)
-            painter.drawEllipse(QPointF(cx, cy + dy), 2.2 if self._hovered else 1.6, 2.2 if self._hovered else 1.6)
+            painter.drawEllipse(QPointF(cx, cy + dy), 2.0 if self._hovered else 1.4, 2.0 if self._hovered else 1.4)
         painter.end()
 
 
@@ -931,10 +959,20 @@ class CyberNeonSplitter(QSplitter):
     def __init__(self, orientation: Qt.Orientation, clock: CyberNeonClock, parent: Optional[QWidget] = None) -> None:
         super().__init__(orientation, parent)
         self._clock = clock
+        self._theme_mode = "dark"
         self.setHandleWidth(6)
 
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        for i in range(self.count()):
+            h = self.handle(i)
+            if h is not None and hasattr(h, "set_theme_mode"):
+                h.set_theme_mode(self._theme_mode)
+
     def createHandle(self) -> QSplitterHandle:
-        return _CyberNeonSplitterHandle(self.orientation(), self, self._clock)
+        h = _CyberNeonSplitterHandle(self.orientation(), self, self._clock)
+        h.set_theme_mode(self._theme_mode)
+        return h
 
 
 class NeonRainbowEdgeBar(QWidget):
@@ -952,10 +990,15 @@ class NeonRainbowEdgeBar(QWidget):
         self._clock = clock
         self._thickness = max(2, int(thickness))
         self._phase_offset = float(phase_offset)
+        self._theme_mode = "dark"
         self.setObjectName("neonRainbowEdgeBar")
         self.setFixedHeight(self._thickness + 2)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._clock.tick.connect(self._on_tick)
+
+    def set_theme_mode(self, theme_mode: str) -> None:
+        self._theme_mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        self.update()
 
     def _on_tick(self, _phase: float) -> None:
         try:
@@ -970,8 +1013,12 @@ class NeonRainbowEdgeBar(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        is_light = self._theme_mode == "light"
         if not self._clock.is_enabled:
-            painter.fillRect(QRectF(0.0, float(max(0, h - self._thickness)), float(w), float(self._thickness)), QColor("#334155"))
+            painter.fillRect(
+                QRectF(0.0, float(max(0, h - self._thickness)), float(w), float(self._thickness)),
+                QColor("#cbd5e1") if is_light else QColor("#334155"),
+            )
             painter.end()
             return
         phase = self._clock.phase + self._phase_offset
@@ -982,8 +1029,8 @@ class NeonRainbowEdgeBar(QWidget):
         for i in range(steps + 1):
             t = i / float(steps)
             p = phase + t * 0.9
-            grad.setColorAt(t, sample_cyber_rainbow(p, 245))
-            glow_grad.setColorAt(t, sample_cyber_rainbow(p, 75))
+            grad.setColorAt(t, sample_cyber_rainbow(p, 215 if is_light else 245, theme=self._theme_mode))
+            glow_grad.setColorAt(t, sample_cyber_rainbow(p, 48 if is_light else 75, theme=self._theme_mode))
 
         glow_h = max(0, h - self._thickness)
         if glow_h > 0:

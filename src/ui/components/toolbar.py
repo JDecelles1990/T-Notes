@@ -21,6 +21,7 @@ from src.ui.components.cyber_popup_chrome import pick_cyber_color
 from src.ui.components.iridescent_glass_menu import IridescentGlassMenu
 from src.ui.components.stopwatch_widget import TicketStopwatchWidget
 from src.ui.components.table_grid_picker import TableGridPickerPopup
+from src.ui.components.template_menu import build_templates_menu
 
 
 class TechPadToolBar(QToolBar):
@@ -30,11 +31,13 @@ class TechPadToolBar(QToolBar):
     timestamp_requested = Signal()
     skeleton_selected = Signal(str)
     add_template_requested = Signal()   # Emits when '🔳 Add a new template' is clicked
+    edit_template_requested = Signal(object)  # Emits template ref dict when inline ✏️ is clicked
     copy_formatted_requested = Signal() # Emits when rich formatted copy requested
     export_note_requested = Signal()
     export_file_requested = Signal()     # Emits when 'Export Note' to file is clicked
     export_two_panes_requested = Signal()    # Emits when 'Export Active Notes (2 Pane Folders)' clicked
     export_all_active_requested = Signal()   # Emits when 'Export All Active Tickets (Both Panes)' clicked
+    export_all_zip_requested = Signal()      # Emits when 'Export All Notes (ZIP)...' clicked
     export_active_html_requested = Signal()  # Emits when 'Export Active Ticket (HTML)' clicked
     print_active_requested = Signal()        # Emits when 'Print Active Ticket (Ctrl+P)' clicked
     export_split_html_requested = Signal()   # Emits when 'Export Split View (HTML)' clicked
@@ -47,6 +50,7 @@ class TechPadToolBar(QToolBar):
     table_requested = Signal(int, int, bool)  # Emits (rows, cols, has_header)
     checklist_requested = Signal()      # Emits when checklist button clicked
     split_view_requested = Signal()     # Emits when split view toggle clicked
+    compare_split_requested = Signal()  # Emits when Compare Split Panes (⇄) toggle clicked
     mini_hud_requested = Signal()       # Emits when Always-on-Top Mini-HUD toggle clicked
     opacity_changed = Signal(int)       # Emits opacity value (60 to 100)
     history_requested = Signal()        # Emits when history button clicked
@@ -59,6 +63,7 @@ class TechPadToolBar(QToolBar):
     kaomoji_requested = Signal(bool)     # Emits alternate_mode flag (True on Shift+Click for opposite color mode)
     next_steps_requested = Signal(bool)  # Emits offline_only flag (True on Shift+Click)
     pii_scrubber_requested = Signal(bool) # Emits instant_copy flag (True on Shift+Click)
+    guideit_requested = Signal()         # Emits when 📖 GuideIT button clicked
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__("Formatting", parent)
@@ -67,7 +72,10 @@ class TechPadToolBar(QToolBar):
         self._current_editor = None
         self._is_compact: bool = False
         self._history_button_mode: str = "history"
+        self._opacity_title_bar = None
         self._table_picker_popup: Optional[TableGridPickerPopup] = None
+        self._last_custom_templates: Optional[list] = None
+        self._last_builtin_templates: Optional[list] = None
 
         # Row 2 Toolbar: Ticket Workflow, Stopwatch & System Tools
         self.secondary_toolbar = QToolBar("Workflow & Tools", parent)
@@ -81,26 +89,22 @@ class TechPadToolBar(QToolBar):
         """Binds toolbar formatting actions to the currently active editor."""
         self._current_editor = editor
 
-    def update_templates_menu(self, custom_templates: Optional[list] = None) -> None:
-        """Populates the Template dropdown menu with skeletons, custom templates, and the add action."""
-        menu = IridescentGlassMenu(parent=self.btn_skeleton)
-
-        for name in TICKET_SKELETONS.keys():
-            act = menu.addAction(name)
-            act.triggered.connect(lambda checked=False, n=name: self.skeleton_selected.emit(n))
-
-        if custom_templates:
-            menu.addSeparator()
-            for item in custom_templates:
-                title = item.get("title", "") if isinstance(item, dict) else str(item)
-                if title:
-                    act = menu.addAction(title)
-                    act.triggered.connect(lambda checked=False, t=title: self.skeleton_selected.emit(t))
-
-        menu.addSeparator()
-        act_add = menu.addAction("🔳 Add a new template")
-        act_add.triggered.connect(self.add_template_requested.emit)
-
+    def update_templates_menu(
+        self,
+        custom_templates: Optional[list] = None,
+        builtin_templates: Optional[list] = None,
+    ) -> None:
+        """Populates the Template dropdown menu with built-in skeletons, custom templates, Edit buttons, and previews."""
+        self._last_custom_templates = list(custom_templates) if custom_templates is not None else None
+        self._last_builtin_templates = list(builtin_templates) if builtin_templates is not None else None
+        menu = build_templates_menu(
+            self.btn_skeleton,
+            builtin_templates=builtin_templates,
+            custom_templates=custom_templates,
+            on_insert=self.skeleton_selected.emit,
+            on_edit=self.edit_template_requested.emit,
+            on_add_new=self.add_template_requested.emit,
+        )
         self.btn_skeleton.setMenu(menu)
 
     def _suppress_extension_buttons(self) -> None:
@@ -124,14 +128,14 @@ class TechPadToolBar(QToolBar):
         self.check_responsive_mode(self.width())
 
     def apply_theme(self, theme_mode: str) -> None:
-        """Updates opacity label and stopwatch styling for 'dark' or 'light' mode without altering layout sizes."""
-        from src.core.theme_tokens import get_theme_tokens
-
-        t = get_theme_tokens(theme_mode)
-        if hasattr(self, "lbl_opacity"):
-            self.lbl_opacity.setStyleSheet(f"color: {t.text_heading}; font-size: 11px; padding-right: 2px;")
+        """Updates stopwatch and template menu styling for 'dark' or 'light' mode."""
         if hasattr(self, "stopwatch") and self.stopwatch is not None and hasattr(self.stopwatch, "apply_theme"):
             self.stopwatch.apply_theme(theme_mode)
+        if hasattr(self, "btn_skeleton"):
+            self.update_templates_menu(
+                self._last_custom_templates,
+                builtin_templates=self._last_builtin_templates,
+            )
 
     def _setup_actions(self) -> None:
         # Standard formatting: Bold, Italic, Underline
@@ -173,6 +177,18 @@ class TechPadToolBar(QToolBar):
         self.act_code.setToolTip("Monospace Code Block (Ctrl+Alt+C)")
         self.act_code.setShortcut(QKeySequence("Ctrl+Alt+C"))
         self.act_code.triggered.connect(self._insert_or_toggle_code_block)
+
+        for _act in (
+            self.act_bold,
+            self.act_italic,
+            self.act_underline,
+            self.act_color,
+            self.act_highlight,
+            self.act_code,
+        ):
+            _w = self.widgetForAction(_act)
+            if _w is not None:
+                _w.setStyleSheet("padding: 2px 4px;")
 
         # Insert Rich Table Grid Picker Button (⊞ / Ctrl+Alt+Shift+T)
         self.btn_table = QToolButton(self)
@@ -225,6 +241,7 @@ class TechPadToolBar(QToolBar):
 
         self.btn_timestamp = QToolButton(self)
         self.btn_timestamp.setDefaultAction(self.act_timestamp)
+        self.btn_timestamp.setStyleSheet("font-size: 13px; padding: 2px 3px;")
         self.act_timestamp_btn = self.addWidget(self.btn_timestamp)
 
         # Media Action & Toolbar Button (Ctrl+Alt+I)
@@ -235,12 +252,14 @@ class TechPadToolBar(QToolBar):
 
         self.btn_image = QToolButton(self)
         self.btn_image.setDefaultAction(self.act_image)
+        self.btn_image.setStyleSheet("font-size: 13px; padding: 2px 3px;")
         self.act_image_btn = self.addWidget(self.btn_image)
 
         # Translate Highlighted Selection FR -> EN Button (🌐 / Ctrl+Alt+T)
         self.btn_translate = QToolButton(self)
         self.btn_translate.setText("🌐")
         self.btn_translate.setToolTip("Translate Selection (FR → EN) — Ctrl+Alt+T | Shift+Click to append below")
+        self.btn_translate.setStyleSheet("font-size: 13px; padding: 2px 3px;")
         self.btn_translate.clicked.connect(self._on_translate_clicked)
         self.act_translate_btn = self.addWidget(self.btn_translate)
 
@@ -248,6 +267,7 @@ class TechPadToolBar(QToolBar):
         self.btn_ocr = QToolButton(self)
         self.btn_ocr.setText("📷")
         self.btn_ocr.setToolTip("Screenshot OCR — Extract text & error codes from clipboard or tab image (Local AI)")
+        self.btn_ocr.setStyleSheet("font-size: 13px; padding: 2px 3px;")
         self.btn_ocr.clicked.connect(self.ocr_requested.emit)
         self.act_ocr_btn = self.addWidget(self.btn_ocr)
 
@@ -255,8 +275,18 @@ class TechPadToolBar(QToolBar):
         self.btn_print = QToolButton(self)
         self.btn_print.setText("🖨️")
         self.btn_print.setToolTip("Print Active Ticket / Print Preview (Ctrl+P)")
+        self.btn_print.setStyleSheet("font-size: 13px; padding: 2px 3px;")
         self.btn_print.clicked.connect(self.print_active_requested.emit)
         self.act_print_btn = self.addWidget(self.btn_print)
+
+        # Open in GuideIT Master Button (📖) — placed on Row 1 to keep Row 2 compact at 700–800 px
+        self.btn_guideit = QToolButton(self)
+        self.btn_guideit.setText("📖")
+        self.btn_guideit.setToolTip("Open in GuideIT Master")
+        self.btn_guideit.setAccessibleName("Open in GuideIT")
+        self.btn_guideit.setStyleSheet("font-size: 13px; padding: 2px 3px;")
+        self.btn_guideit.clicked.connect(self.guideit_requested.emit)
+        self.act_guideit_btn = self.addWidget(self.btn_guideit)
 
         # Responsive More Tools overflow menu button for compact viewports
         self.btn_more = QToolButton(self)
@@ -353,6 +383,13 @@ class TechPadToolBar(QToolBar):
         self.act_export_all_active.triggered.connect(self.export_all_active_requested.emit)
         copy_menu.addAction(self.act_export_all_active)
 
+        self.act_export_all_zip = QAction("📦 Export All Notes (ZIP)...", self.secondary_toolbar)
+        self.act_export_all_zip.setToolTip(
+            "Export all current and history notes (grouped by company in history/) with images into a ZIP archive"
+        )
+        self.act_export_all_zip.triggered.connect(self.export_all_zip_requested.emit)
+        copy_menu.addAction(self.act_export_all_zip)
+
         copy_menu.addSeparator()
 
         self.act_export_html = QAction("🌐 Export Active Ticket (HTML)...", self.secondary_toolbar)
@@ -428,43 +465,7 @@ class TechPadToolBar(QToolBar):
 
         self.secondary_toolbar.addSeparator()
 
-        # 4. Opacity Slider (60% to 100%) - positioned compactly without artificial expanding spacer
-        self.lbl_opacity = QLabel("👁️ 100%", self.secondary_toolbar)
-        self.lbl_opacity.setStyleSheet("color: #9cdcfe; font-size: 11px; padding-right: 2px;")
-        self.secondary_toolbar.addWidget(self.lbl_opacity)
-
-        self.slider_opacity = QSlider(Qt.Horizontal, self.secondary_toolbar)
-        self.slider_opacity.setRange(60, 100)
-        self.slider_opacity.setValue(100)
-        self.slider_opacity.setFixedWidth(64)
-        self.slider_opacity.setToolTip("Window Opacity (60% – 100%)")
-        self.slider_opacity.setStyleSheet("""
-            QSlider::groove:horizontal {
-                height: 4px;
-                background: #3c3c3c;
-                border-radius: 2px;
-            }
-            QSlider::sub-page:horizontal {
-                background: #007acc;
-                border-radius: 2px;
-            }
-            QSlider::handle:horizontal {
-                background: #ffffff;
-                width: 12px;
-                margin-top: -4px;
-                margin-bottom: -4px;
-                border-radius: 6px;
-            }
-            QSlider::handle:horizontal:hover {
-                background: #4fc1ff;
-            }
-        """)
-        self.slider_opacity.valueChanged.connect(self._on_opacity_changed)
-        self.secondary_toolbar.addWidget(self.slider_opacity)
-
-        self.secondary_toolbar.addSeparator()
-
-        # 5. Split View Toggle Button (◫ / Alt+Z)
+        # 4. Split View Toggle Button (◫ / Alt+Z)
         self.btn_split = QToolButton(self.secondary_toolbar)
         self.btn_split.setText("◫")
         self.btn_split.setToolTip("Toggle Split View (Alt+Z)")
@@ -473,6 +474,16 @@ class TechPadToolBar(QToolBar):
         self.btn_split.clicked.connect(self.split_view_requested.emit)
         self.secondary_toolbar.addWidget(self.btn_split)
         self.act_split = self.btn_split
+
+        # 5. Compare Split Panes Button (⇄ / Ctrl+Alt+Shift+D)
+        self.btn_compare_split = QToolButton(self.secondary_toolbar)
+        self.btn_compare_split.setText("⇄")
+        self.btn_compare_split.setAccessibleName("Compare Split Panes")
+        self.btn_compare_split.setToolTip("Compare Split Panes (Ctrl+Alt+Shift+D)")
+        self.btn_compare_split.setCheckable(True)
+        self.btn_compare_split.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+        self.btn_compare_split.clicked.connect(self.compare_split_requested.emit)
+        self.act_compare_split_btn = self.secondary_toolbar.addWidget(self.btn_compare_split)
 
         # 6. Always-on-Top Mini-HUD Toggle Button (📌 / Alt+T)
         self.btn_pin = QToolButton(self.secondary_toolbar)
@@ -497,7 +508,7 @@ class TechPadToolBar(QToolBar):
         self.btn_settings.setToolTip("Preferences & Settings (Ctrl+,)")
         self.btn_settings.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_settings.clicked.connect(self.settings_requested.emit)
-        self.secondary_toolbar.addWidget(self.btn_settings)
+        self.act_settings_btn = self.secondary_toolbar.addWidget(self.btn_settings)
 
         # 8. Quick Command Palette Button (🔍 / Ctrl+K)
         self.btn_palette = QToolButton(self.secondary_toolbar)
@@ -505,7 +516,7 @@ class TechPadToolBar(QToolBar):
         self.btn_palette.setToolTip("Quick Command Palette (Ctrl+K)")
         self.btn_palette.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_palette.clicked.connect(self.command_palette_requested.emit)
-        self.secondary_toolbar.addWidget(self.btn_palette)
+        self.act_palette_btn = self.secondary_toolbar.addWidget(self.btn_palette)
 
         # 9. Smart Tech Quick-Tools & Extractor Button (⚡ / Ctrl+Alt+Q)
         self.btn_quick_tools = QToolButton(self.secondary_toolbar)
@@ -513,7 +524,7 @@ class TechPadToolBar(QToolBar):
         self.btn_quick_tools.setToolTip("Tech Quick-Tools & Smart Extractor (Ctrl+Alt+Q)")
         self.btn_quick_tools.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_quick_tools.clicked.connect(self.quick_tools_requested.emit)
-        self.secondary_toolbar.addWidget(self.btn_quick_tools)
+        self.act_quick_tools_btn = self.secondary_toolbar.addWidget(self.btn_quick_tools)
 
         # 10. Colorized Kaomoji Line Button (🎭 / Ctrl+Enter | Shift+Click for alternate color mode)
         self.btn_kaomoji = QToolButton(self.secondary_toolbar)
@@ -523,7 +534,7 @@ class TechPadToolBar(QToolBar):
         )
         self.btn_kaomoji.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_kaomoji.clicked.connect(self._on_kaomoji_clicked)
-        self.secondary_toolbar.addWidget(self.btn_kaomoji)
+        self.act_kaomoji_btn = self.secondary_toolbar.addWidget(self.btn_kaomoji)
 
         # 11. Adaptive Next-Step Checklist Generator Button (☑️ / Ctrl+Alt+Shift+L)
         self.btn_next_steps = QToolButton(self.secondary_toolbar)
@@ -533,7 +544,7 @@ class TechPadToolBar(QToolBar):
         )
         self.btn_next_steps.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_next_steps.clicked.connect(self._on_next_steps_clicked)
-        self.secondary_toolbar.addWidget(self.btn_next_steps)
+        self.act_next_steps_btn = self.secondary_toolbar.addWidget(self.btn_next_steps)
 
         # 12. PII Scrubber & Clean KB Exporter Button (🛡️ / Ctrl+Alt+P)
         self.btn_pii_scrubber = QToolButton(self.secondary_toolbar)
@@ -543,7 +554,41 @@ class TechPadToolBar(QToolBar):
         )
         self.btn_pii_scrubber.setStyleSheet("font-size: 14px; padding: 2px 3px;")
         self.btn_pii_scrubber.clicked.connect(self._on_pii_scrubber_clicked)
-        self.secondary_toolbar.addWidget(self.btn_pii_scrubber)
+        self.act_pii_scrubber_btn = self.secondary_toolbar.addWidget(self.btn_pii_scrubber)
+
+        # Row 2 Responsive Overflow Menu (⋯) shown only when viewport cannot fit all tail tools
+        self.btn_row2_more = QToolButton(self.secondary_toolbar)
+        self.btn_row2_more.setText("⋯")
+        self.btn_row2_more.setObjectName("btnRow2More")
+        self.btn_row2_more.setToolTip("More Workflow Tools")
+        self.btn_row2_more.setPopupMode(QToolButton.InstantPopup)
+        self.btn_row2_more.setStyleSheet("font-size: 13px; padding: 2px 4px;")
+        self.menu_row2_more = IridescentGlassMenu(parent=self.btn_row2_more)
+
+        self.act_row2_settings = self.menu_row2_more.addAction("⚙️ Preferences & Settings (Ctrl+,)")
+        self.act_row2_settings.triggered.connect(self.settings_requested.emit)
+        self.act_row2_palette = self.menu_row2_more.addAction("🔍 Quick Command Palette (Ctrl+K)")
+        self.act_row2_palette.triggered.connect(self.command_palette_requested.emit)
+        self.act_row2_quick_tools = self.menu_row2_more.addAction("⚡ Tech Quick-Tools (Ctrl+Alt+Q)")
+        self.act_row2_quick_tools.triggered.connect(self.quick_tools_requested.emit)
+        self.act_row2_kaomoji = self.menu_row2_more.addAction("🎭 Insert Colorized Kaomoji (Ctrl+Enter)")
+        self.act_row2_kaomoji.triggered.connect(self._on_kaomoji_clicked)
+        self.act_row2_next_steps = self.menu_row2_more.addAction("☑️ Suggest Next Checklist Steps (Ctrl+Alt+Shift+L)")
+        self.act_row2_next_steps.triggered.connect(self._on_next_steps_clicked)
+        self.act_row2_pii_scrubber = self.menu_row2_more.addAction("🛡️ Scrub PII & Copy Clean KB Note (Ctrl+Alt+P)")
+        self.act_row2_pii_scrubber.triggered.connect(self._on_pii_scrubber_clicked)
+
+        self._row2_overflow_pairs = [
+            (self.act_pii_scrubber_btn, self.act_row2_pii_scrubber),
+            (self.act_next_steps_btn, self.act_row2_next_steps),
+            (self.act_kaomoji_btn, self.act_row2_kaomoji),
+            (self.act_quick_tools_btn, self.act_row2_quick_tools),
+            (self.act_palette_btn, self.act_row2_palette),
+            (self.act_settings_btn, self.act_row2_settings),
+        ]
+        self.btn_row2_more.setMenu(self.menu_row2_more)
+        self.act_row2_more = self.secondary_toolbar.addWidget(self.btn_row2_more)
+        self.act_row2_more.setVisible(False)
 
     @property
     def is_compact(self) -> bool:
@@ -572,38 +617,89 @@ class TechPadToolBar(QToolBar):
 
         # Row 2: Compact controls sizing
         if compact:
-            if hasattr(self, "btn_table"):
-                self.btn_table.setStyleSheet("font-size: 12px; padding: 2px 2px;")
+            for row1_btn in (
+                getattr(self, "btn_table", None),
+                getattr(self, "btn_timestamp", None),
+                getattr(self, "btn_image", None),
+                getattr(self, "btn_translate", None),
+                getattr(self, "btn_ocr", None),
+                getattr(self, "btn_print", None),
+                getattr(self, "btn_guideit", None),
+            ):
+                if row1_btn is not None:
+                    row1_btn.setStyleSheet("font-size: 12px; padding: 2px 2px;")
             self.btn_copy_note.setText("📋 Copy")
             self.btn_skeleton.setText("Template")
-            self.slider_opacity.setFixedWidth(40)
-            self.lbl_opacity.setText(f"{self.slider_opacity.value()}%")
+            title_bar = self._resolve_opacity_title_bar()
+            if title_bar is not None and hasattr(title_bar, "set_compact_opacity"):
+                title_bar.set_compact_opacity(True)
             for btn in (
                 self.btn_split,
+                self.btn_compare_split,
                 self.btn_pin,
                 self.btn_history,
                 self.btn_settings,
                 self.btn_palette,
                 self.btn_quick_tools,
                 self.btn_kaomoji,
+                self.btn_next_steps,
+                self.btn_pii_scrubber,
             ):
                 btn.setStyleSheet("font-size: 12px; padding: 2px 2px;")
 
         else:
             if hasattr(self, "btn_table"):
                 self.btn_table.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+            for row1_btn in (
+                getattr(self, "btn_timestamp", None),
+                getattr(self, "btn_image", None),
+                getattr(self, "btn_translate", None),
+                getattr(self, "btn_ocr", None),
+                getattr(self, "btn_print", None),
+                getattr(self, "btn_guideit", None),
+            ):
+                if row1_btn is not None:
+                    row1_btn.setStyleSheet("font-size: 13px; padding: 2px 3px;")
             self.btn_copy_note.setText("📋 Copy Note")
             self.btn_skeleton.setText("📋 Template")
-            self.slider_opacity.setFixedWidth(64)
-            self.lbl_opacity.setText(f"👁️ {self.slider_opacity.value()}%")
+            title_bar = self._resolve_opacity_title_bar()
+            if title_bar is not None and hasattr(title_bar, "set_compact_opacity"):
+                title_bar.set_compact_opacity(False)
             self.btn_split.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+            self.btn_compare_split.setStyleSheet("font-size: 14px; padding: 2px 3px;")
             self.btn_pin.setStyleSheet("font-size: 13px; padding: 2px 3px;")
             self.btn_history.setStyleSheet("font-size: 14px; padding: 2px 3px;")
             self.btn_settings.setStyleSheet("font-size: 14px; padding: 2px 3px;")
             self.btn_palette.setStyleSheet("font-size: 14px; padding: 2px 3px;")
             self.btn_quick_tools.setStyleSheet("font-size: 14px; padding: 2px 3px;")
             self.btn_kaomoji.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+            self.btn_next_steps.setStyleSheet("font-size: 14px; padding: 2px 3px;")
+            self.btn_pii_scrubber.setStyleSheet("font-size: 14px; padding: 2px 3px;")
 
+        self._update_row2_overflow(self.secondary_toolbar.width() or self.width())
+
+    def _update_row2_overflow(self, available_width: int) -> None:
+        """Folds overflowing Row 2 tail buttons into the ⋯ menu without altering Row 1 compact state."""
+        pairs = getattr(self, "_row2_overflow_pairs", None)
+        if not pairs or not hasattr(self, "act_row2_more"):
+            return
+
+        for btn_act, menu_act in pairs:
+            btn_act.setVisible(True)
+            menu_act.setVisible(False)
+        self.act_row2_more.setVisible(False)
+
+        if available_width <= 0:
+            return
+        if self.secondary_toolbar.sizeHint().width() <= available_width:
+            return
+
+        self.act_row2_more.setVisible(True)
+        for btn_act, menu_act in pairs:
+            btn_act.setVisible(False)
+            menu_act.setVisible(True)
+            if self.secondary_toolbar.sizeHint().width() <= available_width:
+                break
 
     def check_responsive_mode(self, available_width: int) -> None:
         """Applies responsive compact mode using actual measured width with hysteresis."""
@@ -611,14 +707,53 @@ class TechPadToolBar(QToolBar):
             self.set_compact_mode(True)
         elif available_width >= 800 and self.is_compact:
             self.set_compact_mode(False)
+        self._update_row2_overflow(available_width)
+
+    def bind_opacity_title_bar(self, title_bar) -> None:
+        """Links opacity controls hosted in CustomTitleBar and forwards opacity_changed."""
+        if self._opacity_title_bar is title_bar:
+            return
+        if self._opacity_title_bar is not None:
+            try:
+                self._opacity_title_bar.opacity_changed.disconnect(self.opacity_changed.emit)
+            except (RuntimeError, TypeError):
+                pass
+        self._opacity_title_bar = title_bar
+        if title_bar is not None and hasattr(title_bar, "opacity_changed"):
+            title_bar.opacity_changed.connect(self.opacity_changed.emit)
+
+    def _resolve_opacity_title_bar(self):
+        if self._opacity_title_bar is not None:
+            return self._opacity_title_bar
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "title_bar"):
+            return parent.title_bar
+        return None
+
+    @property
+    def slider_opacity(self):
+        tb = self._resolve_opacity_title_bar()
+        return getattr(tb, "slider_opacity", None) if tb is not None else None
+
+    @property
+    def lbl_opacity(self):
+        tb = self._resolve_opacity_title_bar()
+        return getattr(tb, "lbl_opacity", None) if tb is not None else None
+
+    def set_compare_split_visible(self, visible: bool) -> None:
+        """Shows or hides the Row 2 Compare Split Panes (⇄) toolbar button cleanly."""
+        flag = bool(visible)
+        if hasattr(self, "act_compare_split_btn"):
+            self.act_compare_split_btn.setVisible(flag)
+        if hasattr(self, "btn_compare_split"):
+            self.btn_compare_split.setVisible(flag)
+        self._update_row2_overflow(self.secondary_toolbar.width() or self.width())
 
     def set_opacity_value(self, val: int) -> None:
-        """Sets the slider value without emitting signals."""
-        self.slider_opacity.blockSignals(True)
-        self.slider_opacity.setValue(val)
-        prefix = "" if self.is_compact else "👁️ "
-        self.lbl_opacity.setText(f"{prefix}{val}%")
-        self.slider_opacity.blockSignals(False)
+        """Sets the title bar opacity slider value without emitting signals."""
+        tb = self._resolve_opacity_title_bar()
+        if tb is not None and hasattr(tb, "set_opacity_value"):
+            tb.set_opacity_value(val)
 
     @property
     def btn_m365(self):
@@ -701,8 +836,9 @@ class TechPadToolBar(QToolBar):
         self.pii_scrubber_requested.emit(instant_copy)
 
     def _on_opacity_changed(self, value: int) -> None:
-        prefix = "" if self.is_compact else "👁️ "
-        self.lbl_opacity.setText(f"{prefix}{value}%")
+        tb = self._resolve_opacity_title_bar()
+        if tb is not None and hasattr(tb, "set_opacity_value"):
+            tb.set_opacity_value(value)
         self.opacity_changed.emit(value)
 
     @staticmethod

@@ -698,7 +698,7 @@ def test_step1_taxonomy_faceted_filtering_and_bilingual_suggestions(tmp_path):
             title="Boîte partagée Outlook lente / courriel ne part pas",
             body="Reconstruit le fichier OST et vidé le cache.",
         )
-        assert fr_sug["domain"][0]["slug"] == "domain.m365.exchange"
+        assert fr_sug["domain"][0]["slug"] == "02_M365_Email_Collab::outlook-exchange-mail-flow"
         assert fr_sug["symptom"][0]["slug"] == "symptom.mail_flow_sync"
         assert fr_sug["resolution"][0]["slug"] == "resolution.profile_cache_rebuild"
 
@@ -706,7 +706,7 @@ def test_step1_taxonomy_faceted_filtering_and_bilingual_suggestions(tmp_path):
             title="Imprimante ne répond pas — spouleur bloqué",
             body="Redémarré service spooler et réinstallé pilote.",
         )
-        assert print_sug["domain"][0]["slug"] == "domain.hardware.printers_peripherals"
+        assert print_sug["domain"][0]["slug"] == "05_Printers_Devices::printers-spooler-scan-to-email"
         assert print_sug["resolution"][0]["slug"] == "resolution.service_driver_restart"
 
         # 3. Assign multi-axis taxonomy & filter search_history across domain + symptom & parent domain
@@ -788,13 +788,13 @@ def test_step2_taxonomy_filters_delegate_badges_and_preview_header(qapp, tmp_pat
     try:
         page.refresh_and_focus()
         assert page.results_list.count() == 2
-        assert page.domain_combo.findData("domain.m365.exchange") > 0
-        assert page.domain_combo.findData("domain.m365") > 0
+        assert page.domain_combo.findData("02_M365_Email_Collab::outlook-exchange-mail-flow") > 0
+        assert page.domain_combo.findData("02_M365_Email_Collab") > 0
         assert page.symptom_combo.findData("symptom.mail_flow_sync") > 0
         assert page.resolution_combo.findData("resolution.profile_cache_rebuild") > 0
 
-        # Filter by parent domain slug -> matches child leaf domain.m365.exchange
-        page.domain_combo.setCurrentIndex(page.domain_combo.findData("domain.m365"))
+        # Filter by canonical parent domain slug -> matches legacy domain.m365.exchange ticket via alias
+        page.domain_combo.setCurrentIndex(page.domain_combo.findData("02_M365_Email_Collab"))
         qapp.processEvents()
         assert page.results_list.count() == 1
         assert page.count_label.text() == "1 match"
@@ -1037,10 +1037,10 @@ def test_step3_archive_taxonomy_dialog_en_and_fr_autosuggest_provenance_and_filt
     )
     try:
         en_assignments = {a["slug"]: a["source"] for a in en_dlg.pill_selector.selected_assignments()}
-        assert en_assignments.get("domain.m365.exchange") == "auto"
+        assert en_assignments.get("02_M365_Email_Collab::outlook-exchange-mail-flow") == "auto"
         assert en_assignments.get("symptom.mail_flow_sync") == "auto"
         assert en_assignments.get("resolution.profile_cache_rebuild") == "auto"
-        exch_btn = en_dlg.pill_selector.pill_buttons["domain.m365.exchange"]
+        exch_btn = en_dlg.pill_selector.pill_buttons["02_M365_Email_Collab::outlook-exchange-mail-flow"]
         assert exch_btn.property("pillState") == "auto"
         assert "✦" in exch_btn.text()
         assert "Auto-suggested" in exch_btn.toolTip()
@@ -1058,7 +1058,7 @@ def test_step3_archive_taxonomy_dialog_en_and_fr_autosuggest_provenance_and_filt
     )
     try:
         fr_assignments = {a["slug"]: a["source"] for a in fr_dlg.pill_selector.selected_assignments()}
-        assert fr_assignments.get("domain.hardware.printers_peripherals") == "auto"
+        assert fr_assignments.get("05_Printers_Devices::printers-spooler-scan-to-email") == "auto"
         assert fr_assignments.get("symptom.hardware_print") == "auto"
         assert fr_assignments.get("resolution.service_driver_restart") == "auto"
 
@@ -1079,7 +1079,7 @@ def test_step3_archive_taxonomy_dialog_en_and_fr_autosuggest_provenance_and_filt
         # Simulate user pressing Enter on Archive Ticket button
         fr_dlg._on_archive_with_tags()
         mixed = {a["slug"]: a["source"] for a in fr_dlg.selected_assignments()}
-        assert mixed["domain.hardware.printers_peripherals"] == "auto"
+        assert mixed["05_Printers_Devices::printers-spooler-scan-to-email"] == "auto"
         assert mixed["symptom.hardware_print"] == "manual"
         assert mixed["resolution.escalated_vendor"] == "manual"
     finally:
@@ -1115,14 +1115,14 @@ def test_step3_archive_taxonomy_dialog_en_and_fr_autosuggest_provenance_and_filt
         saved_ticket = sp_svc.get_ticket(sid)
         assert saved_ticket["status"] == "archived"
         saved_tax = {row["slug"]: row["source"] for row in get_ticket_taxonomy(conn, sid)}
-        assert saved_tax["domain.m365.exchange"] == "auto"
+        assert saved_tax["02_M365_Email_Collab::outlook-exchange-mail-flow"] == "auto"
         assert saved_tax["resolution.permissions_updated"] == "manual"
 
         # Immediately searchable via Step 2 taxonomy filter dropdowns in HistorySearchPage
         win.bottom_history_btn.click()
         qapp.processEvents()
         page = win.history_search_page
-        dom_idx = page.domain_combo.findData("domain.m365.exchange")
+        dom_idx = page.domain_combo.findData("02_M365_Email_Collab::outlook-exchange-mail-flow")
         assert dom_idx > 0
         page.domain_combo.setCurrentIndex(dom_idx)
         qapp.processEvents()
@@ -1204,7 +1204,7 @@ def test_step3_archive_without_tags_cancel_escape_and_bulk_archive(qapp, tmp_pat
         qapp.processEvents()
         assert sp_svc.get_ticket(sid1)["status"] == "archived"
         auto_tax = get_ticket_taxonomy(conn, sid1)
-        assert any(row["slug"] == "domain.m365.exchange" and row["source"] == "auto" for row in auto_tax)
+        assert any(row["slug"] == "02_M365_Email_Collab::outlook-exchange-mail-flow" and row["source"] == "auto" for row in auto_tax)
     finally:
         win.quit_application()
         QApplication.instance().removeEventFilter(win)
@@ -1284,19 +1284,19 @@ def test_step3_retroactive_edit_tags_in_history_search_page(qapp, tmp_path):
 
         # Verify SQLite provenance persisted
         saved_tax = {row["slug"]: row["source"] for row in get_ticket_taxonomy(conn, target_id)}
-        assert saved_tax["domain.hardware.printers_peripherals"] == "auto"
+        assert saved_tax["05_Printers_Devices::printers-spooler-scan-to-email"] == "auto"
         assert saved_tax["resolution.service_driver_restart"] == "auto"
         assert saved_tax["symptom.connectivity"] == "manual"
 
         # Verify right-pane header, left-pane card badges, current row, and scroll position all updated/preserved
-        assert "Hardware › Printers / Peripherals" in page.meta_label.text()
+        assert "Printers, Spooler &amp; Scan-to-Email" in page.meta_label.text() or "Printers, Spooler & Scan-to-Email" in page.meta_label.text()
         assert "Connectivity" in page.meta_label.text()
         delegate = page.results_list.itemDelegate()
         res = page.results_list.item(target_row).data(Qt.ItemDataRole.UserRole + 1)
         opt = QStyleOptionViewItem()
         opt.rect.setWidth(360)
         card_html = delegate._build_document(opt, res).toHtml()
-        assert "Hardware › Printers / Peripherals" in card_html
+        assert "Printers, Spooler" in card_html
         assert page.results_list.currentRow() == target_row
         assert page.results_list.verticalScrollBar().value() == saved_scroll
     finally:

@@ -101,3 +101,53 @@ class TemplateRepository:
             )
             return cursor.rowcount > 0
 
+    def upsert_builtin_override(self, builtin_key: str, title: str, content_html: str) -> None:
+        """Creates or updates a user override for a built-in ticket skeleton template."""
+        conn = self.db.get_connection()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO builtin_template_overrides (builtin_key, title, content_html, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(builtin_key) DO UPDATE SET
+                    title = excluded.title,
+                    content_html = excluded.content_html,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (builtin_key.strip(), title.strip(), content_html),
+            )
+
+    def get_builtin_override(self, builtin_key: str) -> Optional[Dict[str, Any]]:
+        """Retrieves a single built-in template override by canonical key."""
+        conn = self.db.get_connection()
+        row = conn.execute(
+            """
+            SELECT builtin_key, title, content_html, updated_at
+            FROM builtin_template_overrides
+            WHERE builtin_key = ?
+            """,
+            (builtin_key.strip(),),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_all_builtin_overrides(self) -> Dict[str, Dict[str, Any]]:
+        """Returns all built-in template overrides keyed by builtin_key."""
+        conn = self.db.get_connection()
+        rows = conn.execute(
+            """
+            SELECT builtin_key, title, content_html, updated_at
+            FROM builtin_template_overrides
+            """
+        ).fetchall()
+        return {str(row["builtin_key"]): dict(row) for row in rows}
+
+    def delete_builtin_override(self, builtin_key: str) -> bool:
+        """Deletes a built-in template override by canonical key, restoring its default."""
+        conn = self.db.get_connection()
+        with conn:
+            cursor = conn.execute(
+                "DELETE FROM builtin_template_overrides WHERE builtin_key = ?",
+                (builtin_key.strip(),),
+            )
+            return cursor.rowcount > 0
+

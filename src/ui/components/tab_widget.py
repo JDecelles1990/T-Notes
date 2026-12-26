@@ -532,6 +532,9 @@ class TechPadTabWidget(QTabWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._tab_checklist_progress: dict[int, tuple[int, int]] = {}
+        self._tab_vip_flags: dict[int, bool] = {}
+        self._tab_tag_labels: dict[int, list[str]] = {}
+        self._tab_contact_lines: dict[int, list[str]] = {}
         self._tab_colors: dict[int, str] = {}
         self._neon_scrollbars_enabled: bool = False
 
@@ -726,12 +729,14 @@ class TechPadTabWidget(QTabWidget):
         title: str = "",
         elapsed_seconds: int = 0,
         checklist_progress: Optional[tuple[int, int]] = None,
+        is_vip_requester: bool = False,
     ) -> str:
-        """Formats the title displayed on the tab header (e.g. '#4092 (14m) ☑️2/5 — ACME')."""
+        """Formats the title displayed on the tab header (e.g. '#4092 ⭐ VIP (14m) ☑️2/5 — ACME')."""
         t_num = ticket_number.strip() if ticket_number else "New"
         if not t_num.startswith("#") and not t_num.upper().startswith("INC") and not t_num.upper().startswith("REQ") and not t_num.upper().startswith("T-"):
             t_num = f"#{t_num}"
 
+        vip_tag = " ⭐ VIP" if is_vip_requester else ""
         time_tag = f" ({elapsed_seconds // 60}m)" if elapsed_seconds > 0 else ""
 
         progress_tag = ""
@@ -742,7 +747,7 @@ class TechPadTabWidget(QTabWidget):
             else:
                 progress_tag = f" ☑️{completed}/{total}"
 
-        t_display = f"{t_num}{time_tag}{progress_tag}"
+        t_display = f"{t_num}{vip_tag}{time_tag}{progress_tag}"
 
         secondary = client_name.strip() or title.strip()
         if secondary:
@@ -772,7 +777,47 @@ class TechPadTabWidget(QTabWidget):
                 vertical_policy=Qt.ScrollBarAsNeeded,
             )
 
-    def insert_ticket_tab(self, index: int, ticket: dict, editor: TechPadEditor) -> int:
+    def _build_tab_tooltip(
+        self,
+        ticket_number: str,
+        client_name: str,
+        title: str,
+        *,
+        vip_flag: bool,
+        checklist_progress: Optional[tuple[int, int]],
+        elapsed_seconds: int,
+        contact_lines: list[str],
+        tag_labels: list[str],
+    ) -> str:
+        """Builds the rich multi-line tooltip for a ticket tab."""
+        lines = [
+            f"Ticket: {ticket_number}",
+            f"Client: {client_name or 'N/A'}",
+            f"Title: {title or 'N/A'}",
+        ]
+        if vip_flag:
+            lines.append("Requester: ⭐ VIP")
+        if checklist_progress and checklist_progress[1] > 0:
+            pct = int(round((checklist_progress[0] / checklist_progress[1]) * 100))
+            lines.append(f"Tasks: {checklist_progress[0]}/{checklist_progress[1]} completed ({pct}%)")
+        if elapsed_seconds > 0:
+            lines.append(f"Troubleshooting Time: {elapsed_seconds // 60}m")
+        if contact_lines:
+            lines.extend(contact_lines)
+        if tag_labels:
+            lines.append(f"Tags: {' · '.join(tag_labels)}")
+        return "\n".join(lines)
+
+    def insert_ticket_tab(
+        self,
+        index: int,
+        ticket: dict,
+        editor: TechPadEditor,
+        *,
+        is_vip_requester: Optional[bool] = None,
+        tag_labels: Optional[list[str] | tuple[str, ...]] = None,
+        contact_lines: Optional[list[str] | tuple[str, ...]] = None,
+    ) -> int:
         """Inserts a tab at a specific index and binds ticket metadata."""
         if getattr(self, "_neon_scrollbars_enabled", False):
             self._apply_neon_scrollbars_to_editor(editor)
@@ -780,6 +825,28 @@ class TechPadTabWidget(QTabWidget):
         sp_id = ticket.get("id")
         if sp_id is not None and sp_id not in self._tab_colors:
             self._tab_colors[sp_id] = TAB_COLOR_PALETTE[(sp_id - 1) % len(TAB_COLOR_PALETTE)]
+
+        vip_flag = bool(
+            is_vip_requester
+            if is_vip_requester is not None
+            else ticket.get("is_vip_requester", False)
+        )
+        if sp_id is not None:
+            self._tab_vip_flags[sp_id] = vip_flag
+            if tag_labels is not None:
+                self._tab_tag_labels[sp_id] = [str(lbl).strip() for lbl in tag_labels if str(lbl).strip()]
+            if contact_lines is not None:
+                self._tab_contact_lines[sp_id] = [str(ln) for ln in contact_lines if str(ln).strip()]
+        resolved_tags = (
+            [str(lbl).strip() for lbl in tag_labels if str(lbl).strip()]
+            if tag_labels is not None
+            else (self._tab_tag_labels.get(sp_id, []) if sp_id is not None else [])
+        )
+        resolved_contacts = (
+            [str(ln) for ln in contact_lines if str(ln).strip()]
+            if contact_lines is not None
+            else (self._tab_contact_lines.get(sp_id, []) if sp_id is not None else [])
+        )
 
         checklist_progress = None
         if editor:
@@ -795,23 +862,42 @@ class TechPadTabWidget(QTabWidget):
             ticket.get("title", ""),
             elapsed_seconds=elapsed,
             checklist_progress=checklist_progress,
+            is_vip_requester=vip_flag,
         )
         idx = self.insertTab(index, editor, title)
         editor.setProperty("scratchpad_id", sp_id)
 
-        # Rich tooltip
-        tooltip = f"Ticket: {ticket.get('ticket_number')}\nClient: {ticket.get('client_name') or 'N/A'}\nTitle: {ticket.get('title') or 'N/A'}"
-        if checklist_progress and checklist_progress[1] > 0:
-            pct = int(round((checklist_progress[0] / checklist_progress[1]) * 100))
-            tooltip += f"\nTasks: {checklist_progress[0]}/{checklist_progress[1]} completed ({pct}%)"
-        if elapsed > 0:
-            tooltip += f"\nTroubleshooting Time: {elapsed // 60}m"
+        tooltip = self._build_tab_tooltip(
+            ticket.get("ticket_number", ""),
+            ticket.get("client_name", ""),
+            ticket.get("title", ""),
+            vip_flag=vip_flag,
+            checklist_progress=checklist_progress,
+            elapsed_seconds=elapsed,
+            contact_lines=resolved_contacts,
+            tag_labels=resolved_tags,
+        )
         self.setTabToolTip(idx, tooltip)
         return idx
 
-    def add_ticket_tab(self, ticket: dict, editor: TechPadEditor) -> int:
+    def add_ticket_tab(
+        self,
+        ticket: dict,
+        editor: TechPadEditor,
+        *,
+        is_vip_requester: Optional[bool] = None,
+        tag_labels: Optional[list[str] | tuple[str, ...]] = None,
+        contact_lines: Optional[list[str] | tuple[str, ...]] = None,
+    ) -> int:
         """Adds a new tab at the end and binds ticket metadata."""
-        return self.insert_ticket_tab(self.count(), ticket, editor)
+        return self.insert_ticket_tab(
+            self.count(),
+            ticket,
+            editor,
+            is_vip_requester=is_vip_requester,
+            tag_labels=tag_labels,
+            contact_lines=contact_lines,
+        )
 
     def update_tab_title(
         self,
@@ -821,8 +907,11 @@ class TechPadTabWidget(QTabWidget):
         title: str = "",
         elapsed_seconds: int = 0,
         checklist_progress: Optional[tuple[int, int]] = None,
+        is_vip_requester: Optional[bool] = None,
+        tag_labels: Optional[list[str] | tuple[str, ...]] = None,
+        contact_lines: Optional[list[str] | tuple[str, ...]] = None,
     ) -> None:
-        """Updates tab header title with ticket metadata, elapsed minutes, and task progress."""
+        """Updates tab header title with ticket metadata, VIP flag, elapsed minutes, and task progress."""
         if 0 <= index < self.count():
             sp_id = self.get_scratchpad_id_at(index)
             if checklist_progress is not None and sp_id is not None:
@@ -830,24 +919,100 @@ class TechPadTabWidget(QTabWidget):
             elif sp_id is not None and checklist_progress is None:
                 checklist_progress = self._tab_checklist_progress.get(sp_id)
 
+            if is_vip_requester is not None and sp_id is not None:
+                self._tab_vip_flags[sp_id] = bool(is_vip_requester)
+                vip_flag = bool(is_vip_requester)
+            elif sp_id is not None:
+                vip_flag = bool(self._tab_vip_flags.get(sp_id, False))
+            else:
+                vip_flag = bool(is_vip_requester)
+
             new_title = self.format_title(
                 ticket_number,
                 client_name,
                 title,
                 elapsed_seconds=elapsed_seconds,
                 checklist_progress=checklist_progress,
+                is_vip_requester=vip_flag,
             )
             if self.tabText(index) != new_title:
                 self.setTabText(index, new_title)
 
-            # Update rich tooltip
-            tooltip = f"Ticket: {ticket_number}\nClient: {client_name or 'N/A'}\nTitle: {title or 'N/A'}"
-            if checklist_progress and checklist_progress[1] > 0:
-                pct = int(round((checklist_progress[0] / checklist_progress[1]) * 100))
-                tooltip += f"\nTasks: {checklist_progress[0]}/{checklist_progress[1]} completed ({pct}%)"
-            if elapsed_seconds > 0:
-                tooltip += f"\nTroubleshooting Time: {elapsed_seconds // 60}m"
+            if sp_id is not None and tag_labels is not None:
+                self._tab_tag_labels[sp_id] = [str(lbl).strip() for lbl in tag_labels if str(lbl).strip()]
+            if sp_id is not None and contact_lines is not None:
+                self._tab_contact_lines[sp_id] = [str(ln) for ln in contact_lines if str(ln).strip()]
+            resolved_tags = (
+                [str(lbl).strip() for lbl in tag_labels if str(lbl).strip()]
+                if tag_labels is not None
+                else (self._tab_tag_labels.get(sp_id, []) if sp_id is not None else [])
+            )
+            resolved_contacts = (
+                [str(ln) for ln in contact_lines if str(ln).strip()]
+                if contact_lines is not None
+                else (self._tab_contact_lines.get(sp_id, []) if sp_id is not None else [])
+            )
+
+            tooltip = self._build_tab_tooltip(
+                ticket_number,
+                client_name,
+                title,
+                vip_flag=vip_flag,
+                checklist_progress=checklist_progress,
+                elapsed_seconds=elapsed_seconds,
+                contact_lines=resolved_contacts,
+                tag_labels=resolved_tags,
+            )
             self.setTabToolTip(index, tooltip)
+
+    def set_tab_contact_lines(self, scratchpad_id: int, contact_lines: list[str] | tuple[str, ...]) -> None:
+        """Stores formatted contact tooltip lines for a ticket and refreshes its tab tooltip."""
+        clean_lines = [str(ln) for ln in contact_lines if str(ln).strip()]
+        self._tab_contact_lines[scratchpad_id] = clean_lines
+        for idx in range(self.count()):
+            if self.get_scratchpad_id_at(idx) == scratchpad_id:
+                existing = self.tabToolTip(idx) or ""
+                lines: list[str] = []
+                tags_line: Optional[str] = None
+                in_contacts = False
+                for ln in existing.splitlines():
+                    if ln == "Contacts:":
+                        in_contacts = True
+                        continue
+                    if in_contacts and ln.startswith("  • "):
+                        continue
+                    in_contacts = False
+                    if ln.startswith("Tags: "):
+                        tags_line = ln
+                        continue
+                    lines.append(ln)
+                lines.extend(clean_lines)
+                if tags_line is not None:
+                    lines.append(tags_line)
+                self.setTabToolTip(idx, "\n".join(lines))
+                break
+
+    def set_tab_tag_labels(self, scratchpad_id: int, tag_labels: list[str] | tuple[str, ...]) -> None:
+        """Stores display tag labels for a ticket and refreshes its tab tooltip immediately."""
+        clean_labels = [str(lbl).strip() for lbl in tag_labels if str(lbl).strip()]
+        self._tab_tag_labels[scratchpad_id] = clean_labels
+        for idx in range(self.count()):
+            if self.get_scratchpad_id_at(idx) == scratchpad_id:
+                existing = self.tabToolTip(idx) or ""
+                lines = [ln for ln in existing.splitlines() if not ln.startswith("Tags: ")]
+                if clean_labels:
+                    lines.append(f"Tags: {' · '.join(clean_labels)}")
+                self.setTabToolTip(idx, "\n".join(lines))
+                break
+
+    def set_tab_vip_requester(self, scratchpad_id: int, is_vip: bool) -> None:
+        """Records the VIP requester flag for a scratchpad ID."""
+        self._tab_vip_flags[scratchpad_id] = bool(is_vip)
+
+    def is_tab_vip_requester(self, index: int) -> bool:
+        """Returns whether the tab at index has a VIP requester badge."""
+        sp_id = self.get_scratchpad_id_at(index)
+        return bool(self._tab_vip_flags.get(sp_id, False)) if sp_id is not None else False
 
     def get_editor_at(self, index: int) -> Optional[TechPadEditor]:
         widget = self.widget(index)

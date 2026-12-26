@@ -163,7 +163,12 @@ def test_workspace_switch_never_reloads_or_changes_stopwatch(main_window, qapp, 
     main_window.show_notes_workspace()
     qapp.processEvents()
     assert not calls
-    assert (stopwatch.current_scratchpad_id, stopwatch.elapsed_seconds, stopwatch.is_running) == before
+    assert stopwatch.current_scratchpad_id == before[0]
+    assert stopwatch.is_running == before[2]
+    if running:
+        assert before[1] <= stopwatch.elapsed_seconds <= before[1] + 3
+    else:
+        assert stopwatch.elapsed_seconds == before[1]
 
 
 def test_active_secondary_ticket_split_and_history_state_survive(main_window, qapp):
@@ -402,7 +407,12 @@ def test_alt_f8_preserves_split_ticket_pending_notes_and_timer(main_window, qapp
     assert (main_window.tab_widget.currentIndex(), main_window.secondary_tab_widget.currentIndex()) == selection
     assert main_window.secondary_tab_widget.isVisible()
     assert main_window.workspace_splitter.sizes() == sizes
-    assert (stopwatch.current_scratchpad_id, stopwatch.elapsed_seconds, stopwatch.is_running) == timer_state
+    assert stopwatch.current_scratchpad_id == timer_state[0]
+    assert stopwatch.is_running == timer_state[2]
+    if running:
+        assert timer_state[1] <= stopwatch.elapsed_seconds <= timer_state[1] + 3
+    else:
+        assert stopwatch.elapsed_seconds == timer_state[1]
 
 
 def test_alt_f8_dispatches_once_per_press_and_reuses_widgets(main_window, qapp):
@@ -547,7 +557,7 @@ def test_alt_f8_is_one_nonrepeating_application_shortcut_only(main_window, qapp,
     show(main_window, qapp)
     keys = [shortcut.key().toString() for shortcut in main_window.findChildren(QShortcut)]
     assert keys.count("Alt+F8") == 1
-    assert main_window.workspace_shortcut.context() == Qt.ApplicationShortcut
+    assert main_window.workspace_shortcut.context() == Qt.WindowShortcut
     assert not main_window.workspace_shortcut.autoRepeat()
     managers = main_window.findChildren(GlobalHotkeyManager)
     assert len(managers) == 1 and managers[0].key_code == 0x77

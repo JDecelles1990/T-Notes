@@ -22,6 +22,15 @@ Stores active and archived ticket records.
 | `status` | `TEXT` | `DEFAULT 'active' CHECK(status IN ('active', 'archived', 'deleted'))` | State of the ticket. |
 | `tab_order` | `INTEGER` | `DEFAULT 0` | Display index in the active tab bar. |
 | `elapsed_seconds` | `INTEGER` | `DEFAULT 0` | Cumulative troubleshooting time tracked by stopwatch. |
+| `main_contact_id` | `INTEGER` | `DEFAULT NULL` | Optional link to `company_contacts.id` for the ticket's Main Contact. |
+| `main_contact_name` | `TEXT` | `NOT NULL DEFAULT ''` | Snapshotted Main Contact display name (preserved if company contact is deleted). |
+| `main_contact_email` | `TEXT` | `NOT NULL DEFAULT ''` | Snapshotted Main Contact email / UPN. |
+| `main_contact_phone` | `TEXT` | `NOT NULL DEFAULT ''` | Snapshotted Main Contact phone / extension. |
+| `creator_same_as_main` | `INTEGER` | `NOT NULL DEFAULT 0` | Boolean flag (`1` when Ticket Creator matches Main Contact). |
+| `creator_contact_id` | `INTEGER` | `DEFAULT NULL` | Optional link to `company_contacts.id` for a distinct Ticket Creator. |
+| `creator_contact_name` | `TEXT` | `NOT NULL DEFAULT ''` | Snapshotted Ticket Creator display name. |
+| `creator_contact_email` | `TEXT` | `NOT NULL DEFAULT ''` | Snapshotted Ticket Creator email / UPN. |
+| `creator_contact_phone` | `TEXT` | `NOT NULL DEFAULT ''` | Snapshotted Ticket Creator phone / extension. |
 | `archived_at` | `DATETIME` | `DEFAULT NULL` | UTC timestamp when ticket was archived to history. |
 | `created_at` | `DATETIME` | `DEFAULT CURRENT_TIMESTAMP` | UTC timestamp of ticket creation. |
 | `updated_at` | `DATETIME` | `DEFAULT CURRENT_TIMESTAMP` | UTC timestamp of last content or metadata modification. |
@@ -44,6 +53,8 @@ Dedicated binary storage for inline and attached screenshot JPEGs.
 | `image_name` | `TEXT` | `NOT NULL` | Unique file name referenced in HTML (e.g. `550e8400.jpg`). |
 | `image_data` | `BLOB` | `NOT NULL` | Compressed JPEG binary bytes (quality factor 85). |
 | `mime_type` | `TEXT` | `DEFAULT 'image/jpeg'` | MIME type of the stored image. |
+| `original_image_data` | `BLOB` | `DEFAULT NULL` | Lazy pristine JPEG source stored on first Image Editor edit for non-destructive re-editing (discarded and replaced on explicit Burn-in Redactions). |
+| `edit_state_json` | `TEXT` | `NOT NULL DEFAULT ''` | Versioned JSON (`schema_version = 1`) holding non-destructive transforms (crop, rotate/flip, padding/border) and vector/image annotation layers (visibility, lock, z-order). |
 | `ocr_summary` | `TEXT` | `NOT NULL DEFAULT ''` | 1–2 sentence on-demand Vision OCR triage caption (`qwen3.5:4b`). |
 | `ocr_text` | `TEXT` | `NOT NULL DEFAULT ''` | Verbatim Vision OCR extracted text, error codes, UPNs, and hostnames. |
 | `ocr_model` | `TEXT` | `NOT NULL DEFAULT ''` | Local Ollama model name used for OCR indexing (e.g. `qwen3.5:4b`). |
@@ -97,6 +108,9 @@ Stores persistent user preferences as key-value pairs.
 - `autostart_enabled`: Whether T-Notes registers in Windows HKCU Startup (default: `true`).
 - `smart_restore_enabled`: Whether Smart Restore restores previous window/tray state on boot (default: `true`).
 - `iridescent_fx_enabled`: Whether the animated iridescent caret and matching scrollbars are active (default: `true`).
+- `guideit_executable_path`: Optional path to `GuideIT_Master.exe` for detached `📖 Open in GuideIT` launches.
+- `guideit_taxonomy_export_path`: Optional read-only path to GuideIT Master's `taxonomy_export.json` (`guideit.taxonomy.v1`) for live taxonomy sync.
+- `img_editor_*`: Persisted Image Editor Studio defaults (`img_editor_color`, `img_editor_stroke_width`, `img_editor_font_size`, `img_editor_font_family`, `img_editor_redact_mode`, `img_editor_redact_strength`, `img_editor_show_grid`, `img_editor_inspector_collapsed`, `img_editor_shape_fill_mode`, `img_editor_opacity`, `img_editor_stroke_style`, `img_editor_corner_radius`, `img_editor_arrow_style`, `img_editor_spotlight_dim`).
 
 ---
 
@@ -110,6 +124,18 @@ Stores user-defined rich-text note templates with embedded formatting and images
 | `content_html` | `TEXT` | `NOT NULL DEFAULT ''` | Self-contained rich-text HTML markup with embedded Base64 JPEG images. |
 | `created_at` | `DATETIME` | `DEFAULT CURRENT_TIMESTAMP` | UTC timestamp of template creation. |
 | `updated_at` | `DATETIME` | `DEFAULT CURRENT_TIMESTAMP` | UTC timestamp of last template edit. |
+
+### 2.5b `builtin_template_overrides`
+Stores optional user edits for the 3 built-in ticket skeleton templates (`Standard Incident Triage`, `Quick Triage / Quick Fix`, `Maintenance & Change Plan`) without mutating `custom_templates` or losing factory defaults.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `builtin_key` | `TEXT` | `PRIMARY KEY` | Canonical built-in skeleton key in `TICKET_SKELETONS`. |
+| `title` | `TEXT` | `NOT NULL` | Customized display title shown in the Template menu and Command Palette. |
+| `content_html` | `TEXT` | `NOT NULL DEFAULT ''` | Self-contained rich-text HTML override with embedded Base64 JPEG images. |
+| `updated_at` | `DATETIME` | `DEFAULT CURRENT_TIMESTAMP` | UTC timestamp of last override edit. |
+
+Deleting a row from `builtin_template_overrides` restores that built-in template to its original default title and content.
 
 **Repository Access:**
 Managed via `TemplateRepository` (`src/repositories/template_repository.py`) adhering to atomic transaction boundaries (`with connection:`).
@@ -180,9 +206,9 @@ Stores saved administrator UPNs and optional display labels belonging to a compa
 Managed atomically via `M365CompanyRepository` (`src/repositories/m365_company_repository.py`) and bridged cleanly into UI/services via `PersistentCompanyDirectory` (`src/services/m365_company_store.py`).
 
 ### 2.9 `taxonomy_nodes` & `ticket_taxonomy`
-Stores the editable 3-axis troubleshooting taxonomy (`domain`, `symptom`, `resolution`) seeded from `src/database/taxonomy_seed.json` and links archived/active tickets to taxonomy nodes (`ON DELETE CASCADE`).
+Stores the editable 4-axis troubleshooting taxonomy (`platform`, `domain`, `symptom`, `resolution`) seeded from `src/database/taxonomy_seed.json` (version 2: 5 `platform::*` tags, 9 GuideIT domains / 28 subject tags including `07_macOS_Mobile_MDM::macos`, 7 symptoms, 8 resolutions, plus 15 inactive `legacy_nodes` preserving historical assignments) and links archived/active tickets to taxonomy nodes (`ON DELETE CASCADE`).
 
-- `taxonomy_nodes`: `id`, `slug` (`UNIQUE`), `axis` (`domain` | `symptom` | `resolution`), `label`, `parent_slug` (`FOREIGN KEY -> taxonomy_nodes(slug) ON DELETE SET NULL`), `aliases_json`, `sort_order`, `is_active`, `is_custom` (`0` = seeded, `1` = user-created custom tag, idempotently migrated in `init_database()`), `created_at`, `updated_at`. Indexed via `idx_taxonomy_nodes_axis`.
+- `taxonomy_nodes`: `id`, `slug` (`UNIQUE`), `axis` (`platform` | `domain` | `symptom` | `resolution`), `label`, `parent_slug` (`FOREIGN KEY -> taxonomy_nodes(slug) ON DELETE SET NULL`), `aliases_json`, `sort_order`, `is_active`, `is_custom` (`0` = seeded, `1` = user-created custom tag, idempotently migrated in `init_database()`), `created_at`, `updated_at`. Indexed via `idx_taxonomy_nodes_axis`. Legacy databases missing `'platform'` in `CHECK(axis IN (...))` are safely rebuilt in `_ensure_taxonomy_platform_axis()` preserving primary-key `id` values.
 - `ticket_taxonomy`: `(ticket_id, node_id)` composite `PRIMARY KEY` referencing `scratchpads(id) ON DELETE CASCADE` and `taxonomy_nodes(id) ON DELETE CASCADE`, with `source`, `confidence`, and `assigned_at`. Indexed via `idx_ticket_taxonomy_node`.
 
 ---
@@ -200,6 +226,63 @@ Stores unit-normalized `float32` semantic embedding vectors generated by the loc
 | `updated_at` | `TEXT` | `NOT NULL DEFAULT (datetime('now', 'localtime'))` | Local timestamp when the vector was stored. |
 
 Indexed via `idx_scratchpad_embeddings_model` on `(model)` and managed strictly via `EmbeddingRepository` (`src/repositories/embedding_repository.py`).
+
+---
+
+### 2.11 `company_contacts`
+Stores normalized multi-role non-secret contact records linked to `m365_companies` (`ON DELETE CASCADE`). One person may hold 0–5 roles simultaneously in `roles_json` (`main_contact`, `ticket_creator`, `supervisor_1_tech`, `supervisor_2_perms`, `vip`).
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | Unique contact identifier. |
+| `company_id` | `TEXT` | `NOT NULL`, `FOREIGN KEY REFERENCES m365_companies(company_id) ON DELETE CASCADE` | Owning company UUID. |
+| `full_name` | `TEXT` | `NOT NULL DEFAULT ''` | Contact full name. |
+| `email` | `TEXT` | `NOT NULL DEFAULT ''` | Lowercased email / UPN (used for `Copy Email`, `⚡ M365` target handoff, and Summary `mailto:` pre-fill). |
+| `phone` | `TEXT` | `NOT NULL DEFAULT ''` | Optional phone / extension. |
+| `job_title` | `TEXT` | `NOT NULL DEFAULT ''` | Optional job title / department. |
+| `notes` | `TEXT` | `NOT NULL DEFAULT ''` | Optional non-secret contact notes / availability. |
+| `roles_json` | `TEXT` | `NOT NULL DEFAULT '[]'` | JSON array of canonical role IDs from `src/core/contacts_model.py`. |
+| `created_at` | `TEXT` | `NOT NULL` | UTC ISO-8601 creation timestamp. |
+| `updated_at` | `TEXT` | `NOT NULL` | UTC ISO-8601 modification timestamp. |
+
+Indexed via `idx_company_contacts_company_id` on `(company_id)` and managed strictly via `CompanyContactRepository` (`src/repositories/company_contact_repository.py`). Deleting a contact clears dangling `main_contact_id` / `creator_contact_id` references on `scratchpads` while preserving snapshotted `*_name`, `*_email`, and `*_phone` values on historical tickets.
+
+---
+
+### 2.12 `m365_skill_versions`
+Stores immutable version history for the editable M365 PowerShell Launcher scripting skill (`SKILL.md`). Version `1` is auto-seeded from the bundled default at `assets/m365/skills/m365-powershell-launcher/SKILL.md`.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `INTEGER` | `PRIMARY KEY AUTOINCREMENT` | Row identifier. |
+| `version_number` | `INTEGER` | `NOT NULL UNIQUE` | Strictly increasing sequential version number (`1`, `2`, `3`, ...). |
+| `content` | `TEXT` | `NOT NULL` | LF-normalized UTF-8 Markdown content of `SKILL.md`. |
+| `change_note` | `TEXT` | `NOT NULL DEFAULT ''` | Optional user note describing the revision or restore origin. |
+| `sha256` | `TEXT` | `NOT NULL` | Lowercase SHA-256 hex digest of UTF-8 normalized `content`. |
+| `is_bundled_default` | `INTEGER` | `NOT NULL DEFAULT 0` | `1` for rows seeded or reset from the bundled default skill. |
+| `created_at` | `TEXT` | `NOT NULL` | UTC ISO-8601 creation timestamp (`Z`). |
+
+Indexed via `idx_m365_skill_versions_num` on `(version_number DESC)` and managed via `M365SkillRepository` (`src/repositories/m365_skill_repository.py`).
+
+---
+
+### 2.13 `m365_custom_scripts`
+Stores metadata and SHA-256 integrity pins for user-added, contract-validated read-only PowerShell 7 (`.ps1`) scripts saved under `%APPDATA%\T-Notes\custom_m365_scripts\` (never inside `scripts/m365/` or `_MEIPASS`).
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `script_id` | `TEXT` | `PRIMARY KEY` | Filename-safe ASCII lowercase slug (`[a-z0-9_]`). |
+| `display_name` | `TEXT` | `NOT NULL` | Human-readable label shown in the M365 Launcher list. |
+| `category_id` | `TEXT` | `NOT NULL` | One of the 11 official M365 Launcher operation category IDs. |
+| `provider` | `TEXT` | `NOT NULL CHECK(provider IN ('graph', 'exo'))` | Required service provider (`graph` or `exo`). |
+| `target_type` | `TEXT` | `NOT NULL DEFAULT 'user'` | Expected target kind (`user`, `tenant`, `mailbox`, `group`, `device`). |
+| `description` | `TEXT` | `NOT NULL DEFAULT ''` | Optional technician description and tooltip. |
+| `relative_path` | `TEXT` | `NOT NULL` | Relative POSIX path under `custom_m365_scripts/` (`<category_id>/<script_id>.ps1`). |
+| `sha256` | `TEXT` | `NOT NULL` | Lowercase SHA-256 hex digest verified before every execution. |
+| `created_at` | `TEXT` | `NOT NULL` | UTC ISO-8601 creation timestamp (`Z`). |
+| `updated_at` | `TEXT` | `NOT NULL` | UTC ISO-8601 modification timestamp (`Z`). |
+
+Indexed via `idx_m365_custom_scripts_category` on `(category_id, display_name COLLATE NOCASE)` and managed via `M365CustomScriptRepository` (`src/repositories/m365_custom_script_repository.py`).
 
 ---
 
@@ -266,6 +349,12 @@ Database migrations are managed idempotently in `src/database/migrations.py`. On
 
 9. **On-Demand Screenshot Vision OCR (`scratchpad_images` & `scratchpad_images_ocr_fts`)**:
    - `_migrate_screenshot_ocr_fts()` in `src/database/migrations.py` inspects `PRAGMA table_info(scratchpad_images)` and adds missing `ocr_summary`, `ocr_text`, `ocr_model`, and `ocr_updated_at` columns (`TEXT NOT NULL DEFAULT ''`), creates `scratchpad_images_ocr_fts` (`unicode61 remove_diacritics 2`, `prefix='2 3'`) plus `scratchpad_images_ocr_ai` / `ad` / `au` triggers, and rebuilds the FTS index on creation.
+
+10. **Multi-Role Company & Per-Ticket Contacts (`company_contacts` & `scratchpads` additive columns)**:
+    - `_migrate_company_and_ticket_contacts()` in `src/database/migrations.py` creates `company_contacts` (`idx_company_contacts_company_id`), adds the 9 nullable/defaulted per-ticket contact columns to `scratchpads` via `PRAGMA table_info(scratchpads)`, and idempotently backfills non-empty legacy `m365_companies` contact fields (`contact_name`/`email`/`phone`, `metadata_json.authorized_approvers`, `metadata_json.vip_users`) into `company_contacts` without modifying or dropping any legacy columns.
+
+11. **M365 Skill Version History & Custom `.ps1` Scripts (`m365_skill_versions`, `m365_custom_scripts`)**:
+    - `_migrate_m365_skills_and_custom_scripts()` in `src/database/migrations.py` idempotently creates `m365_skill_versions` (`idx_m365_skill_versions_num`) and `m365_custom_scripts` (`idx_m365_custom_scripts_category`) for versioned `SKILL.md` editing and user-added contract-validated `.ps1` scripts.
 
 ---
 

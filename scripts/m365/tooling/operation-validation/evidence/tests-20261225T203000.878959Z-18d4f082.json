@@ -1,0 +1,25 @@
+{
+  "scope": "SYNTHETIC_FRAMEWORK_TESTS_ONLY",
+  "tests_run": 0,
+  "failures": 0,
+  "errors": 1,
+  "skipped": 0,
+  "python": "3.14.6 (tags/v3.14.6:c63aec6, Jun 10 2026, 10:26:10) [MSC v.1944 64 bit (AMD64)]",
+  "pester": {
+    "status": "PASS",
+    "pester": "3.4.0",
+    "powershell": "7.6.11",
+    "passed": 2,
+    "failed": 0
+  },
+  "test_log": "setUpClass (test_validator.ValidatorTests) ... ERROR\n\n======================================================================\nERROR: setUpClass (test_validator.ValidatorTests)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"C:\\Dev\\T-Notes\\scripts\\m365\\tooling\\operation-validation\\test_validator.py\", line 28, in setUpClass\n    cls.schemas = v.Schemas(CONTRACT, PINS)\n                  ~~~~~~~~~^^^^^^^^^^^^^^^^\n  File \"C:\\Dev\\T-Notes\\scripts\\m365\\tooling\\operation-validation\\validate_operation.py\", line 78, in __init__\n    require(identity['contract_version'] == VERSION, 'CONTRACT_PIN_VERSION')\n    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"C:\\Dev\\T-Notes\\scripts\\m365\\tooling\\operation-validation\\validate_operation.py\", line 37, in require\n    raise ValueError(code)\nValueError: CONTRACT_PIN_VERSION\n\n----------------------------------------------------------------------\nRan 0 tests in 0.230s\n\nFAILED (errors=1)\n",
+  "source_hashes": {
+    "Framework.Tests.ps1": "105429d2d4edc47cab4aaf3e5ad2fdf16fb9dc5b5774c83c2311b17546da1fcf",
+    "Inspect-Operation.ps1": "8290b0fd2378ac6bfe2b56f980076b1bddfe6d89fe36c4ff50d8fb041cffd6a1",
+    "Run-FrameworkTests.ps1": "3cefcff6bcdfc321527f64536d1ab820dcb92a48bbaa17ddb2e7340f6ca35ebc",
+    "run_tests.py": "affe58dedb7989281cdbc90c968467e0f62479f8ba8ae7eb3f204031757cf20d",
+    "test_validator.py": "b36ab4aae9743431be04171029eee6418de1ba8ac74442b7ace1a126f15d7d81",
+    "validate_operation.py": "ce9012299e70c7ed81a494d62e06705336d518dfe9f2c2b5ee45f90fd419e9b6"
+  },
+  "status": "FAIL"
+}

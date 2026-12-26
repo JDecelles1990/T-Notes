@@ -864,9 +864,12 @@ class SummaryFormatterService:
         subject: str,
         body: str,
         max_body_chars: int = 1800,
+        *,
+        cc: str = "",
     ) -> str:
         """Builds a URL-encoded mailto URI bounded for Windows ShellExecuteW limits."""
         clean_recipient = (recipient or "").strip()
+        clean_cc = (cc or "").strip()
         norm_body = (body or "").replace("\r\n", "\n").replace("\r", "\n")
         if max_body_chars > 0 and len(norm_body) > max_body_chars:
             suffix = "\n\n[... Full note copied to clipboard - press Ctrl+V to paste ...]"
@@ -876,6 +879,9 @@ class SummaryFormatterService:
         enc_recipient = urllib.parse.quote(clean_recipient, safe="@._+-")
         enc_subject = urllib.parse.quote((subject or "").strip(), safe="")
         enc_body = urllib.parse.quote(crlf_body, safe="")
+        if clean_cc:
+            enc_cc = urllib.parse.quote(clean_cc, safe="@._+-;,")
+            return f"mailto:{enc_recipient}?cc={enc_cc}&subject={enc_subject}&body={enc_body}"
         return f"mailto:{enc_recipient}?subject={enc_subject}&body={enc_body}"
 
     @classmethod

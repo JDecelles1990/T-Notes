@@ -3,6 +3,64 @@
 from __future__ import annotations
 
 from typing import Callable, Dict, List
+from src.core.autocomplete_engine import (
+    AUTOCOMPLETE_ACCEPT_ENTER_KEY,
+    AUTOCOMPLETE_ACCEPT_TAB_KEY,
+    AUTOCOMPLETE_CUSTOM_DICTIONARY_KEY,
+    AUTOCOMPLETE_ENABLED_KEY,
+    AUTOCOMPLETE_INCLUDE_CUSTOM_KEY,
+    AUTOCOMPLETE_INCLUDE_IT_GLOSSARY_KEY,
+    AUTOCOMPLETE_INCLUDE_OPEN_TABS_KEY,
+    AUTOCOMPLETE_MAX_SUGGESTIONS_KEY,
+    AUTOCOMPLETE_MIN_CHARS_KEY,
+    AUTOCOMPLETE_SETTING_KEYS,
+    AutocompleteConfig,
+    CustomDictAppendStatus,
+    append_to_custom_dictionary,
+    autocomplete_config_to_settings,
+    sanitize_autocomplete_config,
+)
+from src.core.editor_power_ops import (
+    EDITOR_AUTO_WRAP_PAIRS_KEY,
+    EDITOR_POWER_OPS_SETTING_KEYS,
+    EDITOR_SHOW_LINE_NUMBERS_KEY,
+    EDITOR_SMART_HIGHLIGHT_KEY,
+    EditorPowerOpsConfig,
+    editor_power_ops_config_to_settings,
+    sanitize_editor_power_ops_config,
+)
+from src.core.notepadpp_features_config import (
+    EDITOR_COLUMN_EDITOR_KEY,
+    EDITOR_LINE_BOOKMARKS_KEY,
+    EDITOR_LINE_OPERATIONS_KEY,
+    EDITOR_REGEX_FIND_AND_EXTRACT_KEY,
+    EDITOR_SHOW_DOCUMENT_MAP_KEY,
+    EDITOR_SPLIT_DIFF_KEY,
+    NOTEPADPP_FEATURE_SETTING_KEYS,
+    NotepadPPFeaturesConfig,
+    notepadpp_features_config_to_settings,
+    sanitize_notepadpp_features_config,
+)
+from src.core.spellcheck_engine import (
+    SPELLCHECK_ENABLED_KEY,
+    SPELLCHECK_LANGUAGE_KEY,
+    SPELLCHECK_SETTING_KEYS,
+    SpellCheckConfig,
+    sanitize_spellcheck_config,
+    spellcheck_config_to_settings,
+)
+from src.core.image_editor_prefs import (
+    IMAGE_EDITOR_PREF_KEYS,
+    ImageEditorPrefs,
+    image_editor_prefs_to_settings,
+    sanitize_image_editor_prefs,
+)
+from src.core.quick_tools_command_library import (
+    QUICK_TOOLS_CUSTOM_COMMANDS_KEY,
+    CommandTemplate,
+    parse_custom_commands_json,
+    serialize_custom_commands_json,
+)
 from src.core.iridescent_fx import (
     FX_AURORA_GLOW_KEY,
     FX_CARET_KEY,
@@ -43,6 +101,34 @@ class SettingsService:
     FX_KAOMOJI_COLOR_MODE_KEY = FX_KAOMOJI_COLOR_MODE_KEY
     FX_INTENSITY_KEY = FX_INTENSITY_KEY
     FX_SPEED_KEY = FX_SPEED_KEY
+
+    AUTOCOMPLETE_ENABLED_KEY = AUTOCOMPLETE_ENABLED_KEY
+    AUTOCOMPLETE_MIN_CHARS_KEY = AUTOCOMPLETE_MIN_CHARS_KEY
+    AUTOCOMPLETE_ACCEPT_TAB_KEY = AUTOCOMPLETE_ACCEPT_TAB_KEY
+    AUTOCOMPLETE_ACCEPT_ENTER_KEY = AUTOCOMPLETE_ACCEPT_ENTER_KEY
+    AUTOCOMPLETE_INCLUDE_OPEN_TABS_KEY = AUTOCOMPLETE_INCLUDE_OPEN_TABS_KEY
+    AUTOCOMPLETE_INCLUDE_IT_GLOSSARY_KEY = AUTOCOMPLETE_INCLUDE_IT_GLOSSARY_KEY
+    AUTOCOMPLETE_MAX_SUGGESTIONS_KEY = AUTOCOMPLETE_MAX_SUGGESTIONS_KEY
+    AUTOCOMPLETE_INCLUDE_CUSTOM_KEY = AUTOCOMPLETE_INCLUDE_CUSTOM_KEY
+    AUTOCOMPLETE_CUSTOM_DICTIONARY_KEY = AUTOCOMPLETE_CUSTOM_DICTIONARY_KEY
+    AUTOCOMPLETE_KEYS: tuple[str, ...] = AUTOCOMPLETE_SETTING_KEYS
+
+    EDITOR_SHOW_LINE_NUMBERS_KEY = EDITOR_SHOW_LINE_NUMBERS_KEY
+    EDITOR_SHOW_DOCUMENT_MAP_KEY = EDITOR_SHOW_DOCUMENT_MAP_KEY
+    EDITOR_SMART_HIGHLIGHT_KEY = EDITOR_SMART_HIGHLIGHT_KEY
+    EDITOR_LINE_OPERATIONS_KEY = EDITOR_LINE_OPERATIONS_KEY
+    EDITOR_AUTO_WRAP_PAIRS_KEY = EDITOR_AUTO_WRAP_PAIRS_KEY
+    EDITOR_REGEX_FIND_AND_EXTRACT_KEY = EDITOR_REGEX_FIND_AND_EXTRACT_KEY
+    EDITOR_SPLIT_DIFF_KEY = EDITOR_SPLIT_DIFF_KEY
+    EDITOR_LINE_BOOKMARKS_KEY = EDITOR_LINE_BOOKMARKS_KEY
+    EDITOR_COLUMN_EDITOR_KEY = EDITOR_COLUMN_EDITOR_KEY
+    EDITOR_POWER_OPS_KEYS: tuple[str, ...] = EDITOR_POWER_OPS_SETTING_KEYS
+    NOTEPADPP_FEATURE_KEYS: tuple[str, ...] = NOTEPADPP_FEATURE_SETTING_KEYS
+    SPELLCHECK_ENABLED_KEY = SPELLCHECK_ENABLED_KEY
+    SPELLCHECK_LANGUAGE_KEY = SPELLCHECK_LANGUAGE_KEY
+    SPELLCHECK_KEYS: tuple[str, ...] = SPELLCHECK_SETTING_KEYS
+    IMAGE_EDITOR_PREF_KEYS: tuple[str, ...] = IMAGE_EDITOR_PREF_KEYS
+    QUICK_TOOLS_CUSTOM_COMMANDS_KEY = QUICK_TOOLS_CUSTOM_COMMANDS_KEY
 
     VISUAL_EFFECTS_KEYS: tuple[str, ...] = (
         THEME_MODE_KEY,
@@ -161,6 +247,53 @@ class SettingsService:
                 ):
                     normalized_settings[key] = value
 
+        # Sanitize any supplied auto-completion keys against current persisted state
+        if any(k in normalized_settings for k in self.AUTOCOMPLETE_KEYS):
+            merged_ac = self.session_repo.get_all_settings()
+            merged_ac.update(normalized_settings)
+            ac_payload = autocomplete_config_to_settings(sanitize_autocomplete_config(merged_ac))
+            for key, value in ac_payload.items():
+                if key in normalized_settings:
+                    normalized_settings[key] = value
+
+        # Sanitize any supplied editor power-ops keys against current persisted state
+        if any(k in normalized_settings for k in self.EDITOR_POWER_OPS_KEYS):
+            merged_po = self.session_repo.get_all_settings()
+            merged_po.update(normalized_settings)
+            po_payload = editor_power_ops_config_to_settings(sanitize_editor_power_ops_config(merged_po))
+            for key, value in po_payload.items():
+                if key in normalized_settings:
+                    normalized_settings[key] = value
+
+        # Sanitize any supplied Notepad++ feature toggle keys against current persisted state
+        if any(k in normalized_settings for k in self.NOTEPADPP_FEATURE_KEYS):
+            merged_npp = self.session_repo.get_all_settings()
+            merged_npp.update(normalized_settings)
+            npp_payload = notepadpp_features_config_to_settings(
+                sanitize_notepadpp_features_config(merged_npp)
+            )
+            for key, value in npp_payload.items():
+                if key in normalized_settings:
+                    normalized_settings[key] = value
+
+        # Sanitize any supplied spell-check keys against current persisted state
+        if any(k in normalized_settings for k in self.SPELLCHECK_KEYS):
+            merged_sc = self.session_repo.get_all_settings()
+            merged_sc.update(normalized_settings)
+            sc_payload = spellcheck_config_to_settings(sanitize_spellcheck_config(merged_sc))
+            for key, value in sc_payload.items():
+                if key in normalized_settings:
+                    normalized_settings[key] = value
+
+        # Sanitize any supplied Image Editor preference keys against current persisted state
+        if any(k in normalized_settings for k in self.IMAGE_EDITOR_PREF_KEYS):
+            merged_ie = self.session_repo.get_all_settings()
+            merged_ie.update(normalized_settings)
+            ie_payload = image_editor_prefs_to_settings(sanitize_image_editor_prefs(merged_ie))
+            for key, value in ie_payload.items():
+                if key in normalized_settings:
+                    normalized_settings[key] = value
+
         self.session_repo.set_settings(normalized_settings)
         for key, value in normalized_settings.items():
             self._notify(key, str(value))
@@ -209,3 +342,103 @@ class SettingsService:
         for key, value in payload.items():
             self._notify(key, value)
         return normalized
+
+    def get_autocomplete_config(self) -> AutocompleteConfig:
+        """Returns the sanitized AutocompleteConfig from persisted app_settings."""
+        return sanitize_autocomplete_config(self.session_repo.get_all_settings())
+
+    def save_autocomplete_config(self, config: AutocompleteConfig) -> AutocompleteConfig:
+        """Validates, persists, and broadcasts an AutocompleteConfig."""
+        sanitized = sanitize_autocomplete_config(config)
+        payload = autocomplete_config_to_settings(sanitized)
+        self.session_repo.set_settings(payload)
+        for key, value in payload.items():
+            self._notify(key, value)
+        return sanitized
+
+    def add_custom_dictionary_term(self, term: str) -> tuple[AutocompleteConfig, CustomDictAppendStatus]:
+        """Appends a validated term to the persisted custom dictionary if not duplicate/invalid."""
+        current = self.get_autocomplete_config()
+        updated_raw, status = append_to_custom_dictionary(current.custom_dictionary_raw, term)
+        if status != "added":
+            return current, status
+        updated_cfg = AutocompleteConfig(
+            enabled=current.enabled,
+            min_chars=current.min_chars,
+            accept_with_tab=current.accept_with_tab,
+            accept_with_enter=current.accept_with_enter,
+            include_open_tabs=current.include_open_tabs,
+            include_it_glossary=current.include_it_glossary,
+            max_suggestions=current.max_suggestions,
+            include_custom_dictionary=current.include_custom_dictionary,
+            custom_dictionary_raw=updated_raw,
+        )
+        saved = self.save_autocomplete_config(updated_cfg)
+        return saved, "added"
+
+    def get_editor_power_ops_config(self) -> EditorPowerOpsConfig:
+        """Returns the sanitized EditorPowerOpsConfig from persisted app_settings."""
+        return sanitize_editor_power_ops_config(self.session_repo.get_all_settings())
+
+    def save_editor_power_ops_config(self, config: EditorPowerOpsConfig) -> EditorPowerOpsConfig:
+        """Validates, persists, and broadcasts an EditorPowerOpsConfig."""
+        sanitized = sanitize_editor_power_ops_config(config)
+        payload = editor_power_ops_config_to_settings(sanitized)
+        self.session_repo.set_settings(payload)
+        for key, value in payload.items():
+            self._notify(key, value)
+        return sanitized
+
+    def get_notepadpp_features_config(self) -> NotepadPPFeaturesConfig:
+        """Returns the sanitized NotepadPPFeaturesConfig from persisted app_settings."""
+        return sanitize_notepadpp_features_config(self.session_repo.get_all_settings())
+
+    def save_notepadpp_features_config(self, config: NotepadPPFeaturesConfig) -> NotepadPPFeaturesConfig:
+        """Validates, persists, and broadcasts all 10 Notepad++ feature toggles."""
+        sanitized = sanitize_notepadpp_features_config(config)
+        payload = notepadpp_features_config_to_settings(sanitized)
+        self.session_repo.set_settings(payload)
+        for key, value in payload.items():
+            self._notify(key, value)
+        return sanitized
+
+    def get_spellcheck_config(self) -> SpellCheckConfig:
+        """Returns the sanitized SpellCheckConfig from persisted app_settings."""
+        return sanitize_spellcheck_config(self.session_repo.get_all_settings())
+
+    def save_spellcheck_config(self, config: SpellCheckConfig) -> SpellCheckConfig:
+        """Validates, persists, and broadcasts SpellCheckConfig."""
+        sanitized = sanitize_spellcheck_config(config)
+        payload = spellcheck_config_to_settings(sanitized)
+        self.session_repo.set_settings(payload)
+        for key, value in payload.items():
+            self._notify(key, value)
+        return sanitized
+
+    def get_image_editor_prefs(self) -> ImageEditorPrefs:
+        """Returns the sanitized ImageEditorPrefs from persisted app_settings."""
+        return sanitize_image_editor_prefs(self.session_repo.get_all_settings())
+
+    def save_image_editor_prefs(self, prefs: ImageEditorPrefs) -> ImageEditorPrefs:
+        """Validates, persists, and broadcasts ImageEditorPrefs."""
+        sanitized = sanitize_image_editor_prefs(prefs)
+        payload = image_editor_prefs_to_settings(sanitized)
+        self.session_repo.set_settings(payload)
+        for key, value in payload.items():
+            self._notify(key, value)
+        return sanitized
+
+    def get_quick_tools_custom_commands(self) -> list[CommandTemplate]:
+        """Returns persisted personal read-only command templates for Quick-Tools."""
+        raw = self.session_repo.get_all_settings().get(self.QUICK_TOOLS_CUSTOM_COMMANDS_KEY, "")
+        return parse_custom_commands_json(raw)
+
+    def save_quick_tools_custom_commands(
+        self,
+        commands: list[CommandTemplate],
+    ) -> list[CommandTemplate]:
+        """Persists and broadcasts personal read-only command templates."""
+        serialized = serialize_custom_commands_json(commands)
+        self.session_repo.set_settings({self.QUICK_TOOLS_CUSTOM_COMMANDS_KEY: serialized})
+        self._notify(self.QUICK_TOOLS_CUSTOM_COMMANDS_KEY, serialized)
+        return parse_custom_commands_json(serialized)

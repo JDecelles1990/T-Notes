@@ -598,7 +598,7 @@ def apply_iridescent_fx_to_window(window: QWidget, enabled: bool) -> None:
 
 
 def stop_iridescent_fx_in_window(window: QWidget) -> None:
-    """Immediately stops all iridescent scrollbar and caret animation timers inside window."""
+    """Immediately stops all iridescent scrollbar, caret, and line-number gutter timers inside window."""
     if window is None:
         return
     for sb in window.findChildren(IridescentScrollBar):
@@ -607,3 +607,6 @@ def stop_iridescent_fx_in_window(window: QWidget) -> None:
 
     for editor in window.findChildren(TechPadEditor):
         editor.stop_caret_animation()
+        gutter = getattr(editor, "_line_number_gutter", None)
+        if gutter is not None and hasattr(gutter, "stop_animation"):
+            gutter.stop_animation()

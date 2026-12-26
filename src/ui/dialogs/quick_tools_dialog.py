@@ -1,8 +1,9 @@
-"""2-Tab Smart Entity Extractor, Company Lookup & Local Ollama Tech Quick-Tools modal."""
+"""8-Tab Smart Entity Extractor, Decoders, Network/DNS, Mail Headers, Error Lookup, Command Library & Dictionary window."""
 
 from __future__ import annotations
 
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 from PySide6.QtCore import QBuffer, QIODevice, QThread, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QShortcut
@@ -40,11 +41,16 @@ from src.core.quick_tools_ai import (
     extract_company_lookup_key,
     is_consumer_domain,
 )
+from src.core.quick_tools_decoders import is_safelink_or_redirect
+from src.services.network_probe_service import NetworkProbeService
 from src.services.ollama_action_service import load_verified_m365_catalog_hints
 from src.services.ollama_client import OllamaClient
 from src.services.quick_tools_ai_service import QuickToolsAiService
 from src.services.tech_tools_service import TechToolsService
-from src.ui.components.cyber_popup_chrome import install_cyber_popup_chrome
+from src.ui.components.cyber_popup_chrome import (
+    install_animated_gradient_text_all,
+    install_cyber_popup_chrome,
+)
 from src.ui.components.glow_effect import (
     apply_glow_to_buttons,
     apply_glow_to_inputs,
@@ -55,6 +61,15 @@ from src.ui.components.neon_scrollbar import install_iridescent_scrollbars
 from src.ui.components.ollama_worker import OllamaActionWorker, stop_ollama_worker
 from src.ui.components.panel_transition import animate_dialog_show
 from src.ui.dialogs.edit_ticket_dialog import QuickAddCompanyDialog
+from src.ui.dialogs.quick_tools_help_dialog import QuickToolsHelpDialog
+from src.ui.dialogs.quick_tools_tabs import (
+    CommandLibraryTabWidget,
+    DecodersTabWidget,
+    DictionaryTabWidget,
+    ErrorCatalogTabWidget,
+    MailHeadersTabWidget,
+    NetworkDnsTabWidget,
+)
 
 _ORPHAN_WORKERS: set[QThread] = set()
 MAX_CLIPBOARD_IMAGE_EDGE = 1600
@@ -138,14 +153,27 @@ class QuickToolsAiWorker(QThread):
 
 
 class QuickToolsDialog(QDialog):
-    """2-tab technician utility modal combining instant regex/generators, Company lookup, and Local Ollama."""
+    """7-tab technician workbench combining entity extraction, generators, decoders, network/DNS, mail headers, errors & commands."""
+
+    _TAB_KEYS: tuple[str, ...] = (
+        "entities",
+        "generators",
+        "decoders",
+        "network",
+        "mail_headers",
+        "error_codes",
+        "commands",
+        "dictionary",
+    )
 
     _CATEGORY_LABELS = (
         ("emails", "👤 Emails / UPNs"),
         ("guids", "🆔 GUIDs / Object IDs"),
         ("ips", "🌐 IPv4 Addresses"),
+        ("macs", "🔌 MAC Addresses"),
         ("tickets", "🎫 Ticket IDs"),
         ("urls", "🔗 URLs"),
+        ("jwts", "🔑 JWT Tokens"),
         ("error_codes", "⚠️ Error Codes"),
         ("event_ids", "📋 Event IDs"),
         ("hostnames", "🖥️ Hostnames"),
@@ -187,13 +215,22 @@ class QuickToolsDialog(QDialog):
         on_assign_company: Optional[Callable[[str], None]] = None,
         on_open_company_directory: Optional[Callable[[str], None]] = None,
         on_open_m365_company: Optional[Callable[[str], None]] = None,
+        settings_service: Optional[Any] = None,
+        default_language: Optional[str] = None,
+        network_probe_service: Optional[NetworkProbeService] = None,
+        note_provider: Optional[Callable[[], str]] = None,
         auto_probe_ollama: bool = True,
         parent: Optional[QWidget] = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(None)
+        self._owner_window = parent
+        self._note_provider = note_provider
+        self._help_dialog: Optional[QuickToolsHelpDialog] = None
         self.setWindowTitle("⚡ Tech Quick-Tools & Smart Entity Extractor")
-        self.setMinimumSize(720, 620)
-        self.setModal(True)
+        self.setMinimumSize(820, 620)
+        self.resize(1040, 720)
+        self.setModal(False)
+        self.setWindowModality(Qt.WindowModality.NonModal)
 
         self._note_text = normalize_qt_text(note_text or "")
         self._on_insert_text = on_insert_text
@@ -210,7 +247,17 @@ class QuickToolsDialog(QDialog):
         self._on_assign_company = on_assign_company
         self._on_open_company_directory = on_open_company_directory
         self._on_open_m365_company = on_open_m365_company
+        self._settings_service = settings_service
+        self._network_probe_service = network_probe_service
         self._auto_probe_ollama = bool(auto_probe_ollama)
+
+        resolved_lang = default_language
+        if not resolved_lang and settings_service is not None and hasattr(settings_service, "get_setting"):
+            try:
+                resolved_lang = str(settings_service.get_setting("summary_default_language", "en") or "en")
+            except Exception:
+                resolved_lang = "en"
+        self._insert_language = "fr" if str(resolved_lang or "en").strip().lower().startswith("fr") else "en"
 
         self._entities = TechToolsService.extract_entities(self._note_text)
         self._entity_roles: dict[tuple[str, str], str] = {}
@@ -229,13 +276,35 @@ class QuickToolsDialog(QDialog):
 
         self._setup_ui()
         self._populate_entities()
+        self._seed_cross_tab_defaults()
         self._refresh_timestamp()
         self._generate_password()
         self._generate_uuid()
-        install_cyber_popup_chrome(self, title="⚡ Tech Quick-Tools & Smart Entity Extractor")
+        chrome = install_cyber_popup_chrome(
+            self,
+            title="⚡ Tech Quick-Tools & Smart Entity Extractor",
+            independent_window=True,
+        )
         from src.ui.components.neon_scrollbar import get_global_visual_effects_config
 
-        self.apply_theme(get_global_visual_effects_config().theme_mode)
+        self._theme_mode = get_global_visual_effects_config().theme_mode
+        install_animated_gradient_text_all(
+            self,
+            self._cyber_clock,
+            theme_mode=self._theme_mode,
+            include_inputs=False,
+        )
+        self.apply_theme(self._theme_mode)
+        self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+        chrome._sync_chrome_geometry()
+        QShortcut(QKeySequence("F11"), self, chrome.title_bar.toggle_maximize_restore)
+        QShortcut(QKeySequence("F1"), self, self._open_current_tab_help)
+        for tab_idx in range(len(self._TAB_KEYS)):
+            QShortcut(
+                QKeySequence(f"Ctrl+{tab_idx + 1}"),
+                self,
+                lambda i=tab_idx: self.tabs.setCurrentIndex(i),
+            )
 
         if self._ai_service is None:
             self._apply_ollama_health(
@@ -276,6 +345,7 @@ class QuickToolsDialog(QDialog):
         from src.core.theme_tokens import get_theme_tokens
 
         mode = "light" if str(theme_mode).strip().lower() == "light" else "dark"
+        self._theme_mode = mode
         t = get_theme_tokens(mode)
         if hasattr(self, "header_label"):
             self.header_label.setStyleSheet(f"font-size: 13pt; font-weight: 800; color: {t.text_heading};")
@@ -320,6 +390,15 @@ class QuickToolsDialog(QDialog):
                     f"border: 1px solid {t.border}; border-radius: 10px; "
                     "padding: 3px 10px; font-size: 8.5pt; font-weight: 600;"
                 )
+        for tab_attr in ("tab_decoders", "tab_network", "tab_mail_headers", "tab_error_catalog", "tab_commands", "tab_dictionary"):
+            tab_w = getattr(self, tab_attr, None)
+            if tab_w is not None and hasattr(tab_w, "apply_theme"):
+                tab_w.apply_theme(mode)
+        if self._help_dialog is not None:
+            try:
+                self._help_dialog.apply_theme(mode)
+            except RuntimeError:
+                self._help_dialog = None
         chrome = getattr(self, "_cyber_popup_chrome", None)
         if chrome is not None and hasattr(chrome, "apply_theme"):
             chrome.apply_theme(mode)
@@ -329,15 +408,31 @@ class QuickToolsDialog(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        # Header Row + Ollama Status Pill
+        # Header Row + Insert Language + Ollama Status Pill
         header_row = QHBoxLayout()
-        self.header_label = QLabel("⚡ Smart Note Extractor & IT Quick Generators", self)
+        self.header_label = QLabel("⚡ Smart Note Extractor & IT Quick-Tools Workbench", self)
         self.header_label.setObjectName("HeaderTitle")
         self.header_label.setStyleSheet("font-size: 13pt; font-weight: 800; color: #7dd3fc;")
         header_row.addWidget(self.header_label, 1)
 
+        lang_lbl = QLabel("Insert:", self)
+        header_row.addWidget(lang_lbl)
+        self.cmb_insert_lang = QComboBox(self)
+        self.cmb_insert_lang.addItem("EN", "en")
+        self.cmb_insert_lang.addItem("FR-CA", "fr")
+        self.cmb_insert_lang.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.cmb_insert_lang.setMinimumWidth(96)
+        if self.cmb_insert_lang.view() is not None:
+            self.cmb_insert_lang.view().setMinimumWidth(96)
+            self.cmb_insert_lang.view().setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.cmb_insert_lang.setCurrentIndex(1 if self._insert_language == "fr" else 0)
+        self.cmb_insert_lang.setToolTip("Language for summary headings inserted into your active ticket note")
+        self.cmb_insert_lang.currentIndexChanged.connect(self._on_insert_language_changed)
+        header_row.addWidget(self.cmb_insert_lang)
+
         self.lbl_ollama_status = QLabel("Checking Ollama...", self)
         self.lbl_ollama_status.setObjectName("lblOllamaStatus")
+        self.lbl_ollama_status.setProperty("cyberStaticText", True)
         self.lbl_ollama_status.setStyleSheet(
             "color: #94a3b8; background: rgba(15, 23, 42, 0.8); "
             "border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 10px; "
@@ -346,7 +441,7 @@ class QuickToolsDialog(QDialog):
         header_row.addWidget(self.lbl_ollama_status)
         layout.addLayout(header_row)
 
-        # 2-Tab Workspace
+        # 7-Tab Workspace
         self.tabs = QTabWidget(self)
         self.tabs.setObjectName("quickToolsTabs")
         layout.addWidget(self.tabs, 1)
@@ -368,8 +463,21 @@ class QuickToolsDialog(QDialog):
         filter_row.addWidget(self.txt_filter, 1)
 
         self.lbl_entity_count = QLabel("", self.tab_entities)
+        self.lbl_entity_count.setProperty("cyberStaticText", True)
         self.lbl_entity_count.setStyleSheet("color: #34d399; font-weight: bold;")
         filter_row.addWidget(self.lbl_entity_count)
+
+        self.btn_refresh_note = QPushButton("🔄 Refresh Note", self.tab_entities)
+        self.btn_refresh_note.setToolTip("Re-scan the active T-Notes ticket editor for newly typed or pasted entities")
+        self.btn_refresh_note.setVisible(self._note_provider is not None)
+        self.btn_refresh_note.setEnabled(self._note_provider is not None)
+        self.btn_refresh_note.clicked.connect(self._on_refresh_note_clicked)
+        filter_row.addWidget(self.btn_refresh_note)
+
+        self.btn_help_entities = QPushButton("❔ Help", self.tab_entities)
+        self.btn_help_entities.setToolTip("Open help guide for Entities & AI Extract (F1)")
+        self.btn_help_entities.clicked.connect(lambda: self._open_tab_help("entities"))
+        filter_row.addWidget(self.btn_help_entities)
         tab1_layout.addLayout(filter_row)
 
         self.entity_list = QListWidget(self.tab_entities)
@@ -400,6 +508,7 @@ class QuickToolsDialog(QDialog):
         strip_row.setSpacing(6)
 
         self.lbl_company_match = QLabel("", self.company_strip)
+        self.lbl_company_match.setProperty("cyberStaticText", True)
         self.lbl_company_match.setStyleSheet("color: #e2e8f0; font-weight: 600;")
         strip_row.addWidget(self.lbl_company_match, 1)
 
@@ -440,6 +549,11 @@ class QuickToolsDialog(QDialog):
         self.btn_send_m365.setObjectName("btnPrimary")
         self.btn_send_m365.clicked.connect(self._send_to_m365_clicked)
         entity_btn_row.addWidget(self.btn_send_m365)
+
+        self.btn_route_entity = QPushButton("Open in Tab →", self.tab_entities)
+        self.btn_route_entity.setToolTip("Open the selected entity directly in Decoders, Network/DNS, Error Lookup, or Command Library")
+        self.btn_route_entity.clicked.connect(self._route_selected_entity_to_tab)
+        entity_btn_row.addWidget(self.btn_route_entity)
         entity_btn_row.addStretch()
         tab1_layout.addLayout(entity_btn_row)
 
@@ -512,7 +626,7 @@ class QuickToolsDialog(QDialog):
         self.ai_result_panel.setVisible(False)
         tab1_layout.addWidget(self.ai_result_panel)
 
-        self.tabs.addTab(self.tab_entities, "Entities & AI Extract")
+        self.tabs.addTab(self.tab_entities, "🔎 Entities & AI Extract")
 
         # ------------------------------------------------------------------
         # Tab 2: IT Generators
@@ -521,6 +635,16 @@ class QuickToolsDialog(QDialog):
         tab2_layout = QVBoxLayout(self.tab_generators)
         tab2_layout.setContentsMargins(10, 10, 10, 10)
         tab2_layout.setSpacing(10)
+
+        gen_top_row = QHBoxLayout()
+        gen_top_lbl = QLabel("⚙️ Cryptographically Safe Generators & Local Ollama Drafts", self.tab_generators)
+        gen_top_lbl.setStyleSheet("font-weight: 700; color: #7dd3fc;")
+        gen_top_row.addWidget(gen_top_lbl, 1)
+        self.btn_help_generators = QPushButton("❔ Help", self.tab_generators)
+        self.btn_help_generators.setToolTip("Open help guide for IT Generators (F1)")
+        self.btn_help_generators.clicked.connect(lambda: self._open_tab_help("generators"))
+        gen_top_row.addWidget(self.btn_help_generators)
+        tab2_layout.addLayout(gen_top_row)
 
         gen_group = QGroupBox("Instant IT Generators", self.tab_generators)
         gen_layout = QVBoxLayout(gen_group)
@@ -664,6 +788,11 @@ class QuickToolsDialog(QDialog):
 
         self.cmb_followup_lang = QComboBox(ai_drafts_group)
         self.cmb_followup_lang.addItems(["EN", "FR-CA"])
+        self.cmb_followup_lang.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.cmb_followup_lang.setMinimumWidth(96)
+        if self.cmb_followup_lang.view() is not None:
+            self.cmb_followup_lang.view().setMinimumWidth(96)
+            self.cmb_followup_lang.view().setTextElideMode(Qt.TextElideMode.ElideNone)
         fu_row.addWidget(self.cmb_followup_lang)
 
         self.btn_gen_followup = QPushButton("💬 Draft Follow-Up", ai_drafts_group)
@@ -695,11 +824,92 @@ class QuickToolsDialog(QDialog):
         drafts_layout.addWidget(self.txt_followup_preview)
 
         tab2_layout.addWidget(ai_drafts_group, 1)
-        self.tabs.addTab(self.tab_generators, "IT Generators")
+        self.tabs.addTab(self.tab_generators, "⚙️ IT Generators")
+
+        # ------------------------------------------------------------------
+        # Tab 3: Decoders & Token Inspector
+        # ------------------------------------------------------------------
+        self.tab_decoders = DecodersTabWidget(
+            on_copy=self._copy_text,
+            on_insert=self._insert_text if self._on_insert_text is not None else None,
+            on_open_help=self._open_tab_help,
+            on_feedback=self._set_feedback,
+            language=self._insert_language,
+            parent=self.tabs,
+        )
+        self.tabs.addTab(self.tab_decoders, "🔐 Decoders & Token Inspector")
+
+        # ------------------------------------------------------------------
+        # Tab 4: Network, Subnet & DNS
+        # ------------------------------------------------------------------
+        self.tab_network = NetworkDnsTabWidget(
+            probe_service=self._network_probe_service,
+            on_copy=self._copy_text,
+            on_insert=self._insert_text if self._on_insert_text is not None else None,
+            on_open_help=self._open_tab_help,
+            on_feedback=self._set_feedback,
+            language=self._insert_language,
+            parent=self.tabs,
+        )
+        self.tabs.addTab(self.tab_network, "🌐 Network, Subnet & DNS")
+
+        # ------------------------------------------------------------------
+        # Tab 5: Email Header Analyzer
+        # ------------------------------------------------------------------
+        self.tab_mail_headers = MailHeadersTabWidget(
+            on_copy=self._copy_text,
+            on_insert=self._insert_text if self._on_insert_text is not None else None,
+            on_send_to_network=self._send_target_to_network_tab,
+            on_open_help=self._open_tab_help,
+            on_feedback=self._set_feedback,
+            language=self._insert_language,
+            parent=self.tabs,
+        )
+        self.tabs.addTab(self.tab_mail_headers, "📧 Email Header Analyzer")
+
+        # ------------------------------------------------------------------
+        # Tab 6: Error & Event Lookup
+        # ------------------------------------------------------------------
+        self.tab_error_catalog = ErrorCatalogTabWidget(
+            on_copy=self._copy_text,
+            on_insert=self._insert_text if self._on_insert_text is not None else None,
+            on_ask_ollama=self._ask_ollama_for_error_code,
+            on_open_help=self._open_tab_help,
+            language=self._insert_language,
+            parent=self.tabs,
+        )
+        self.tabs.addTab(self.tab_error_catalog, "📚 Error & Event Lookup")
+
+        # ------------------------------------------------------------------
+        # Tab 7: Read-Only Command Library
+        # ------------------------------------------------------------------
+        self.tab_commands = CommandLibraryTabWidget(
+            settings_service=self._settings_service,
+            on_copy=self._copy_text,
+            on_insert=self._insert_text if self._on_insert_text is not None else None,
+            on_open_help=self._open_tab_help,
+            on_feedback=self._set_feedback,
+            language=self._insert_language,
+            parent=self.tabs,
+        )
+        self.tabs.addTab(self.tab_commands, "💻 Read-Only Command Library")
+
+        # ------------------------------------------------------------------
+        # Tab 8: 📚Dictionary (Last Tab)
+        # ------------------------------------------------------------------
+        self.tab_dictionary = DictionaryTabWidget(
+            on_copy=self._copy_text,
+            on_insert=self._insert_text if self._on_insert_text is not None else None,
+            on_open_help=self._open_tab_help,
+            language=self._insert_language,
+            parent=self.tabs,
+        )
+        self.tabs.addTab(self.tab_dictionary, "📚Dictionary")
 
         # Bottom Status & Close row
         bottom = QHBoxLayout()
         self.lbl_feedback = QLabel("Ready — double-click any extracted entity to copy.", self)
+        self.lbl_feedback.setProperty("cyberStaticText", True)
         self.lbl_feedback.setStyleSheet("color: #94a3b8; padding: 2px 6px;")
         bottom.addWidget(self.lbl_feedback, 1)
 
@@ -719,6 +929,10 @@ class QuickToolsDialog(QDialog):
         super().showEvent(event)
         if not self._shown_once:
             self._shown_once = True
+            self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+            chrome = getattr(self, "_cyber_popup_chrome", None)
+            if chrome is not None:
+                chrome._sync_chrome_geometry()
             animate_dialog_show(self)
 
     def closeEvent(self, event) -> None:
@@ -743,6 +957,16 @@ class QuickToolsDialog(QDialog):
         self._health_worker = None
         stop_ollama_worker(self._ai_worker)
         self._ai_worker = None
+        if self._help_dialog is not None:
+            help_dlg = self._help_dialog
+            self._help_dialog = None
+            try:
+                help_dlg.close()
+                help_dlg.deleteLater()
+            except RuntimeError:
+                pass
+        if hasattr(self, "tab_network"):
+            self.tab_network.shutdown_workers()
 
         workers = list(self._active_workers)
         self._active_workers.clear()
@@ -829,6 +1053,8 @@ class QuickToolsDialog(QDialog):
         self.btn_explain_selected.setEnabled(can_run and bool(sel_val))
         self.btn_gen_cmd.setEnabled(enabled)
         self.btn_gen_followup.setEnabled(enabled)
+        if hasattr(self, "tab_error_catalog"):
+            self.tab_error_catalog.set_ollama_available(enabled)
 
     def _restore_ai_action_buttons(self) -> None:
         self._ai_in_flight = False
@@ -907,6 +1133,172 @@ class QuickToolsDialog(QDialog):
         self._sync_ai_buttons()
         self._sync_cmd_entity_chip()
         self._refresh_company_match_strip()
+        self._sync_route_button_and_placeholders()
+
+    def _on_insert_language_changed(self, _idx: int) -> None:
+        self._insert_language = str(self.cmb_insert_lang.currentData() or "en")
+        for attr in ("tab_decoders", "tab_network", "tab_mail_headers", "tab_error_catalog", "tab_commands", "tab_dictionary"):
+            tab_w = getattr(self, attr, None)
+            if tab_w is not None and hasattr(tab_w, "set_language"):
+                tab_w.set_language(self._insert_language)
+        if self._help_dialog is not None:
+            try:
+                self._help_dialog.select_tab(
+                    self._help_dialog._tab_key,
+                    language=self._insert_language,
+                    theme_mode=getattr(self, "_theme_mode", "dark"),
+                )
+            except RuntimeError:
+                self._help_dialog = None
+
+    def _on_refresh_note_clicked(self) -> None:
+        if self._note_provider is None:
+            return
+        fresh = self._note_provider()
+        self.refresh_from_note(fresh)
+        self._set_feedback("✓ Refreshed entities from active ticket note.", "#34d399")
+
+    def refresh_from_note(self, note_text: str) -> None:
+        """Updates note snapshot, re-runs instant regex extraction, and refreshes cross-tab defaults."""
+        self._note_text = normalize_qt_text(note_text or "")
+        self._entities = TechToolsService.extract_entities(self._note_text)
+        self._populate_entities()
+        self._seed_cross_tab_defaults()
+
+    def _clear_help_dialog_ref(self, *_args) -> None:
+        self._help_dialog = None
+
+    def _open_tab_help(self, tab_key: str) -> QuickToolsHelpDialog:
+        existing = self._help_dialog
+        if existing is not None:
+            try:
+                existing.select_tab(
+                    tab_key,
+                    language=self._insert_language,
+                    theme_mode=getattr(self, "_theme_mode", "dark"),
+                )
+                if existing.isMinimized():
+                    existing.showNormal()
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+            except RuntimeError:
+                self._help_dialog = None
+
+        dlg = QuickToolsHelpDialog(
+            tab_key=tab_key,
+            language=self._insert_language,
+            theme_mode=getattr(self, "_theme_mode", "dark"),
+            parent=self,
+        )
+        dlg.finished.connect(self._clear_help_dialog_ref)
+        dlg.destroyed.connect(self._clear_help_dialog_ref)
+        self._help_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
+    def _open_current_tab_help(self) -> None:
+        idx = self.tabs.currentIndex()
+        key = self._TAB_KEYS[idx] if 0 <= idx < len(self._TAB_KEYS) else "entities"
+        self._open_tab_help(key)
+
+    def _seed_cross_tab_defaults(self) -> None:
+        emails = self._entities.get("emails") or []
+        guids = self._entities.get("guids") or []
+        ips = self._entities.get("ips") or []
+        hosts = self._entities.get("hostnames") or []
+        macs = self._entities.get("macs") or []
+        domain = emails[0].rsplit("@", 1)[1] if emails and "@" in emails[0] else ""
+        if hasattr(self, "tab_commands"):
+            self.tab_commands.set_placeholders(
+                upn=emails[0] if emails else "",
+                guid=guids[0] if guids else "",
+                ip=ips[0] if ips else "",
+                hostname=hosts[0] if hosts else "",
+                domain=domain,
+            )
+        if hasattr(self, "tab_network"):
+            self.tab_network.prefill_target(ips[0] if ips else domain, mac=macs[0] if macs else "")
+
+    def _sync_route_button_and_placeholders(self) -> None:
+        if not hasattr(self, "btn_route_entity"):
+            return
+        key, val = self._selected_entity()
+        if not val:
+            self.btn_route_entity.setEnabled(False)
+            self.btn_route_entity.setText("Open in Tab →")
+            return
+        self.btn_route_entity.setEnabled(True)
+        if key in ("error_codes", "event_ids"):
+            self.btn_route_entity.setText("Open in Errors →")
+        elif key in ("ips", "macs"):
+            self.btn_route_entity.setText("Open in Network →")
+        elif key == "jwts" or (key == "urls" and is_safelink_or_redirect(val)):
+            self.btn_route_entity.setText("Open in Decoders →")
+        elif key == "urls":
+            self.btn_route_entity.setText("Open in Network →")
+        elif key in ("emails", "guids", "hostnames"):
+            self.btn_route_entity.setText("Open in Commands →")
+        else:
+            self.btn_route_entity.setText("Open in Decoders →")
+
+    def _route_selected_entity_to_tab(self) -> None:
+        key, val = self._selected_entity()
+        if not val:
+            return
+        if key in ("error_codes", "event_ids"):
+            self.tab_error_catalog.lookup_code(val)
+            self.tabs.setCurrentIndex(5)
+        elif key == "ips":
+            self.tab_network.prefill_target(val)
+            self.tabs.setCurrentIndex(3)
+        elif key == "macs":
+            self.tab_network.prefill_target(mac=val)
+            self.tabs.setCurrentIndex(3)
+        elif key == "jwts":
+            self.tab_decoders.load_input(val, mode="jwt")
+            self.tabs.setCurrentIndex(2)
+        elif key == "urls" and is_safelink_or_redirect(val):
+            self.tab_decoders.load_input(val, mode="safelink")
+            self.tabs.setCurrentIndex(2)
+        elif key == "urls":
+            host = (urlparse(val).hostname or "").strip()
+            self.tab_network.prefill_target(host or val)
+            self.tabs.setCurrentIndex(3)
+        elif key == "emails":
+            dom = val.rsplit("@", 1)[1] if "@" in val else ""
+            self.tab_commands.set_placeholders(upn=val, domain=dom, force=True)
+            self.tabs.setCurrentIndex(6)
+        elif key == "guids":
+            self.tab_commands.set_placeholders(guid=val, force=True)
+            self.tabs.setCurrentIndex(6)
+        elif key == "hostnames":
+            self.tab_commands.set_placeholders(hostname=val, force=True)
+            self.tabs.setCurrentIndex(6)
+        else:
+            self.tab_decoders.load_input(val, mode="auto")
+            self.tabs.setCurrentIndex(2)
+
+    def _send_target_to_network_tab(self, target: str) -> None:
+        self.tab_network.prefill_target(target)
+        self.tabs.setCurrentIndex(3)
+
+    def _ask_ollama_for_error_code(self, code: str) -> None:
+        clean = (code or "").strip()
+        if not clean:
+            return
+        self._append_entity_dedup("error_codes", clean)
+        self._populate_entities()
+        for row in range(self.entity_list.count()):
+            data = self.entity_list.item(row).data(Qt.UserRole)
+            if isinstance(data, tuple) and len(data) == 2 and str(data[1]).lower() == clean.lower():
+                self.entity_list.setCurrentRow(row)
+                break
+        self.tabs.setCurrentIndex(0)
+        self._on_explain_selected_clicked()
 
     def _sync_entity_buttons(self) -> None:
         key, val = self._selected_entity()

@@ -1416,4 +1416,331 @@ class M365ExecutionService:
                 break
         return outcomes
 
+    def execute_custom_script(
+        self,
+        custom_script_service,
+        script_id: str,
+        *,
+        ticket_id: str | int | None = None,
+        cancellation: threading.Event | None = None,
+        on_started=None,
+    ) -> ExecutionOutcome:
+        """Verify integrity & contract compliance, then run a custom `.ps1` script safely."""
+        from src.core.m365_custom_script_validator import validate_custom_m365_ps1
+
+        contract_script_id = f"M365.CUSTOM.{re.sub(r'[^A-Za-z0-9_]', '_', script_id).upper()}"
+        meta = custom_script_service.get_script(script_id)
+        if meta is None:
+            return self._build_rejected_outcome(
+                contract_script_id,
+                "CONTRACT_VIOLATION",
+                f"Custom script '{script_id}' was not found.",
+            )
+
+        integrity_ok, integrity_info = custom_script_service.verify_custom_script_integrity(script_id)
+        if not integrity_ok:
+            return self._build_rejected_outcome(
+                contract_script_id,
+                "CONTRACT_VIOLATION",
+                f"Integrity check failed for '{meta.display_name}': {integrity_info}",
+            )
+
+        script_path = Path(meta.file_path).resolve()
+        try:
+            script_text = script_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return self._build_rejected_outcome(
+                contract_script_id,
+                "CONTRACT_VIOLATION",
+                f"Unable to read custom script '{meta.display_name}': {exc}",
+            )
+
+        validation = validate_custom_m365_ps1(script_text, provider=meta.provider)
+        if not validation.is_valid:
+            first_err = next((i.message for i in validation.issues if i.severity == "error"), "Contract violation.")
+            return self._build_rejected_outcome(
+                contract_script_id,
+                "CONTRACT_VIOLATION",
+                f"Custom script '{meta.display_name}' failed contract check: {first_err}",
+            )
+
+        if not self._lock.acquire(blocking=False):
+            return self._build_rejected_outcome(
+                contract_script_id,
+                "ACCESS_DENIED",
+                "Another operation is currently running; wait or cancel it first.",
+            )
+
+        correlation_id = str(uuid4())
+        self._active_correlation_id = correlation_id
+        self._cancel_event = cancellation if cancellation is not None else threading.Event()
+        self._state = "running"
+        requested_at = utc_now()
+        started_monotonic = time.monotonic()
+
+        release_binding = {
+            "script_version": "1.0.0-custom",
+            "script_sha256": meta.sha256,
+            "manifest_sha256": meta.sha256,
+            "output_schema_sha256": meta.sha256,
+        }
+
+        try:
+            ctx = self.context_service
+            is_live = bool(getattr(ctx, "is_live", False))
+            service_name = "Graph" if meta.provider == "graph" else "ExchangeOnline"
+            company = ctx.company
+
+            if is_live:
+                if company is None or ctx.confirmed_company != (
+                    company.company_id,
+                    company.tenant_id,
+                    ctx.directory.revision,
+                    ctx.session_generation,
+                ):
+                    return self._build_rejected_outcome(
+                        contract_script_id,
+                        "AUTH_REQUIRED",
+                        SAFE_MESSAGES["AUTH_REQUIRED"],
+                        correlation_id,
+                        release_binding,
+                        requested_at,
+                    )
+                conn = ctx.connections.state(service_name)
+                if conn.state != "verified":
+                    return self._build_rejected_outcome(
+                        contract_script_id,
+                        "AUTH_REQUIRED",
+                        f"Verify live {service_name} sign-in before running custom script.",
+                        correlation_id,
+                        release_binding,
+                        requested_at,
+                    )
+                company_id = company.company_id
+                tenant_id = company.tenant_id
+                company_name = company.display_name
+                admin_upn = ctx.administrator_upn
+                conn_abi = [
+                    {
+                        "service": service_name,
+                        "connection_id": getattr(conn, "connection_id", None) or str(uuid4()),
+                        "owner_worker_id": getattr(conn, "owner_worker_id", None) or str(uuid4()),
+                        "company_id": company_id,
+                        "tenant_id": tenant_id,
+                        "admin_identity_ref": ctx.admin_identity_ref,
+                        "session_generation": ctx.session_generation,
+                        "verified_account_upn": admin_upn,
+                        "state": "verified",
+                        "verified_at": requested_at,
+                        "expires_at": conn.expires_at.isoformat(timespec="seconds").replace("+00:00", "Z") if conn.expires_at else None,
+                        "graph_scopes": list(getattr(conn, "graph_scopes", ()) or ()) if service_name == "Graph" else [],
+                        "effective_roles": list(getattr(conn, "effective_roles", ()) or ()),
+                    }
+                ]
+            else:
+                company_id = company.company_id if company else "00000000-0000-4000-8000-000000000000"
+                tenant_id = company.tenant_id if company else "11111111-1111-4111-8111-111111111111"
+                company_name = company.display_name if company else "Offline Synthetic Preview"
+                admin_upn = ctx.administrator_upn or "admin@alpine.example"
+                conn_abi = [
+                    {
+                        "service": service_name,
+                        "connection_id": str(uuid4()),
+                        "owner_worker_id": str(uuid4()),
+                        "company_id": company_id,
+                        "tenant_id": tenant_id,
+                        "admin_identity_ref": ctx.admin_identity_ref,
+                        "session_generation": max(1, int(ctx.session_generation)),
+                        "verified_account_upn": admin_upn,
+                        "state": "verified",
+                        "verified_at": requested_at,
+                        "expires_at": None,
+                        "graph_scopes": ["User.Read.All", "AuditLog.Read.All", "LicenseAssignment.Read.All"] if service_name == "Graph" else [],
+                        "effective_roles": [],
+                    }
+                ]
+
+            if ctx.target is not None:
+                target = {"kind": "object_id", "value": ctx.target.object_id}
+            else:
+                try:
+                    target = ctx.target_input.contract_target()
+                except ValueError:
+                    target = {"kind": "upn", "value": "client@alpine.example"}
+
+            ticket_ctx = None
+            if ticket_id is not None and re.fullmatch(r"[1-9][0-9]{0,18}", str(ticket_id)):
+                ticket_ctx = {"ticket_id": str(ticket_id)}
+
+            request_envelope = {
+                "contract_version": VERSION,
+                "correlation_id": correlation_id,
+                "script_id": contract_script_id,
+                "company_id": company_id,
+                "tenant_id": tenant_id,
+                "admin_identity_ref": ctx.admin_identity_ref,
+                "session_generation": max(1, int(ctx.session_generation)),
+                "target": target,
+                "ticket_context": ticket_ctx,
+                "parameters": {},
+                "requested_execution_mode": "isolated_worker",
+                "authorization": {"confirmation_ref": None},
+                "release_binding": release_binding,
+            }
+
+            if self._cancel_event.is_set():
+                return self._build_cancelled_outcome(request_envelope, requested_at, started_monotonic, dispatched=False)
+
+            started_at = utc_now()
+            if is_live:
+                custom_manifest = {
+                    "required_modules": [],
+                    "connection_requirements": [service_name],
+                }
+                op_return = self._invoke_live_worker(
+                    manifest=custom_manifest,
+                    script_path=script_path,
+                    request_envelope=request_envelope,
+                    connections_abi=conn_abi,
+                    verified_account_upn=admin_upn,
+                    timeout_seconds=90,
+                    cancel_event=self._cancel_event,
+                    on_started=on_started,
+                )
+            else:
+                op_return = self._invoke_powershell_worker(
+                    script_path=script_path,
+                    request_envelope=request_envelope,
+                    connections_abi=conn_abi,
+                    verified_account_upn=admin_upn,
+                    timeout_seconds=90,
+                    cancel_event=self._cancel_event,
+                    on_started=on_started,
+                )
+
+            completed_at = utc_now()
+            duration_ms = max(1, int((time.monotonic() - started_monotonic) * 1000))
+
+            if op_return.get("_host_terminal") == "CANCELLED" or self._cancel_event.is_set():
+                return self._build_cancelled_outcome(request_envelope, started_at, started_monotonic, dispatched=True)
+            if op_return.get("_host_terminal") == "TIMEOUT":
+                return self._build_timeout_outcome(request_envelope, started_at, started_monotonic)
+
+            status = op_return.get("status", "error")
+            outcome_str = op_return.get("operation_outcome", "failed")
+            data = op_return.get("data")
+            warnings = self._sanitize_items(op_return.get("warnings", []))
+            errors = self._sanitize_items(op_return.get("errors", []), is_error=True)
+
+            exit_code = self._compute_logical_exit_code(status, errors)
+            result_envelope = {
+                "contract_version": VERSION,
+                "correlation_id": correlation_id,
+                "script_id": contract_script_id,
+                "company_id": company_id,
+                "tenant_id": tenant_id,
+                "context_state": "verified",
+                "origin": "worker",
+                "operation_outcome": outcome_str,
+                "status": status,
+                "started_at": started_at,
+                "completed_at": completed_at,
+                "duration_ms": duration_ms,
+                "data": data,
+                "warnings": warnings,
+                "errors": errors,
+                "release_binding": release_binding,
+                "admin_identity_ref": ctx.admin_identity_ref,
+                "session_generation": max(1, int(ctx.session_generation)),
+                "target": target,
+                "operation_exit_code": exit_code,
+            }
+
+            provenance = "runtime" if is_live else "synthetic"
+            codes = [e["code"] for e in errors] + [w["code"] for w in warnings]
+            history_record = {
+                "contract_version": VERSION,
+                "correlation_id": correlation_id,
+                "script_id": contract_script_id,
+                "company_id": company_id,
+                "tenant_id": tenant_id,
+                "admin_identity_ref": ctx.admin_identity_ref,
+                "session_generation": max(1, int(ctx.session_generation)),
+                "operation_outcome": outcome_str,
+                "workflow_id": None,
+                "release_binding": release_binding,
+                "status": status,
+                "stage": "completion",
+                "origin": "worker",
+                "requested_at": requested_at,
+                "started_at": started_at,
+                "completed_at": completed_at,
+                "duration_ms": duration_ms,
+                "codes": codes[:50],
+                "provenance": provenance,
+            }
+            self._validate_schema("common", history_record, fragment="/$defs/history_record")
+
+            summary_text = self._format_summary(
+                f"{meta.display_name} [Custom]",
+                result_envelope,
+                company_name,
+                provenance=provenance,
+            )
+            if not is_live:
+                summary_text = (
+                    "Mode: Offline Synthetic Preview (Custom Script — connect Live Tenant for live tenant queries)\n"
+                    + summary_text
+                )
+            sanitized_json = json.dumps(result_envelope, indent=2, ensure_ascii=False)
+
+            preview = None
+            if status in ("success", "partial"):
+                token = str(uuid4())
+                preview = NoteInsertionPreview(
+                    token=token,
+                    correlation_id=correlation_id,
+                    script_id=contract_script_id,
+                    company_id=company_id,
+                    tenant_id=tenant_id,
+                    session_generation=max(1, int(ctx.session_generation)),
+                    formatted_text=summary_text,
+                    text_sha256=hashlib.sha256(summary_text.encode("utf-8")).hexdigest(),
+                )
+                self._previews[token] = preview
+
+            self._state = {
+                "success": "succeeded",
+                "partial": "partial",
+                "cancelled": "cancelled",
+                "timeout": "timeout",
+            }.get(status, "failed")
+            outcome = ExecutionOutcome(
+                correlation_id=correlation_id,
+                script_id=contract_script_id,
+                status=status,
+                operation_outcome=outcome_str,
+                result_envelope=result_envelope,
+                history_record=history_record,
+                summary_text=summary_text,
+                sanitized_json=sanitized_json,
+                insertion_preview=preview,
+                provenance=provenance,
+            )
+            self._record_history(outcome)
+            return outcome
+        except Exception as exc:
+            return self._build_rejected_outcome(
+                contract_script_id,
+                "CONTRACT_VIOLATION",
+                f"Custom script execution failed: {exc}",
+                correlation_id,
+                release_binding,
+                requested_at,
+            )
+        finally:
+            self._active_correlation_id = None
+            self._cancel_event = None
+            self._lock.release()
+
 

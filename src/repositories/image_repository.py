@@ -24,19 +24,132 @@ class ImageRepository:
         image_name: str,
         image_data: bytes,
         mime_type: str = "image/jpeg",
+        *,
+        original_image_data: Optional[bytes] = None,
+        edit_state_json: Optional[str] = None,
     ) -> int:
-        """Stores or replaces a JPEG image BLOB associated with a scratchpad."""
+        """Stores or replaces a JPEG image BLOB associated with a scratchpad.
+
+        When original_image_data or edit_state_json are omitted (None), existing
+        stored values are preserved on conflict.
+        """
+        conn = self.db.get_connection()
+        with conn:
+            if original_image_data is None and edit_state_json is None:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO scratchpad_images (scratchpad_id, image_name, image_data, mime_type)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(scratchpad_id, image_name) DO UPDATE SET
+                        image_data = excluded.image_data,
+                        mime_type = excluded.mime_type
+                    """,
+                    (scratchpad_id, image_name, image_data, mime_type),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO scratchpad_images (
+                        scratchpad_id, image_name, image_data, mime_type,
+                        original_image_data, edit_state_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scratchpad_id, image_name) DO UPDATE SET
+                        image_data = excluded.image_data,
+                        mime_type = excluded.mime_type,
+                        original_image_data = CASE
+                            WHEN ? THEN excluded.original_image_data
+                            ELSE scratchpad_images.original_image_data
+                        END,
+                        edit_state_json = CASE
+                            WHEN ? THEN excluded.edit_state_json
+                            ELSE scratchpad_images.edit_state_json
+                        END
+                    """,
+                    (
+                        scratchpad_id,
+                        image_name,
+                        image_data,
+                        mime_type,
+                        original_image_data,
+                        edit_state_json if edit_state_json is not None else "",
+                        1 if original_image_data is not None else 0,
+                        1 if edit_state_json is not None else 0,
+                    ),
+                )
+            return cursor.lastrowid
+
+    def get_image_edit_state(
+        self,
+        scratchpad_id: int,
+        image_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieves baked image bytes plus optional lazy original & edit_state_json."""
+        clean_name = _normalize_image_name(image_name)
+        if not clean_name:
+            return None
+        conn = self.db.get_connection()
+        row = conn.execute(
+            """
+            SELECT image_data, original_image_data, COALESCE(edit_state_json, '') AS edit_state_json
+            FROM scratchpad_images
+            WHERE scratchpad_id = ? AND image_name = ?
+            """,
+            (int(scratchpad_id), clean_name),
+        ).fetchone()
+        if row is None:
+            row = conn.execute(
+                """
+                SELECT image_data, original_image_data, COALESCE(edit_state_json, '') AS edit_state_json
+                FROM scratchpad_images
+                WHERE image_name = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (clean_name,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "image_data": row["image_data"],
+            "original_image_data": row["original_image_data"],
+            "edit_state_json": row["edit_state_json"] or "",
+        }
+
+    def save_image_edit_state(
+        self,
+        scratchpad_id: int,
+        image_name: str,
+        image_data: bytes,
+        original_image_data: Optional[bytes],
+        edit_state_json: str,
+        mime_type: str = "image/jpeg",
+    ) -> int:
+        """Explicitly replaces baked JPEG, original_image_data, and edit_state_json."""
+        clean_name = _normalize_image_name(image_name)
         conn = self.db.get_connection()
         with conn:
             cursor = conn.execute(
                 """
-                INSERT INTO scratchpad_images (scratchpad_id, image_name, image_data, mime_type)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO scratchpad_images (
+                    scratchpad_id, image_name, image_data, mime_type,
+                    original_image_data, edit_state_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(scratchpad_id, image_name) DO UPDATE SET
                     image_data = excluded.image_data,
-                    mime_type = excluded.mime_type
+                    mime_type = excluded.mime_type,
+                    original_image_data = excluded.original_image_data,
+                    edit_state_json = excluded.edit_state_json
                 """,
-                (scratchpad_id, image_name, image_data, mime_type),
+                (
+                    int(scratchpad_id),
+                    clean_name,
+                    image_data,
+                    mime_type,
+                    original_image_data,
+                    edit_state_json or "",
+                ),
             )
             return cursor.lastrowid
 

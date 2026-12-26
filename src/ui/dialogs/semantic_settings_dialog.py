@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import sqlite3
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
@@ -62,7 +61,7 @@ class SemanticSettingsDialog(QDialog):
 
     def __init__(
         self,
-        get_conn: Callable[[], sqlite3.Connection],
+        get_conn: Callable[[], Any],
         *,
         provider: EmbeddingProvider | None = None,
         db_path: Path | None = None,
